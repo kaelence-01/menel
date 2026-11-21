@@ -23,4 +23,15 @@ Dates are estimates for one part-time developer and are recalculated at every ga
 - [ ] ADR-0000 license accepted
 - [ ] GitHub repository, milestones and labels (`scripts/github-bootstrap.sh`)
 - [ ] Name, domain and trademark check before the repository goes public
-- [ ] Reference machine version inventory
+- [ ] Reference machine version inventory (moved to M1 wave 2)
+
+## M1 checklist
+
+- [x] Wave 1: deterministic fixtures (`plain`, `ansi`, `tui`, `burst`) with pacing
+- [x] Wave 1: `menel-sample` process sampler with attribution categories (Windows and Linux)
+- [x] Wave 1: Suite C filesystem benchmark (B5)
+- [ ] Wave 2: `menel-latency` input latency probe
+- [ ] Wave 2: B0–B8 scenario harness (Windows sampler + Linux sampler inside WSL)
+- [ ] Wave 2: version inventory scripts (Windows and WSL)
+- [ ] Baseline run on the reference machine (owner)
+- [ ] Baseline report, invalidation criterion applied and MVP thresholds set (gate)
