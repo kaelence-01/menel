@@ -52,6 +52,36 @@ pays it, including MENEL.
 
 ## Input latency
 
-Black-box method, identical for every terminal: inject a key with `SendInput`, detect the pixel
-change with Windows Graphics Capture, timestamp with `QueryPerformanceCounter`. Record monitor
-refresh rate and capture resolution, which bound the precision.
+Black-box method, identical for every terminal (`menel-latency`):
+
+1. Inject a key with `SendInput`.
+2. Detect the pixel change of the echo with GDI `BitBlt` screen capture (DPI-aware, physical
+   pixels).
+3. Timestamp with `QueryPerformanceCounter`.
+
+The echo region is calibrated once: type `x`, diff the client area, then press backspace. Each
+sample types `x` and backspace at the same cell. Percentiles use the nearest-rank method over
+valid samples. Record the monitor refresh rate, which bounds the precision.
+
+Requirements:
+
+- **Cursor blinking disabled** in the terminal and in Windows (keyboard settings, cursor blink
+  rate = none). A pre-flight check refuses to measure if the screen is not static, and
+  per-sample checks discard unstable samples.
+- The terminal shows an idle prompt and nothing else takes the foreground. The probe aborts as
+  soon as the foreground window changes, so it never types into another window.
+- `menel-latency --self-test` measures the probe's own floor against its own window. Run it
+  before each session.
+
+## Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `menel-bench` | Deterministic loads (`plain`, `ansi`, `tui`, `burst`) with sequence numbers |
+| `menel-sample` | Per-process counters with attribution categories. Run the Windows build and the Linux build (inside WSL, rooted at `init` and `SessionLeader`) together: Windows cannot see processes inside the WSL VM |
+| `menel-latency` | Input latency probe (Windows) |
+| `bench/harness/run-scenario.ps1` | Runs one scenario × terminal × repetition and stores results with metadata |
+| `bench/suite-c/run.sh` | B5 filesystem benchmark |
+| `bench/inventory/` | Machine and software inventory (no personal data) referenced by every result |
+
+Close other WSL sessions while measuring: the Linux sampler sees every session in the distro.
