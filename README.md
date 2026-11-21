@@ -55,6 +55,18 @@ make ci            # format check, clippy, tests, portability and cross-target c
 make check-targets # cargo check/clippy for Windows, Linux and macOS targets
 ```
 
+Git workflow (`develop` is the integration branch; `main` only receives `develop`):
+
+```bash
+make start name=<topic> [type=feature|fix|docs|chore]  # new branch from an up-to-date develop
+make check         # make ci + devlog entry against develop
+make ship          # check + push + PR into develop + wait for CI + merge commit + back to develop
+make sync          # fetch and fast-forward develop from any branch
+```
+
+`make ship` stops at the first failing step. The pieces also run alone: `push`, `pr`, `merge`
+(`yes=1` skips the confirmation, `nowait=1` skips waiting for CI), `finish`, `prune`.
+
 Cross-target checks need the targets installed once:
 
 ```bash

@@ -21,8 +21,19 @@ tests, portability check and cross-target checks (Windows, Linux, macOS).
 
 ## Branches
 
-Work on `feature/*`, `fix/*`, `docs/*` or `chore/*` branches and merge into `main` through a PR.
-Never commit work directly on `main`. Agents never push, tag or run `gh` commands that write.
+```
+main ── develop ── feature/<topic>   (PR → develop, never to main)
+```
+
+- All work starts from an up-to-date `develop` on `feature/*`, `fix/*`, `docs/*` or `chore/*`
+  (`make start name=<topic> type=…`) and reaches `develop` through a PR with a merge commit.
+- Never commit work directly on `main` or `develop`.
+- **The project owner makes every commit, push and merge** (`make ship`). Agents leave the
+  changes and the devlog entry ready in the working tree and never run `git commit`, `git push`,
+  `make push`/`pr`/`merge`/`ship` or `gh` commands that write.
+- Agents hand work over with `make ci` passing and the devlog entry written. `make check`
+  (= `make ci` + devlog entry against `develop`) only passes once the entry is committed, so it
+  runs inside `make ship` after the owner commits.
 
 ## Change log (mandatory)
 
