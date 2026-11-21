@@ -1,0 +1,36 @@
+# CLAUDE.md
+
+Guide for agents working on MENEL. Code, comments and repository docs are in English.
+
+## Architecture rules
+
+- **Portable by design, Windows first** ([ADR-006](docs/adr/0006-cross-platform.md)). OS-specific
+  code (`cfg(windows)`, `cfg(unix)`, `cfg(target_os = …)`, target-specific dependencies) lives
+  only in `menel-pty`, `menel-proc`, `menel-ipc`, `menel-bench` and `menel-guest`.
+  `make portability` must pass. Every new dependency must support Windows, Linux and macOS.
+- `menel-core` exposes `TerminalEngine`; no other crate depends on `alacritty_terminal`
+  directly ([ADR-003](docs/adr/0003-vt-parser.md)).
+- The session host is a separate process from the UI. Never block the UI thread with I/O.
+- Under pressure drop render frames, never output bytes. Output chunks carry sequence numbers.
+- Decisions that change architecture need an ADR in `docs/adr/` before the code.
+
+## Quality gate
+
+`make ci` must pass before a change is considered done: format, clippy with `-D warnings`,
+tests, portability check and cross-target checks (Windows, Linux, macOS).
+
+## Branches
+
+Work on `feature/*`, `fix/*`, `docs/*` or `chore/*` branches and merge into `main` through a PR.
+Never commit work directly on `main`. Agents never push, tag or run `gh` commands that write.
+
+## Change log (mandatory)
+
+Every change on a branch needs its entry in the devlog (`docs/devlog/`, settings in
+`.devlog.conf`). Follow the `devlog` skill before committing or opening a PR: a change without an
+entry is not finished. Check it with
+`.claude/skills/devlog/scripts/verify.sh --base main`.
+
+With several agents, only the orchestrator writes the entry; subagents return a `DEVLOG
+CONTRIBUTION` block in their report (`agent:`, `what:`, `why:`, `files:`, `test:`, `follow-up:`)
+and the orchestrator consolidates it.

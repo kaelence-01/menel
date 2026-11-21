@@ -1,0 +1,10 @@
+[package]
+name = "menel-core"
+description = "OS-agnostic terminal engine boundary for MENEL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
