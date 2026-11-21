@@ -1,0 +1,19 @@
+{
+  "modo": "rama",
+  "rama_base": "develop",
+  "crear_rama": "make start name=<tema> type=<tipo>",
+  "instrucciones": ["CLAUDE.md", "docs/adr/README.md"],
+  "implementador": { "motor": "claude", "modelo": "sonnet", "esfuerzo": "medium" },
+  "runner": { "modelo": "opencode/deepseek-v4.1-flash-free", "minutos": 30 },
+  "verificar_agente": [
+    "cargo test -p <crate>",
+    "cargo clippy -p <crate> --all-targets -- -D warnings",
+    "cargo fmt -p <crate> -- --check"
+  ],
+  "verificar_cierre": ["make fmt-check", "make lint", "make test", "make portability", "make check-targets"],
+  "build": null,
+  "entrega": "git add -A && git commit -m \"<mensaje>\" && make ship",
+  "instalar": null,
+  "comandos_denegados": ["make ship*", "make push*", "make pr*", "make merge*", "make finish*", "make start*"],
+  "archivos_orquestador": ["docs/devlog/", "docs/roadmap.md", "docs/adr/README.md", "CLAUDE.md", "README.md", ".claude/", "Makefile", ".github/"]
+}
