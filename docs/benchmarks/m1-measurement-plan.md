@@ -1,19 +1,22 @@
 # M1 baseline — measurement session plan
 
-Step-by-step guide for the owner to measure Windows Terminal, Warp and the VS Code terminal on the
+Step-by-step guide for the owner to measure Windows Terminal and the VS Code terminal on the
 reference machine. It follows the [methodology](methodology.md) and uses the tools in `bench/`.
 The result is one folder of raw data that the TL turns into the baseline report and the MVP
 thresholds (the M1 gate).
 
-**Total time:** about 4.5 h, split into four sittings. Each sitting can happen on a different
+**Scope:** Warp is out of scope for the M1 baseline. It is not installed on the reference machine,
+and the MVP thresholds are set against Windows Terminal. It can be added later with the same
+harness (`-Terminal Warp`), for example before a public comparison in M5.
+
+**Total time:** about 3 h, split into three sittings. Each sitting can happen on a different
 day, as long as the machine setup (section 1) is the same.
 
 | Sitting | Content | Time |
 | --- | --- | --- |
 | 0 | Preparation, inventory, latency self-test, Suite C (B5) | ~45 min |
 | 1 | Windows Terminal: B0–B4, B7, B8 × 3 repetitions, latency, B6 once | ~75 min |
-| 2 | Warp: same as sitting 1 | ~75 min |
-| 3 | VS Code terminal: same as sitting 1 | ~75 min |
+| 2 | VS Code terminal: same as sitting 1 | ~75 min |
 
 ## 1. Fixed machine setup (every sitting)
 
@@ -28,10 +31,9 @@ Record anything that differs in `notes.md` inside the data folder (section 6).
   - Windows: Settings → Accessibility → Text cursor (or Control Panel → Keyboard → Cursor blink
     rate) → no blinking.
   - VS Code: `"terminal.integrated.cursorBlinking": false`.
-  - Warp: turn off the blinking cursor in its appearance settings.
   - Windows Terminal follows the Windows setting. Check that the cursor no longer blinks in each
     terminal.
-- Same appearance in all three terminals: font **JetBrains Mono 12 pt**, dark theme, window
+- Same appearance in both terminals: font **JetBrains Mono 12 pt**, dark theme, window
   **maximised on the primary monitor**, unlimited or the largest available scrollback, and no
   background image, acrylic or transparency.
 - VS Code: launch it as `code --new-window --disable-extensions` with no folder open, and use only
@@ -56,37 +58,33 @@ Always read the plan first with `H … -DryRun`.
    ```bash
    cd ~/kaelence/menel && make sync && bash bench/harness/build.sh
    ```
-2. **Warp check.** The inventory did not find Warp. Install it if needed, open it and run
-   `Get-Process | Where-Object Name -like '*warp*'` in the classic console to get the real
-   process name. If it is not `warp.exe`, use `-Terminal Other -TerminalProcess <name>.exe` in
-   sitting 2.
-3. **Inventory** (both sides):
+2. **Inventory** (both sides):
    ```powershell
    & "$Repo\bench\inventory\inventory.ps1" -OutDir "$env:LOCALAPPDATA\menel-bench\inventory"
    ```
    ```bash
    bash ~/kaelence/menel/bench/inventory/inventory.sh --out-dir ~/menel-baseline/inventory
    ```
-4. **Latency probe floor** (a small window opens; do not touch anything):
+3. **Latency probe floor** (a small window opens; do not touch anything):
    ```powershell
    & "$Repo\target\x86_64-pc-windows-gnu\release\menel-latency.exe" --self-test --iterations 300 --out "$env:LOCALAPPDATA\menel-bench\selftest-1.csv" --summary
    ```
    Repeat it with `selftest-2.csv` and `selftest-3.csv`. Expect a p50 of a few milliseconds. A
    much higher value means something is still loading the machine.
-5. **Suite C (B5)**, filesystem cost, with no terminal involved. It takes 15–30 min. Leave the
+4. **Suite C (B5)**, filesystem cost, with no terminal involved. It takes 15–30 min. Leave the
    machine alone while it runs:
    ```bash
    cd ~/kaelence/menel && bash bench/suite-c/run.sh --out ~/menel-baseline/suite-c.csv
    bash bench/suite-c/run.sh --clean
    ```
 
-## 3. Sittings 1–3 — one terminal per sitting (~75 min each)
+## 3. Sittings 1–2 — one terminal per sitting (~75 min each)
 
-Replace `<T>` with `WindowsTerminal`, `Warp` or `VSCode`. Open the terminal under test before
+Replace `<T>` with `WindowsTerminal` or `VSCode`. Open the terminal under test before
 you start and leave it **idle for 2 minutes** (warm-up). The first run after a fresh launch is a
 cold start; this plan measures warm runs only.
 
-`-AutoLaunch` only works with Windows Terminal. With Warp and VS Code, open the tabs or panes
+`-AutoLaunch` only works with Windows Terminal. With VS Code, open the tabs or panes
 the harness asks for, paste the command it prints, and press Enter in the harness when the load
 is running.
 
@@ -131,13 +129,13 @@ terminal, not three times:
 2. `H -Terminal <T> -Scenario B6 -Repetition 2`: 3–4 agents in separate tabs (Claude Code, Codex,
    Qwen Code, OpenCode), each on a comparable task.
 
-Use the same prompt and repository in all three terminals. Write the agents, models and the
+Use the same prompt and repository in both terminals. Write the agents, models and the
 prompt in `notes.md`.
 
 ## 4. Known gaps (not measured in M1)
 
 - Startup time to a usable prompt and cold starts.
-- Resource cost of the Warp and VS Code renderers on the GPU (only CPU, memory and I/O are
+- GPU cost of the VS Code renderer (only CPU, memory and I/O are
   sampled).
 - `vmmemWSL` (the WSL VM's memory) is protected and has no metrics. The WSL side is covered by
   the Linux sampler.
@@ -170,7 +168,7 @@ cp -r "/mnt/c/Users/$(cmd.exe /c 'echo %USERNAME%' 2>/dev/null | tr -d '\r')/App
 - `windows/selftest-*.csv` and `windows/latency-*.csv`
 - `inventory/`: the WSL side
 - `suite-c.csv`
-- `notes.md`: anything unusual, Warp's process name, the B6 agents and prompt
+- `notes.md`: anything unusual, the B6 agents and prompt
 
 Then tell the TL the folder is ready. The data stays outside the repository; only the report
 and the derived tables are committed.
