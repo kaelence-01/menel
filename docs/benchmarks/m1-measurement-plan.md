@@ -1,12 +1,16 @@
-# M1 baseline — measurement session plan
+# Baseline measurement session plan (optional)
+
+> **Optional track.** This baseline is no longer an M1 gate. Run it whenever there is time: it
+> feeds resource comparisons and published benchmarks, and does not block development
+> ([roadmap](../roadmap.md)).
 
 Step-by-step guide for the owner to measure Windows Terminal and the VS Code terminal on the
 reference machine. It follows the [methodology](methodology.md) and uses the tools in `bench/`.
-The result is one folder of raw data that the TL turns into the baseline report and the MVP
-thresholds (the M1 gate).
+The result is one folder of raw data that the TL turns into the baseline report. That report is
+the reference to compare MENEL against from M4 on.
 
-**Scope:** Warp is out of scope for the M1 baseline. It is not installed on the reference machine,
-and the MVP thresholds are set against Windows Terminal. It can be added later with the same
+**Scope:** Warp is out of scope for this baseline. It is not installed on the reference machine,
+and Windows Terminal is the main reference. It can be added later with the same
 harness (`-Terminal Warp`), for example before a public comparison in M5.
 
 **Total time:** about 3 h, split into three sittings. Each sitting can happen on a different

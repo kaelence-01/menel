@@ -3,6 +3,9 @@
 Goal: a reproducible baseline that separates the cost of the terminal from the cost of the
 processes it runs. No performance claim is made without these measurements.
 
+> **Optional track.** These benchmarks compare MENEL with other terminals on resources and latency.
+> They are run when there is time and never block a milestone ([roadmap](../roadmap.md)).
+
 ## Scenarios
 
 This numbering is the single source of truth for scenarios.

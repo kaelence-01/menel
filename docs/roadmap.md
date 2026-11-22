@@ -1,18 +1,35 @@
 # Roadmap
 
-Each milestone ends with a gate: the next one does not start until its exit criteria are met.
-Dates are estimates for one part-time developer and are recalculated at every gate.
+MENEL is an agent-native terminal: workspaces, parallel agents and resource control, on an
+efficient core. See the [product vision](product/vision.md).
+
+Each milestone ends with a gate, and the next one does not start until its exit criteria are met.
+Dates are estimates for one part-time developer plus agents, and are recalculated at every gate.
 
 | Milestone | Goal | Window | Exit gate |
 | --- | --- | --- | --- |
-| **M0 — Foundations** | Workspace, CI on three OSes, base ADRs, methodology | Nov – Dec 2026 | Repo and backlog on GitHub; methodology v0.2 approved |
-| **M1 — Baseline** | Measure current terminals with `menel-bench` | Dec 2026 – Jan 2027 | Invalidation criterion applied; MVP thresholds set |
-| **M2 — Transport spikes** | ConPTY spike + `menel-guest` WSL2 path; validate the stack | Jan – Feb 2027 | ConPTY acceptance tests green; ADR-0002, ADR-0005 v1 |
-| **M3 — Headless core** | Core, host and session protocol without UI | Feb – Mar 2027 | 4 sessions with real agents for 1 h, no loss or leaks; reconnection |
-| **M4 — Internal alpha** | Minimal UI with MENEL identity; daily use | Mar – Apr 2027 | M1 thresholds met; 2 weeks of daily use |
-| **M5 — Public beta (MVP)** | Installer, docs, public repository | May – Jun 2027 | MVP success criteria met |
-| **M6 — Native Linux** | Full support on any distribution (X11, Wayland) | After MVP | Benchmarks vs native Linux terminals |
-| **M7 — macOS** | Full support on macOS | After M6 | Benchmarks vs native macOS terminals |
+| **M0 — Foundations** ✅ | Workspace, CI on three OSes, base ADRs, methodology | Nov 2026 | Done |
+| **M1 — Measurement tools** ✅ | `menel-bench`, `menel-sample`, `menel-latency`, harness, inventory | Nov 2026 | Done (running the baseline is optional, see below) |
+| **M2 — Transport spikes** | ConPTY spike + `menel-guest` WSL2 path; validate the stack | Dec 2026 | ConPTY acceptance tests green; ADR-0002; ADR-0005 v1 (session and agent model) |
+| **M3 — Headless core and session host** | Core, persistent session host, protocol, per-session metrics, agent detection v0 | Jan – Feb 2027 | 4 sessions with real agents for 1 h, no loss or leaks; reconnection; agent status visible through `menel-cli` |
+| **M4 — Internal alpha** | UI with MENEL identity, sessions/agents panel, `menel.toml` workspaces, background sessions not rendered | Mar – Apr 2027 | 2 weeks of daily use with 3–4 agents; a workspace restores in one command |
+| **M5 — Multi-agent workflows** | Parallel agents with per-agent git worktrees, attention queue and notifications, agent templates, resource budgets and priorities | Apr – May 2027 | Daily use with parallel agents launched from a workspace; budgets enforced; attention events reliable |
+| **M6 — Public beta (MVP)** | Installer, docs, public repository | Jun 2027 | MVP success criteria met |
+| **M7 — Native Linux** | Full support on any distribution (X11, Wayland) | After MVP | Agent workflows working on Linux |
+| **M8 — macOS** | Full support on macOS | After M7 | Agent workflows working on macOS |
+
+## Optional track — resource benchmarks
+
+The measurement tools from M1 compare MENEL with other terminals on equal loads: CPU, memory, I/O
+and input latency per session. Running them is **optional** and never blocks a milestone.
+
+- **Baseline of existing terminals:** Windows Terminal and VS Code, following
+  [`docs/benchmarks/m1-measurement-plan.md`](benchmarks/m1-measurement-plan.md). Run it whenever
+  there is time. Useful before resource-related decisions and before publishing comparisons.
+- **MENEL against the baseline:** from M4 on, the same scenarios run on MENEL to guide
+  optimisation work and published benchmarks (M6).
+- Already measured: the latency probe floor (~11 ms p50 at 144 Hz) and Suite C. `/mnt/c` is
+  ~200–1000× slower than the Linux filesystem for git, search and file enumeration.
 
 ## M0 checklist
 
@@ -21,17 +38,16 @@ Dates are estimates for one part-time developer and are recalculated at every ga
 - [x] ADR-0001, ADR-0003, ADR-0006 accepted; ADR-0005 v0 drafted
 - [x] Benchmark methodology v0.2: unified scenarios B0–B8 and process attribution
 - [x] ADR-0000 license accepted (Apache-2.0)
-- [ ] GitHub repository, milestones and labels (`scripts/github-bootstrap.sh`)
-- [ ] Name, domain and trademark check before the repository goes public
-- [x] Reference machine version inventory (done in M1 wave 2: `bench/inventory/`)
+- [x] GitHub repository, milestones and labels (`scripts/github-bootstrap.sh`)
+- [ ] Name, domain and trademark check before the repository goes public (needed by M6)
+- [x] Reference machine version inventory (`bench/inventory/`)
 
 ## M1 checklist
 
-- [x] Wave 1: deterministic fixtures (`plain`, `ansi`, `tui`, `burst`) with pacing
-- [x] Wave 1: `menel-sample` process sampler with attribution categories (Windows and Linux)
-- [x] Wave 1: Suite C filesystem benchmark (B5)
-- [x] Wave 2: `menel-latency` input latency probe
-- [x] Wave 2: B0–B8 scenario harness (Windows sampler + Linux sampler inside WSL)
-- [x] Wave 2: version inventory scripts (Windows and WSL)
-- [ ] Baseline run on the reference machine (owner), following `docs/benchmarks/m1-measurement-plan.md`
-- [ ] Baseline report, invalidation criterion applied and MVP thresholds set (gate)
+- [x] Deterministic fixtures (`plain`, `ansi`, `tui`, `burst`) with pacing
+- [x] `menel-sample` process sampler with attribution categories (Windows and Linux)
+- [x] Suite C filesystem benchmark (B5), measured on the reference machine
+- [x] `menel-latency` input latency probe; self-test floor measured
+- [x] B0–B8 scenario harness (Windows sampler + Linux sampler inside WSL)
+- [x] Version inventory scripts (Windows and WSL)
+- [ ] *(Optional track)* Baseline of Windows Terminal and VS Code, and its report
