@@ -2,12 +2,18 @@
 
 **The Developer Terminal** — *One environment. Infinite possibilities.*
 
-MENEL is a modern terminal environment for developers who work across multiple shells,
-processes, tools and AI agents. It is built to keep interactive input responsive under heavy
-output, to show what every session costs, and to keep sessions alive across window restarts.
+MENEL is an agent-native terminal for developers who work with AI agents. It does not add yet
+another chat box. It gives you:
 
-> **Status: M0 — Foundations.** There is no usable terminal yet. This repository currently holds
-> the workspace layout, tooling, CI and architecture decisions. See [docs/roadmap.md](docs/roadmap.md).
+- declarative workspaces to set up your environment in one command;
+- several agents and subagents running in parallel, each in its own session;
+- a live view of what every agent is doing and what every session costs.
+
+All of this runs on an efficient core that keeps input responsive and avoids resource
+bottlenecks, and sessions survive window restarts. See the [product vision](docs/product/vision.md).
+
+> **Status: M2 — Transport spikes next.** There is no usable terminal yet. M0 (foundations) and M1
+> (measurement tools) are done. See [docs/roadmap.md](docs/roadmap.md).
 
 ## Platforms
 
@@ -21,13 +27,14 @@ MENEL is **portable by design, Windows first** ([ADR-006](docs/adr/0006-cross-pl
 
 ## Principles
 
-1. Measure before optimising. No performance claim without a reproducible benchmark.
-2. Compatibility with PTY/ConPTY and VT sequences; MENEL is not a shell.
-3. Separate terminal core, session host and presentation.
-4. Never block the UI thread with I/O, parsing or process work.
-5. Bounded buffers and backpressure. Under pressure, drop intermediate render frames — never
+1. Agent-native: sessions and agents are first-class objects, not tabs.
+2. Measure before claiming. No performance claim without a reproducible benchmark.
+3. Compatibility with PTY/ConPTY and VT sequences; MENEL is not a shell.
+4. Separate terminal core, session host and presentation.
+5. Never block the UI thread with I/O, parsing or process work.
+6. Bounded buffers and backpressure. Under pressure, drop intermediate render frames — never
    output bytes.
-6. Never start or modify user processes without an explicit action.
+7. Never start or modify user processes without an explicit action.
 
 ## Workspace
 
@@ -75,10 +82,11 @@ rustup target add x86_64-pc-windows-gnu x86_64-unknown-linux-gnu x86_64-apple-da
 
 ## Documentation
 
+- [Product vision](docs/product/vision.md)
 - [Roadmap](docs/roadmap.md)
 - [Architecture decisions (ADRs)](docs/adr/README.md)
 - [Benchmark methodology](docs/benchmarks/methodology.md)
-- [M1 measurement session plan](docs/benchmarks/m1-measurement-plan.md)
+- [Baseline measurement plan (optional)](docs/benchmarks/m1-measurement-plan.md)
 - [Change log (devlog)](docs/devlog/README.md)
 
 ## License

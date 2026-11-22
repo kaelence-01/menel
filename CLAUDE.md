@@ -2,6 +2,13 @@
 
 Guide for agents working on MENEL. Code, comments and repository docs are in English.
 
+## Product direction
+
+MENEL is an agent-native terminal: workspaces, parallel agents, agent status and per-session
+resource control on an efficient core. Read [docs/product/vision.md](docs/product/vision.md) before
+designing features. Resource benchmarks (`bench/`) are an optional track and never block a
+milestone.
+
 ## Architecture rules
 
 - **Portable by design, Windows first** ([ADR-006](docs/adr/0006-cross-platform.md)). OS-specific
