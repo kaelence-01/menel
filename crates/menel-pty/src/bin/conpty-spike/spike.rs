@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use menel_pty::backend::ConPty;
 use menel_pty::text::{Utf8Decoder, strip_vt};
 use menel_pty::{Pty, PtyCommand, PtySize};
+use std::ops::Deref;
+use std::sync::mpsc::Receiver;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -104,19 +106,52 @@ fn windows_version() -> String {
 
 // ---------------------------------------------------------------- helpers
 
+/// A ConPTY plus its output receiver. `rx` is declared first so it drops first: the reader
+/// thread then stops, which lets the ConPTY shutdown finish.
+struct Session {
+    rx: Receiver<Vec<u8>>,
+    pty: ConPty,
+}
+
+impl Session {
+    fn spawn(cmd: &PtyCommand, size: PtySize) -> std::io::Result<Self> {
+        let pty = ConPty::spawn(cmd, size)?;
+        let rx = pty
+            .take_output()
+            .ok_or_else(|| std::io::Error::other("no output"))?;
+        Ok(Self { rx, pty })
+    }
+
+    fn output(&self) -> &Receiver<Vec<u8>> {
+        &self.rx
+    }
+
+    fn close(self) -> std::io::Result<()> {
+        drop(self.rx);
+        self.pty.close()
+    }
+}
+
+impl Deref for Session {
+    type Target = ConPty;
+    fn deref(&self) -> &ConPty {
+        &self.pty
+    }
+}
+
 fn size(rows: u16, cols: u16) -> PtySize {
     PtySize::new(rows, cols).expect("non-zero size")
 }
 
-fn spawn(program: &str, args: &[&str]) -> Result<ConPty, String> {
+fn spawn(program: &str, args: &[&str]) -> Result<Session, String> {
     let mut cmd = PtyCommand::new(program);
     cmd.args = args.iter().map(|s| (*s).to_string()).collect();
-    ConPty::spawn(&cmd, size(24, 80)).map_err(|e| format!("spawn {program}: {e}"))
+    Session::spawn(&cmd, size(24, 80)).map_err(|e| format!("spawn {program}: {e}"))
 }
 
 /// Reads chunks into `acc` until `pred(acc)` holds, the stream ends or `timeout` elapses.
 fn read_until(
-    pty: &ConPty,
+    pty: &Session,
     acc: &mut Vec<u8>,
     timeout: Duration,
     mut pred: impl FnMut(&[u8], usize) -> bool,
@@ -142,7 +177,7 @@ fn read_until(
 }
 
 /// Reads until no chunk arrives for `quiet` (or the stream ends).
-fn drain_quiet(pty: &ConPty, acc: &mut Vec<u8>, quiet: Duration) {
+fn drain_quiet(pty: &Session, acc: &mut Vec<u8>, quiet: Duration) {
     while let Ok(chunk) = pty.output().recv_timeout(quiet) {
         acc.extend_from_slice(&chunk);
     }
@@ -157,7 +192,7 @@ fn text(acc: &[u8]) -> String {
     strip_vt(&String::from_utf8_lossy(acc))
 }
 
-fn wait_exit(pty: &ConPty, timeout: Duration) -> Option<u32> {
+fn wait_exit(pty: &Session, timeout: Duration) -> Option<u32> {
     let end = Instant::now() + timeout;
     while Instant::now() < end {
         if let Ok(Some(c)) = pty.try_wait() {
@@ -376,10 +411,10 @@ fn load_args(n: u64) -> Vec<String> {
     .collect()
 }
 
-fn spawn_load(n: u64) -> Result<ConPty, String> {
+fn spawn_load(n: u64) -> Result<Session, String> {
     let mut cmd = PtyCommand::new("cmd.exe");
     cmd.args = load_args(n);
-    ConPty::spawn(&cmd, size(24, 80)).map_err(|e| format!("spawn load: {e}"))
+    Session::spawn(&cmd, size(24, 80)).map_err(|e| format!("spawn load: {e}"))
 }
 
 fn run_sustained(n: u64) -> Result<Stats, String> {
@@ -692,7 +727,7 @@ fn throughput(args: &[String]) -> TestResult {
     let (program, rest) = parts.split_first().ok_or("empty --cmd")?;
     let mut cmd = PtyCommand::new(program.clone());
     cmd.args = rest.to_vec();
-    let pty = ConPty::spawn(&cmd, size(40, 120)).map_err(|e| format!("spawn: {e}"))?;
+    let pty = Session::spawn(&cmd, size(40, 120)).map_err(|e| format!("spawn: {e}"))?;
 
     let start = Instant::now();
     let mut acc = Vec::new();

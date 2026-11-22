@@ -1,0 +1,769 @@
+//! End-to-end tests: a host runs in-process on a unique transport name and a temp state dir; the
+//! test client speaks the real `ClientMsg`/`HostMsg` frames.
+
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use menel_core::{AlacrittyEngine, TerminalEngine};
+use menel_host::state::{self, StateFile};
+use menel_host::{HostConfig, Limits, run};
+use menel_ipc::SeqTracker;
+use menel_ipc::codec::{read_frame, write_frame};
+use menel_ipc::msg::{
+    ClientMsg, ErrorCode, HostMsg, PROTOCOL_VERSION, SeqCheck, SessionId, SessionInfo, SessionKind,
+    SessionSpec, SessionState, Size,
+};
+use menel_ipc::transport::Connection;
+
+const WAIT: Duration = Duration::from_secs(20);
+
+fn unique(tag: &str) -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    format!(
+        "mh-{tag}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn is_windows() -> bool {
+    std::env::consts::OS == "windows"
+}
+
+fn shell_spec(name: &str) -> SessionSpec {
+    let (program, args) = if is_windows() {
+        ("cmd.exe", vec!["/q".to_string()])
+    } else {
+        ("sh", vec![])
+    };
+    SessionSpec {
+        name: name.into(),
+        kind: SessionKind::Native,
+        program: program.into(),
+        args,
+        cwd: None,
+        env: vec![],
+        size: Size { cols: 80, rows: 24 },
+    }
+}
+
+/// A host running on its own thread.
+struct Host {
+    name: String,
+    dir: PathBuf,
+    thread: Option<JoinHandle<std::io::Result<()>>>,
+}
+
+impl Host {
+    fn start(tag: &str) -> Host {
+        let dir = std::env::temp_dir().join(unique(tag));
+        Host::start_with(unique(tag), dir, Limits::default())
+    }
+
+    fn start_with(name: String, dir: PathBuf, limits: Limits) -> Host {
+        let mut cfg = HostConfig::new(name.clone(), dir.clone());
+        cfg.limits = limits;
+        let thread = thread::spawn(move || run(cfg));
+        let deadline = Instant::now() + WAIT;
+        while Connection::connect(&name).is_err() {
+            assert!(Instant::now() < deadline, "host did not start");
+            thread::sleep(Duration::from_millis(50));
+        }
+        Host {
+            name,
+            dir,
+            thread: Some(thread),
+        }
+    }
+
+    fn client(&self, who: &str) -> Client {
+        Client::connect(&self.name, who)
+    }
+
+    /// Asks the host to exit and waits for `run` to return.
+    fn shutdown(&mut self) {
+        if let Some(t) = self.thread.take() {
+            let mut c = self.client("test-shutdown");
+            c.send(ClientMsg::Shutdown);
+            t.join().unwrap().unwrap();
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            self.shutdown();
+        } else if let Some(_t) = self.thread.take() {
+            // Best effort: ask the host to stop, do not wait.
+            if let Ok(mut c) = Connection::connect(&self.name) {
+                let _ = write_frame(
+                    &mut c,
+                    &ClientMsg::Hello {
+                        version: PROTOCOL_VERSION,
+                        client: "x".into(),
+                    },
+                );
+                let _ = write_frame(&mut c, &ClientMsg::Shutdown);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Client {
+    conn: Connection,
+    rx: Receiver<HostMsg>,
+}
+
+impl Client {
+    fn raw(name: &str) -> Connection {
+        Connection::connect(name).expect("connect")
+    }
+
+    /// Connects, says Hello and waits for the host's Hello.
+    fn connect(name: &str, who: &str) -> Client {
+        let mut c = Client::connect_no_hello(name);
+        c.send(ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            client: who.into(),
+        });
+        assert!(matches!(c.recv(), HostMsg::Hello { .. }));
+        c
+    }
+
+    fn connect_no_hello(name: &str) -> Client {
+        let conn = Client::raw(name);
+        let mut reader = conn.try_clone().unwrap();
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            while let Ok(Some(m)) = read_frame::<_, HostMsg>(&mut reader) {
+                if tx.send(m).is_err() {
+                    break;
+                }
+            }
+        });
+        Client { conn, rx }
+    }
+
+    fn send(&mut self, m: ClientMsg) {
+        write_frame(&mut self.conn, &m).unwrap();
+    }
+
+    fn recv_timeout(&self, t: Duration) -> Option<HostMsg> {
+        match self.rx.recv_timeout(t) {
+            Ok(m) => Some(m),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    }
+
+    fn recv(&self) -> HostMsg {
+        self.recv_timeout(WAIT)
+            .expect("timed out waiting for a message")
+    }
+
+    /// Skips messages until `f` returns a value.
+    fn expect<T>(&self, mut f: impl FnMut(&HostMsg) -> Option<T>) -> T {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let m = self
+                .recv_timeout(left)
+                .expect("timed out waiting for the expected message");
+            if let Some(v) = f(&m) {
+                return v;
+            }
+        }
+    }
+
+    fn spawn_shell(&mut self, name: &str) -> SessionInfo {
+        self.send(ClientMsg::Spawn(shell_spec(name)));
+        self.expect(|m| match m {
+            HostMsg::SessionCreated(i) => Some(i.clone()),
+            HostMsg::Error { message, .. } => panic!("spawn failed: {message}"),
+            _ => None,
+        })
+    }
+
+    fn list(&mut self) -> Vec<SessionInfo> {
+        self.send(ClientMsg::List);
+        self.expect(|m| match m {
+            HostMsg::Sessions(v) => Some(v.clone()),
+            _ => None,
+        })
+    }
+
+    fn input(&mut self, s: SessionId, text: &str) {
+        self.send(ClientMsg::Input {
+            session: s,
+            bytes: text.as_bytes().to_vec(),
+        });
+    }
+
+    /// Collects `Output` chunks of `s` until the accumulated text contains `needle`.
+    fn output_until(&self, s: SessionId, needle: &str) -> Vec<(u64, Vec<u8>)> {
+        let mut chunks = Vec::new();
+        let mut text = Vec::new();
+        self.expect(|m| {
+            if let HostMsg::Output {
+                session,
+                seq,
+                bytes,
+            } = m
+                && *session == s
+            {
+                chunks.push((*seq, bytes.clone()));
+                text.extend_from_slice(bytes);
+                // Only the tail can hold a match that is not seen yet; keeps this linear.
+                if text.len() > 64 * 1024 + needle.len() {
+                    text.drain(..text.len() - 64 * 1024);
+                }
+                return String::from_utf8_lossy(&text)
+                    .contains(needle)
+                    .then_some(());
+            }
+            None
+        });
+        chunks
+    }
+}
+
+fn assert_contiguous(start_after: u64, chunks: &[(u64, Vec<u8>)]) {
+    let mut t = SeqTracker::starting_after(start_after);
+    for (seq, _) in chunks {
+        assert_eq!(
+            t.observe(*seq),
+            SeqCheck::Ok,
+            "gap or duplicate at seq {seq}"
+        );
+    }
+}
+
+fn echo_cmd(text: &str) -> String {
+    format!("echo {text}\r")
+}
+
+#[test]
+fn hello_and_version_mismatch() {
+    let host = Host::start("hello");
+    // Good handshake.
+    let mut c = Client::connect_no_hello(&host.name);
+    c.send(ClientMsg::Hello {
+        version: PROTOCOL_VERSION,
+        client: "t".into(),
+    });
+    match c.recv() {
+        HostMsg::Hello { version, host_pid } => {
+            assert_eq!(version, PROTOCOL_VERSION);
+            assert_eq!(host_pid, std::process::id());
+        }
+        m => panic!("unexpected {m:?}"),
+    }
+    // Wrong version: error, then the connection closes.
+    let mut bad = Client::connect_no_hello(&host.name);
+    bad.send(ClientMsg::Hello {
+        version: PROTOCOL_VERSION + 1,
+        client: "old".into(),
+    });
+    assert!(matches!(
+        bad.recv(),
+        HostMsg::Error {
+            code: ErrorCode::VersionMismatch,
+            ..
+        }
+    ));
+    assert!(bad.recv_timeout(WAIT).is_none(), "connection should close");
+    // Anything but Hello first is rejected.
+    let mut rude = Client::connect_no_hello(&host.name);
+    rude.send(ClientMsg::List);
+    assert!(matches!(
+        rude.recv(),
+        HostMsg::Error {
+            code: ErrorCode::BadRequest,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn spawn_attach_input_output_contiguous() {
+    let host = Host::start("echo");
+    let mut c = host.client("test");
+    let info = c.spawn_shell("echo-session");
+    assert_eq!(info.state, SessionState::Running);
+    assert!(info.pid.is_some());
+    c.send(ClientMsg::Attach {
+        session: info.id,
+        from_seq: None,
+    });
+    let snap_seq = c.expect(|m| match m {
+        HostMsg::Snapshot {
+            session, seq, size, ..
+        } if *session == info.id => {
+            assert_eq!(*size, Size { cols: 80, rows: 24 });
+            Some(*seq)
+        }
+        _ => None,
+    });
+    c.input(info.id, &echo_cmd("menel-host-ok"));
+    let chunks = c.output_until(info.id, "menel-host-ok");
+    assert_contiguous(snap_seq, &chunks);
+    assert_eq!(c.list().len(), 1);
+}
+
+#[test]
+fn reattach_replays_without_gaps() {
+    let host = Host::start("replay");
+    let mut a = host.client("a");
+    let info = a.spawn_shell("replay");
+    a.send(ClientMsg::Attach {
+        session: info.id,
+        from_seq: None,
+    });
+    a.input(info.id, &echo_cmd("menel-first"));
+    let chunks = a.output_until(info.id, "menel-first");
+    a.send(ClientMsg::Detach { session: info.id });
+    // Everything `a` received live up to the detach counts as seen (a real client tracks this
+    // with `SeqTracker`); the List answer marks the end of what was sent before the detach.
+    let mut last = chunks.last().unwrap().0;
+    a.send(ClientMsg::List);
+    a.expect(|m| match m {
+        HostMsg::Output { seq, .. } => {
+            last = last.max(*seq);
+            None
+        }
+        HostMsg::Sessions(_) => Some(()),
+        _ => None,
+    });
+    // An observer shows when the host has produced more output while `a` is detached.
+    let mut obs = host.client("obs");
+    obs.send(ClientMsg::Attach {
+        session: info.id,
+        from_seq: Some(0),
+    });
+    a.input(info.id, &echo_cmd("menel-while-away"));
+    obs.output_until(info.id, "menel-while-away");
+    a.send(ClientMsg::Attach {
+        session: info.id,
+        from_seq: Some(last),
+    });
+    let replay = a.output_until(info.id, "menel-while-away");
+    assert_eq!(
+        replay[0].0,
+        last + 1,
+        "replay must start right after from_seq"
+    );
+    assert_contiguous(last, &replay);
+}
+
+#[test]
+fn attach_without_seq_sends_a_snapshot_of_the_screen() {
+    let host = Host::start("snap");
+    let mut a = host.client("a");
+    let info = a.spawn_shell("snap");
+    a.send(ClientMsg::Attach {
+        session: info.id,
+        from_seq: None,
+    });
+    a.input(info.id, &echo_cmd("menel-host-ok"));
+    a.output_until(info.id, "menel-host-ok");
+    let mut b = host.client("b");
+    b.send(ClientMsg::Attach {
+        session: info.id,
+        from_seq: None,
+    });
+    let (size, vt) = b.expect(|m| match m {
+        HostMsg::Snapshot { size, vt, .. } => Some((*size, vt.clone())),
+        _ => None,
+    });
+    let mut engine = AlacrittyEngine::new(size.cols, size.rows);
+    engine.feed(&vt);
+    let screen = engine.snapshot_text().join("\n");
+    assert!(
+        screen.contains("menel-host-ok"),
+        "snapshot screen was:\n{screen}"
+    );
+}
+
+#[test]
+fn resize_updates_session_info() {
+    let host = Host::start("resize");
+    let mut c = host.client("t");
+    let info = c.spawn_shell("resize");
+    c.send(ClientMsg::Resize {
+        session: info.id,
+        size: Size {
+            cols: 100,
+            rows: 30,
+        },
+    });
+    let listed = c.list();
+    assert_eq!(
+        listed[0].size,
+        Size {
+            cols: 100,
+            rows: 30
+        }
+    );
+    c.send(ClientMsg::Resize {
+        session: info.id,
+        size: Size { cols: 0, rows: 30 },
+    });
+    c.expect(|m| {
+        matches!(
+            m,
+            HostMsg::Error {
+                code: ErrorCode::BadRequest,
+                ..
+            }
+        )
+        .then_some(())
+    });
+    c.send(ClientMsg::Resize {
+        session: SessionId(999),
+        size: Size { cols: 10, rows: 10 },
+    });
+    c.expect(|m| {
+        matches!(
+            m,
+            HostMsg::Error {
+                code: ErrorCode::UnknownSession,
+                ..
+            }
+        )
+        .then_some(())
+    });
+}
+
+#[test]
+fn kill_ends_the_process() {
+    let host = Host::start("kill");
+    let mut c = host.client("t");
+    let info = c.spawn_shell("kill");
+    let pid = info.pid.unwrap();
+    c.send(ClientMsg::Kill { session: info.id });
+    let state = c.expect(|m| match m {
+        HostMsg::SessionState { session, state } if *session == info.id => Some(*state),
+        _ => None,
+    });
+    assert!(
+        matches!(state, SessionState::Killed | SessionState::Exited(_)),
+        "{state:?}"
+    );
+    // The process must be gone (skipped where menel-proc cannot snapshot).
+    let deadline = Instant::now() + WAIT;
+    while let Ok(snap) = menel_proc::snapshot() {
+        if !snap.iter().any(|p| p.pid == pid) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "process {pid} is still alive");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(matches!(
+        c.list()[0].state,
+        SessionState::Killed | SessionState::Exited(_)
+    ));
+}
+
+#[test]
+fn metrics_arrive_about_once_per_second() {
+    // Metrics come from process inspection, which macOS lacks until M8.
+    if matches!(
+        menel_proc::snapshot(),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported
+    ) {
+        println!("SKIP: process inspection is not supported on this platform");
+        return;
+    }
+    let host = Host::start("metrics");
+    let mut c = host.client("t");
+    let info = c.spawn_shell("metrics");
+    let mut stamps = Vec::new();
+    while stamps.len() < 3 {
+        let m = c.expect(|m| match m {
+            HostMsg::Metrics(m) => Some(*m),
+            _ => None,
+        });
+        assert_eq!(m.scope, menel_ipc::msg::MetricsScope::Session(info.id));
+        assert!(m.procs >= 1);
+        stamps.push(Instant::now());
+    }
+    let gap = stamps[2] - stamps[1];
+    assert!(
+        gap > Duration::from_millis(500) && gap < Duration::from_millis(2500),
+        "metrics gap was {gap:?}"
+    );
+}
+
+#[test]
+fn slow_client_does_not_stall_others() {
+    let limits = Limits {
+        ring_bytes: 1 << 20,
+        queue_msgs: 256,
+        queue_bytes: 2 << 20,
+        ..Limits::default()
+    };
+    let dir = std::env::temp_dir().join(unique("slow"));
+    let host = Host::start_with(unique("slow"), dir, limits);
+    let mut fast = host.client("fast");
+    let info = fast.spawn_shell("flood");
+    fast.send(ClientMsg::Attach {
+        session: info.id,
+        from_seq: None,
+    });
+
+    // `slow` attaches and then never reads from its socket (no reader thread).
+    let mut slow = Client::raw(&host.name);
+    let hello = ClientMsg::Hello {
+        version: PROTOCOL_VERSION,
+        client: "slow".into(),
+    };
+    write_frame(&mut slow, &hello).unwrap();
+    write_frame(
+        &mut slow,
+        &ClientMsg::Attach {
+            session: info.id,
+            from_seq: None,
+        },
+    )
+    .unwrap();
+    // Make sure the host handled the attach before the flood starts.
+    thread::sleep(Duration::from_millis(500));
+    fast.list();
+
+    let flood = if is_windows() {
+        format!(
+            "for /l %i in (1,1,20000) do @echo menel-flood-line-{}\r\necho menel-done-%errorlevel%\r",
+            "x".repeat(200)
+        )
+    } else {
+        "yes menel-flood-line | head -c 30000000; echo menel-done-$((20+22))\r".to_string()
+    };
+    fast.input(info.id, &flood);
+    let marker = if is_windows() {
+        "menel-done-0"
+    } else {
+        "menel-done-42"
+    };
+    let chunks = fast.output_until(info.id, marker);
+    assert_contiguous(chunks[0].0 - 1, &chunks);
+    // The host is still responsive.
+    assert_eq!(fast.list().len(), 1);
+
+    // `slow` was dropped by the host: once it reads, its stream ends instead of growing forever.
+    // (The host already shut the connection down; a late request may fail with a broken pipe.)
+    let _ = write_frame(&mut slow, &ClientMsg::List);
+    let mut reader = slow.try_clone().unwrap();
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        while let Ok(Some(m)) = read_frame::<_, HostMsg>(&mut reader) {
+            if tx.send(m).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(_) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => panic!("slow client was never disconnected"),
+        }
+    }
+}
+
+#[test]
+fn dropped_slow_client_is_cut_without_any_further_request() {
+    let limits = Limits {
+        ring_bytes: 1 << 20,
+        queue_msgs: 64,
+        queue_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    let dir = std::env::temp_dir().join(unique("cut"));
+    let host = Host::start_with(unique("cut"), dir, limits);
+    let mut fast = host.client("fast");
+    let info = fast.spawn_shell("flood");
+    fast.send(ClientMsg::Attach {
+        session: info.id,
+        from_seq: None,
+    });
+    // `slow` attaches and never reads and never sends anything else.
+    let mut slow = Client::raw(&host.name);
+    write_frame(
+        &mut slow,
+        &ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            client: "slow".into(),
+        },
+    )
+    .unwrap();
+    write_frame(
+        &mut slow,
+        &ClientMsg::Attach {
+            session: info.id,
+            from_seq: None,
+        },
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(500));
+    fast.list();
+    let flood = if is_windows() {
+        format!(
+            "for /l %i in (1,1,20000) do @echo menel-flood-line-{}\r\necho menel-done-%errorlevel%\r",
+            "x".repeat(200)
+        )
+    } else {
+        "yes menel-flood-line | head -c 30000000; echo menel-done-$((20+22))\r".to_string()
+    };
+    fast.input(info.id, &flood);
+    let marker = if is_windows() {
+        "menel-done-0"
+    } else {
+        "menel-done-42"
+    };
+    fast.output_until(info.id, marker);
+
+    // The host shut the connection down when it dropped `slow`: reading it ends (after the data
+    // already buffered) without `slow` sending anything.
+    let mut reader = slow.try_clone().unwrap();
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        while let Ok(Some(_)) = read_frame::<_, HostMsg>(&mut reader) {}
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(WAIT).is_ok(),
+        "the dropped client's connection was never closed by the host"
+    );
+}
+
+#[test]
+fn restart_marks_running_sessions_lost() {
+    let dir = std::env::temp_dir().join(unique("lost"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mk = |id: u64, state| SessionInfo {
+        id: SessionId(id),
+        name: format!("old-{id}"),
+        kind: SessionKind::Native,
+        state,
+        size: Size { cols: 80, rows: 24 },
+        created_ms: 1,
+        pid: Some(4242),
+        last_seq: 10,
+    };
+    let file = StateFile {
+        version: 1,
+        next_session_id: 8,
+        next_agent_id: 1,
+        next_attention_id: 1,
+        sessions: vec![
+            mk(5, SessionState::Running),
+            mk(6, SessionState::Booting),
+            mk(7, SessionState::Exited(Some(0))),
+        ],
+    };
+    state::save(&dir, &file).unwrap();
+
+    let mut host = Host::start_with(unique("lost"), dir.clone(), Limits::default());
+    let mut c = host.client("t");
+    let listed = c.list();
+    let states: Vec<_> = listed.iter().map(|s| (s.id.0, s.state)).collect();
+    assert_eq!(
+        states,
+        vec![
+            (5, SessionState::Lost),
+            (6, SessionState::Lost),
+            (7, SessionState::Exited(Some(0)))
+        ]
+    );
+    assert!(
+        listed
+            .iter()
+            .all(|s| s.state == SessionState::Exited(Some(0)) || s.pid.is_none())
+    );
+    // Lost sessions cannot be attached; ids are never reused.
+    c.send(ClientMsg::Attach {
+        session: SessionId(5),
+        from_seq: None,
+    });
+    c.expect(|m| {
+        matches!(
+            m,
+            HostMsg::Error {
+                code: ErrorCode::BadRequest,
+                ..
+            }
+        )
+        .then_some(())
+    });
+    let fresh = c.spawn_shell("fresh");
+    assert_eq!(fresh.id, SessionId(8));
+    drop(c);
+    host.shutdown();
+
+    // A second restart on the same directory keeps the history and the allocator.
+    let mut host2 = Host::start_with(unique("lost2"), dir.clone(), Limits::default());
+    let mut c2 = host2.client("t");
+    let listed = c2.list();
+    assert_eq!(listed.len(), 4);
+    assert_eq!(listed[3].id, SessionId(8));
+    assert_eq!(listed[3].state, SessionState::Killed);
+    assert_eq!(c2.spawn_shell("again").id, SessionId(9));
+    drop(c2);
+    host2.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn second_host_on_same_name_fails() {
+    let host = Host::start("dup");
+    let dir2 = std::env::temp_dir().join(unique("dup2"));
+    let err = run(HostConfig::new(host.name.clone(), dir2.clone())).expect_err("must not start");
+    assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
+    let _ = std::fs::remove_dir_all(dir2);
+}
+
+#[test]
+fn wsl_spawn_without_backend_fails_cleanly() {
+    let host = Host::start("nowsl");
+    let mut c = host.client("t");
+    let mut spec = shell_spec("wsl");
+    spec.kind = SessionKind::Wsl {
+        distro: "Debian".into(),
+    };
+    c.send(ClientMsg::Spawn(spec));
+    c.expect(|m| {
+        matches!(
+            m,
+            HostMsg::Error {
+                code: ErrorCode::SpawnFailed,
+                ..
+            }
+        )
+        .then_some(())
+    });
+    let mut bad = shell_spec("bad");
+    bad.program = "menel-no-such-program".into();
+    c.send(ClientMsg::Spawn(bad));
+    c.expect(|m| {
+        matches!(
+            m,
+            HostMsg::Error {
+                code: ErrorCode::SpawnFailed,
+                ..
+            }
+        )
+        .then_some(())
+    });
+    assert!(
+        c.list().is_empty(),
+        "failed spawns must not leave sessions behind"
+    );
+}

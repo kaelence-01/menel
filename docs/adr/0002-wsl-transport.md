@@ -1,6 +1,6 @@
 # ADR-0002 — WSL2 session transport: `menel-guest` first, ConPTY fallback
 
-- **Status:** Accepted (2026-11-22), with the transport channel to confirm in M3 (see Decision 3)
+- **Status:** Accepted (2026-11-22). Decision 3 confirmed in M3: stdio of `wsl.exe`
 - **Date:** 2026-11-22
 
 ## Context
@@ -76,6 +76,13 @@ Linux backend built for the guest is also the base of native Linux (M7) and macO
 
 - The stdio and vsock transports both fail to deliver acceptable throughput or reliability in M3.
 - A future WSL release exposes the Linux process tree to Windows.
+
+## M3 confirmation (Decision 3)
+
+M3 runs `menel-guest --stdio` through plain `wsl.exe` pipes, started by the host with
+`GuestBackend`. The real Windows path was measured with 200 000 lines of `menel-bench plain`:
+**~1.05–1.09M lines/s with 0 gaps**. That is about 4.5× ConPTY and close to the spike's TCP,
+with no network listener at all. Hyper-V sockets are not needed. The spike's TCP mode was removed.
 
 ## Not yet tested
 

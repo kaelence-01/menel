@@ -12,6 +12,7 @@ it. Accepted ADRs are not rewritten; a later ADR supersedes them.
 | 0004 | Window, UI and renderer: `winit` + `wgpu` vs GPUI | Pending | Start of M4 |
 | [0005](0005-agent-session.md) | Session and agent model | Proposed (v1) | v1 in M2, final with M3 calibration |
 | [0006](0006-cross-platform.md) | Cross-platform: portable by design, Windows first | Accepted | M0 |
+| [0007](0007-local-ipc-security.md) | Local IPC security: same user, no network listeners | Accepted | M3 |
 
 ## Template
 

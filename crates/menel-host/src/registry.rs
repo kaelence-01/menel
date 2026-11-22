@@ -1,0 +1,936 @@
+//! The host core: session registry, output ring buffers, terminal engines and client routing.
+//!
+//! One *core thread* owns all of this state and consumes a single [`Cmd`] channel fed by
+//! backends (through a small bridge thread), client connections and spawn workers. Nothing in
+//! the core blocks on I/O:
+//!
+//! - writes to a session (input, resize, query replies) go through a per-session I/O thread;
+//! - `kill` and `Backend::spawn` run on short-lived worker threads;
+//! - messages to clients go to a bounded per-client queue ([`Sink`]) drained by that client's
+//!   writer thread. **A client whose queue overflows (message count or queued bytes) is
+//!   disconnected** from the host's side: it is removed from every session and its queue is
+//!   closed, so a slow or stuck client can never stall the host or other clients. It can
+//!   reconnect and `Attach` with `from_seq` to resume without loss while the ring still has the
+//!   chunks, or get a fresh `Snapshot` otherwise.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
+};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
+use menel_ipc::msg::{
+    ClientMsg, ErrorCode, HostMsg, PROTOCOL_VERSION, SessionId, SessionInfo, SessionKind,
+    SessionSpec, SessionState, Size,
+};
+use menel_ipc::transport::Connection;
+
+use crate::Limits;
+use crate::agents::Agents;
+use crate::backend::{Backend, BackendEvent, SessionHandle};
+use crate::state::{self, StateFile};
+use menel_agent::AgentTemplate;
+
+/// Identifier of a connected client (host-local).
+pub(crate) type ClientId = u64;
+
+/// Granularity of the core loop's housekeeping (debounced persistence, expiry of finished
+/// sessions).
+const TICK: Duration = Duration::from_millis(250);
+/// Period of the agent detector's timer (the ticker thread sends `Cmd::Tick`).
+const AGENT_TICK: Duration = Duration::from_millis(500);
+/// Minimum time between two debounced writes of `state.json`.
+const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
+/// Largest output chunk the core builds by merging queued backend chunks.
+const COALESCE_MAX: usize = 64 * 1024;
+/// How long `Shutdown` waits for killed sessions to report their exit.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Everything the core thread reacts to.
+pub(crate) enum Cmd {
+    /// An event from a backend.
+    Backend(BackendEvent),
+    /// A client finished the `Hello` handshake.
+    Connect {
+        id: ClientId,
+        name: String,
+        sink: Sink,
+    },
+    /// A request from a connected client.
+    Client(ClientId, ClientMsg),
+    /// A connection ended.
+    Disconnect(ClientId),
+    /// Agent detector timer (quiet and idle windows).
+    Tick,
+    /// A spawn worker finished.
+    SpawnDone {
+        session: SessionId,
+        result: io::Result<Box<dyn SessionHandle>>,
+    },
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bounded per-client outgoing queue
+// ---------------------------------------------------------------------------------------------
+
+fn cost(msg: &HostMsg) -> usize {
+    match msg {
+        HostMsg::Output { bytes, .. } => bytes.len() + 32,
+        HostMsg::Snapshot { vt, .. } => vt.len() + 64,
+        _ => 128,
+    }
+}
+
+/// Core-side end of a client's outgoing queue.
+pub(crate) struct Sink {
+    tx: SyncSender<HostMsg>,
+    queued: Arc<AtomicUsize>,
+    max_bytes: usize,
+    /// Cleared by the core when it drops the client; the connection's reader thread watches it.
+    pub(crate) alive: Arc<AtomicBool>,
+    /// A clone of the client's connection, used to cut it when the core drops the client so the
+    /// client's reader and writer threads (possibly blocked in I/O) end promptly.
+    closer: Option<Connection>,
+}
+
+/// Writer-thread end of a client's outgoing queue.
+pub(crate) struct Outbox {
+    rx: Receiver<HostMsg>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl Outbox {
+    /// Blocks for the next message; `None` once the core closed the queue and it is drained.
+    pub(crate) fn next(&self) -> Option<HostMsg> {
+        let msg = self.rx.recv().ok()?;
+        self.queued.fetch_sub(cost(&msg), Ordering::AcqRel);
+        Some(msg)
+    }
+}
+
+impl Sink {
+    /// Creates a queue holding at most `limits.queue_msgs` messages / `limits.queue_bytes` bytes.
+    pub(crate) fn channel(limits: &Limits) -> (Sink, Outbox) {
+        let (tx, rx) = sync_channel(limits.queue_msgs);
+        let queued = Arc::new(AtomicUsize::new(0));
+        (
+            Sink {
+                tx,
+                queued: queued.clone(),
+                max_bytes: limits.queue_bytes,
+                alive: Arc::new(AtomicBool::new(true)),
+                closer: None,
+            },
+            Outbox { rx, queued },
+        )
+    }
+
+    /// Registers the connection to shut down when the client is dropped.
+    pub(crate) fn set_closer(&mut self, conn: Connection) {
+        self.closer = Some(conn);
+    }
+
+    /// Cuts the connection (idempotent), unblocking its threads.
+    fn close(&self) {
+        if let Some(c) = &self.closer {
+            let _ = c.shutdown();
+        }
+    }
+
+    /// Queues `msg` without blocking; `false` means the client is too slow (or gone).
+    fn send(&self, msg: HostMsg) -> bool {
+        let c = cost(&msg);
+        if self.queued.fetch_add(c, Ordering::AcqRel) + c > self.max_bytes {
+            self.queued.fetch_sub(c, Ordering::AcqRel);
+            return false;
+        }
+        match self.tx.try_send(msg) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.queued.fetch_sub(c, Ordering::AcqRel);
+                false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output ring
+// ---------------------------------------------------------------------------------------------
+
+/// Bounded history of output chunks, oldest dropped first.
+struct Ring {
+    chunks: VecDeque<(u64, Arc<Vec<u8>>)>,
+    bytes: usize,
+    cap: usize,
+}
+
+impl Ring {
+    fn new(cap: usize) -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            bytes: 0,
+            cap,
+        }
+    }
+
+    fn push(&mut self, seq: u64, bytes: Arc<Vec<u8>>) {
+        self.bytes += bytes.len();
+        self.chunks.push_back((seq, bytes));
+        while self.bytes > self.cap {
+            match self.chunks.pop_front() {
+                Some((_, b)) => self.bytes -= b.len(),
+                None => break,
+            }
+        }
+    }
+
+    /// Sequence number of the oldest chunk still held (`last_seq + 1` when empty).
+    fn oldest(&self, last_seq: u64) -> u64 {
+        self.chunks.front().map_or(last_seq + 1, |(s, _)| *s)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sessions and clients
+// ---------------------------------------------------------------------------------------------
+
+enum IoCmd {
+    Write(Vec<u8>),
+    Resize(Size),
+}
+
+/// Handle and I/O thread of a live session.
+struct Io {
+    tx: Sender<IoCmd>,
+    handle: Arc<dyn SessionHandle>,
+}
+
+/// Spawn in progress.
+struct Boot {
+    requester: ClientId,
+    /// The leader exited before the spawn worker reported back; applied at `SpawnDone`.
+    early_exit: Option<Option<i32>>,
+}
+
+struct Session {
+    info: SessionInfo,
+    /// `None` for sessions loaded as `Lost` from a previous host run.
+    engine: Option<AlacrittyEngine>,
+    ring: Ring,
+    io: Option<Io>,
+    attached: BTreeSet<ClientId>,
+    kill_requested: bool,
+    boot: Option<Boot>,
+    /// When the session ended; after `Limits::finished_retain` without an attached client its
+    /// engine and ring are dropped (the metadata stays until `Forget`).
+    finished_at: Option<Instant>,
+}
+
+impl Session {
+    fn is_active(&self) -> bool {
+        matches!(
+            self.info.state,
+            SessionState::Booting | SessionState::Running
+        )
+    }
+}
+
+struct Client {
+    sink: Sink,
+    /// The client is a real terminal (`Hello.client` starts with `tty:`).
+    tty: bool,
+}
+
+/// The pieces the core needs from the outside world.
+pub(crate) struct CoreParts {
+    pub rx: Receiver<Cmd>,
+    pub cmd_tx: Sender<Cmd>,
+    pub native: Arc<dyn Backend>,
+    pub guest: Option<Arc<dyn Backend>>,
+    pub limits: Limits,
+    pub state_dir: PathBuf,
+    pub state: StateFile,
+    pub agent_templates: Vec<AgentTemplate>,
+}
+
+/// The core thread's state.
+pub(crate) struct Core {
+    rx: Receiver<Cmd>,
+    cmd_tx: Sender<Cmd>,
+    events_tx: Sender<BackendEvent>,
+    native: Arc<dyn Backend>,
+    guest: Option<Arc<dyn Backend>>,
+    limits: Limits,
+    state_dir: PathBuf,
+    next_session: u64,
+    sessions: BTreeMap<SessionId, Session>,
+    clients: HashMap<ClientId, Client>,
+    agents: Agents,
+    dirty: bool,
+    last_save: Instant,
+    last_tick: Instant,
+    shutdown_deadline: Option<Instant>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn err(code: ErrorCode, message: impl Into<String>) -> HostMsg {
+    HostMsg::Error {
+        code,
+        message: message.into(),
+    }
+}
+
+impl Core {
+    /// Builds the core and starts the backend-event bridge thread.
+    pub(crate) fn new(parts: CoreParts) -> io::Result<Core> {
+        let (events_tx, events_rx) = channel::<BackendEvent>();
+        let bridge_tx = parts.cmd_tx.clone();
+        thread::Builder::new()
+            .name("menel-bridge".into())
+            .spawn(move || {
+                for ev in events_rx {
+                    if bridge_tx.send(Cmd::Backend(ev)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        let tick_tx = parts.cmd_tx.clone();
+        thread::Builder::new()
+            .name("menel-ticker".into())
+            .spawn(move || {
+                // Ends when the core is gone (its receiver dropped).
+                loop {
+                    thread::sleep(AGENT_TICK);
+                    if tick_tx.send(Cmd::Tick).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        let mut sessions = BTreeMap::new();
+        for info in parts.state.sessions {
+            sessions.insert(
+                info.id,
+                Session {
+                    info,
+                    engine: None,
+                    ring: Ring::new(0),
+                    io: None,
+                    attached: BTreeSet::new(),
+                    kill_requested: false,
+                    boot: None,
+                    finished_at: Some(Instant::now()),
+                },
+            );
+        }
+        Ok(Core {
+            rx: parts.rx,
+            cmd_tx: parts.cmd_tx,
+            events_tx,
+            native: parts.native,
+            guest: parts.guest,
+            limits: parts.limits,
+            state_dir: parts.state_dir,
+            next_session: parts.state.next_session_id,
+            sessions,
+            clients: HashMap::new(),
+            agents: Agents::with_templates(
+                parts.agent_templates,
+                parts.state.next_agent_id,
+                parts.state.next_attention_id,
+            ),
+            dirty: false,
+            last_save: Instant::now(),
+            last_tick: Instant::now(),
+            shutdown_deadline: None,
+        })
+    }
+
+    /// Runs until a `Shutdown` request has been carried out.
+    pub(crate) fn run(mut self) {
+        let mut carry: Option<Cmd> = None;
+        loop {
+            let cmd = match carry.take() {
+                Some(c) => Some(c),
+                None => match self.rx.recv_timeout(TICK) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
+            };
+            match cmd {
+                Some(Cmd::Backend(BackendEvent::Output { session, mut bytes })) => {
+                    // Under a flood merge queued chunks of the same session into one (fewer
+                    // messages and sequence numbers; the byte stream is unchanged).
+                    while bytes.len() < COALESCE_MAX {
+                        match self.rx.try_recv() {
+                            Ok(Cmd::Backend(BackendEvent::Output {
+                                session: s,
+                                bytes: more,
+                            })) if s == session => {
+                                bytes.extend_from_slice(&more);
+                            }
+                            Ok(other) => {
+                                carry = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    self.on_output(session, bytes);
+                }
+                Some(other) => self.handle(other),
+                None => {}
+            }
+            self.housekeeping();
+            if let Some(deadline) = self.shutdown_deadline
+                && (!self.sessions.values().any(Session::is_active) || Instant::now() >= deadline)
+            {
+                break;
+            }
+        }
+        self.persist();
+    }
+
+    fn housekeeping(&mut self) {
+        if self.last_tick.elapsed() >= TICK {
+            self.last_tick = Instant::now();
+            self.expire_finished();
+        }
+        if self.dirty && self.last_save.elapsed() >= SAVE_DEBOUNCE {
+            self.persist();
+        }
+    }
+
+    /// Drops the engine and ring of sessions that ended long enough ago with no client attached
+    /// (their metadata stays; `Forget` removes it).
+    fn expire_finished(&mut self) {
+        let retain = self.limits.finished_retain;
+        for s in self.sessions.values_mut() {
+            if s.engine.is_some()
+                && s.attached.is_empty()
+                && s.finished_at.is_some_and(|t| t.elapsed() >= retain)
+            {
+                s.engine = None;
+                s.ring = Ring::new(0);
+            }
+        }
+    }
+
+    fn persist(&mut self) {
+        let (next_agent_id, next_attention_id) = self.agents.next_ids();
+        let file = StateFile {
+            version: 1,
+            next_session_id: self.next_session,
+            next_agent_id,
+            next_attention_id,
+            sessions: self.sessions.values().map(|s| s.info.clone()).collect(),
+        };
+        if let Err(e) = state::save(&self.state_dir, &file) {
+            eprintln!("menel-host: cannot write state: {e}");
+        }
+        self.dirty = false;
+        self.last_save = Instant::now();
+    }
+
+    // ----- delivery ---------------------------------------------------------------------
+
+    fn deliver(&mut self, id: ClientId, msg: HostMsg) {
+        let ok = match self.clients.get(&id) {
+            Some(c) => c.sink.send(msg),
+            None => return,
+        };
+        if !ok {
+            eprintln!("menel-host: client {id} is too slow; disconnected");
+            self.remove_client(id);
+        }
+    }
+
+    fn broadcast(&mut self, msg: HostMsg) {
+        let ids: Vec<ClientId> = self.clients.keys().copied().collect();
+        for id in ids {
+            self.deliver(id, msg.clone());
+        }
+    }
+
+    /// Broadcasts agent and attention messages; new ids make the state worth persisting.
+    fn broadcast_agent_msgs(&mut self, msgs: Vec<HostMsg>) {
+        if !msgs.is_empty() {
+            self.dirty = true;
+        }
+        for m in msgs {
+            self.broadcast(m);
+        }
+    }
+
+    fn remove_client(&mut self, id: ClientId) {
+        if let Some(c) = self.clients.remove(&id) {
+            c.sink.alive.store(false, Ordering::Release);
+            c.sink.close();
+        }
+        for s in self.sessions.values_mut() {
+            s.attached.remove(&id);
+        }
+    }
+
+    // ----- dispatch ---------------------------------------------------------------------
+
+    fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Backend(ev) => self.on_backend(ev),
+            Cmd::Connect { id, name, sink } => {
+                let tty = name.starts_with("tty:");
+                self.clients.insert(id, Client { sink, tty });
+                self.deliver(
+                    id,
+                    HostMsg::Hello {
+                        version: PROTOCOL_VERSION,
+                        host_pid: std::process::id(),
+                    },
+                );
+                self.send_state(id);
+            }
+            Cmd::Tick => {
+                let out = self.agents.tick(now_ms());
+                self.broadcast_agent_msgs(out);
+            }
+            Cmd::Disconnect(id) => self.remove_client(id),
+            Cmd::Client(id, msg) => self.on_client(id, msg),
+            Cmd::SpawnDone { session, result } => self.on_spawn_done(session, result),
+        }
+    }
+
+    fn on_client(&mut self, id: ClientId, msg: ClientMsg) {
+        if !self.clients.contains_key(&id) {
+            return;
+        }
+        match msg {
+            ClientMsg::Hello { .. } => {
+                self.deliver(id, err(ErrorCode::BadRequest, "unexpected Hello"))
+            }
+            ClientMsg::List => self.send_state(id),
+            ClientMsg::Spawn(spec) => self.spawn(id, spec),
+            ClientMsg::Input { session, bytes } => self.input(id, session, bytes),
+            ClientMsg::Resize { session, size } => self.resize(id, session, size),
+            ClientMsg::Kill { session } => self.kill(id, session),
+            ClientMsg::Attach { session, from_seq } => self.attach(id, session, from_seq),
+            ClientMsg::Detach { session } => {
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    s.attached.remove(&id);
+                }
+            }
+            ClientMsg::AckAttention { id: item } => {
+                let out = self.agents.on_ack(item);
+                self.broadcast_agent_msgs(out);
+            }
+            ClientMsg::Notify { session, text } => {
+                let out = self.agents.on_notify(session, &text, now_ms());
+                self.broadcast_agent_msgs(out);
+            }
+            ClientMsg::Shutdown => self.begin_shutdown(),
+            ClientMsg::Forget { session } => self.forget(id, session),
+        }
+    }
+
+    /// Brings one client up to date: the session list, the agents currently detected and one
+    /// `Attention` per open item (sent on `Hello` and on `List`).
+    fn send_state(&mut self, id: ClientId) {
+        let infos = self.sessions.values().map(|s| s.info.clone()).collect();
+        self.deliver(id, HostMsg::Sessions(infos));
+        self.deliver(id, HostMsg::Agents(self.agents.agents()));
+        for item in self.agents.attention() {
+            self.deliver(id, HostMsg::Attention(item));
+        }
+    }
+
+    /// Removes a finished session entirely: metadata, ring, engine and its attention items.
+    fn forget(&mut self, client: ClientId, id: SessionId) {
+        match self.sessions.get(&id) {
+            None => {
+                return self.deliver(
+                    client,
+                    err(ErrorCode::UnknownSession, format!("no session {}", id.0)),
+                );
+            }
+            Some(s) if s.is_active() => {
+                return self.deliver(
+                    client,
+                    err(
+                        ErrorCode::BadRequest,
+                        "session is still running; kill it before forgetting it",
+                    ),
+                );
+            }
+            Some(_) => {}
+        }
+        self.sessions.remove(&id);
+        self.dirty = true;
+        let out = self.agents.forget_session(id);
+        self.broadcast_agent_msgs(out);
+    }
+
+    // ----- requests ---------------------------------------------------------------------
+
+    fn spawn(&mut self, client: ClientId, spec: SessionSpec) {
+        if self.shutdown_deadline.is_some() {
+            return self.deliver(client, err(ErrorCode::Internal, "host is shutting down"));
+        }
+        if spec.size.cols == 0 || spec.size.rows == 0 {
+            return self.deliver(
+                client,
+                err(ErrorCode::BadRequest, "terminal size must be non-zero"),
+            );
+        }
+        let backend = match &spec.kind {
+            SessionKind::Native => self.native.clone(),
+            SessionKind::Wsl { .. } => match &self.guest {
+                Some(g) => g.clone(),
+                None => {
+                    return self.deliver(
+                        client,
+                        err(
+                            ErrorCode::SpawnFailed,
+                            "no WSL backend is configured on this host",
+                        ),
+                    );
+                }
+            },
+        };
+        let id = SessionId(self.next_session);
+        self.next_session += 1;
+        let info = SessionInfo {
+            id,
+            name: spec.name.clone(),
+            kind: spec.kind.clone(),
+            state: SessionState::Booting,
+            size: spec.size,
+            created_ms: now_ms(),
+            pid: None,
+            last_seq: 0,
+        };
+        self.sessions.insert(
+            id,
+            Session {
+                info,
+                engine: Some(AlacrittyEngine::new(spec.size.cols, spec.size.rows)),
+                ring: Ring::new(self.limits.ring_bytes),
+                io: None,
+                attached: BTreeSet::new(),
+                kill_requested: false,
+                boot: Some(Boot {
+                    requester: client,
+                    early_exit: None,
+                }),
+                finished_at: None,
+            },
+        );
+        let (events, cmd_tx) = (self.events_tx.clone(), self.cmd_tx.clone());
+        let worker = thread::Builder::new()
+            .name(format!("menel-spawn-{}", id.0))
+            .spawn(move || {
+                let result = backend.spawn(id, &spec, events);
+                let _ = cmd_tx.send(Cmd::SpawnDone {
+                    session: id,
+                    result,
+                });
+            });
+        if let Err(e) = worker {
+            self.sessions.remove(&id);
+            self.deliver(
+                client,
+                err(
+                    ErrorCode::SpawnFailed,
+                    format!("cannot start spawn worker: {e}"),
+                ),
+            );
+        }
+    }
+
+    fn on_spawn_done(&mut self, id: SessionId, result: io::Result<Box<dyn SessionHandle>>) {
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let Some(boot) = s.boot.take() else {
+            return;
+        };
+        match result {
+            Err(e) => {
+                self.sessions.remove(&id);
+                self.dirty = true;
+                self.deliver(boot.requester, err(ErrorCode::SpawnFailed, e.to_string()));
+            }
+            Ok(handle) => {
+                let handle: Arc<dyn SessionHandle> = Arc::from(handle);
+                let (tx, rx) = channel::<IoCmd>();
+                let worker_handle = handle.clone();
+                let spawned = thread::Builder::new()
+                    .name(format!("menel-io-{}", id.0))
+                    .spawn(move || {
+                        for cmd in rx {
+                            let _ = match cmd {
+                                IoCmd::Write(b) => worker_handle.write(&b),
+                                IoCmd::Resize(sz) => worker_handle.resize(sz),
+                            };
+                        }
+                    });
+                if let Err(e) = spawned {
+                    kill_in_background(handle);
+                    self.sessions.remove(&id);
+                    return self
+                        .deliver(boot.requester, err(ErrorCode::SpawnFailed, e.to_string()));
+                }
+                s.info.pid = handle.pid();
+                s.info.state = SessionState::Running;
+                let kill_now = s.kill_requested;
+                if kill_now {
+                    kill_in_background(handle.clone());
+                }
+                s.io = Some(Io { tx, handle });
+                let info = s.info.clone();
+                self.broadcast(HostMsg::SessionCreated(info));
+                self.persist();
+                if let Some(code) = boot.early_exit {
+                    self.finish(id, code);
+                }
+            }
+        }
+    }
+
+    fn input(&mut self, client: ClientId, id: SessionId, bytes: Vec<u8>) {
+        let Some(s) = self.sessions.get(&id) else {
+            return self.deliver(
+                client,
+                err(ErrorCode::UnknownSession, format!("no session {}", id.0)),
+            );
+        };
+        let Some(io) = &s.io else {
+            return self.deliver(client, err(ErrorCode::BadRequest, "session is not running"));
+        };
+        let _ = io.tx.send(IoCmd::Write(bytes));
+        let out = self.agents.on_input(id, now_ms());
+        self.broadcast_agent_msgs(out);
+    }
+
+    fn resize(&mut self, client: ClientId, id: SessionId, size: Size) {
+        if size.cols == 0 || size.rows == 0 {
+            return self.deliver(
+                client,
+                err(ErrorCode::BadRequest, "terminal size must be non-zero"),
+            );
+        }
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return self.deliver(
+                client,
+                err(ErrorCode::UnknownSession, format!("no session {}", id.0)),
+            );
+        };
+        if let Some(e) = &mut s.engine {
+            e.resize(size.cols, size.rows);
+        }
+        s.info.size = size;
+        if let Some(io) = &s.io {
+            let _ = io.tx.send(IoCmd::Resize(size));
+        }
+        self.dirty = true;
+    }
+
+    fn kill(&mut self, client: ClientId, id: SessionId) {
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return self.deliver(
+                client,
+                err(ErrorCode::UnknownSession, format!("no session {}", id.0)),
+            );
+        };
+        if !s.is_active() {
+            return;
+        }
+        s.kill_requested = true;
+        if let Some(io) = &s.io {
+            kill_in_background(io.handle.clone());
+        }
+    }
+
+    fn attach(&mut self, client: ClientId, id: SessionId, from_seq: Option<u64>) {
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return self.deliver(
+                client,
+                err(ErrorCode::UnknownSession, format!("no session {}", id.0)),
+            );
+        };
+        let Some(engine) = &s.engine else {
+            return self.deliver(
+                client,
+                err(
+                    ErrorCode::BadRequest,
+                    "the session's screen is no longer retained (lost, or finished long ago); \
+                     nothing to attach to",
+                ),
+            );
+        };
+        s.attached.insert(client);
+        let last = s.info.last_seq;
+        // Replay only when the ring has every chunk after `n` and the replay fits comfortably
+        // in the client's queue; otherwise a snapshot is cheaper and cannot overflow it.
+        let replay_from = from_seq.filter(|&n| {
+            n <= last
+                && n + 1 >= s.ring.oldest(last)
+                && (last - n) as usize <= self.limits.queue_msgs / 2
+        });
+        let msgs: Vec<HostMsg> = match replay_from {
+            Some(n) => s
+                .ring
+                .chunks
+                .iter()
+                .filter(|(seq, _)| *seq > n)
+                .map(|(seq, b)| HostMsg::Output {
+                    session: id,
+                    seq: *seq,
+                    bytes: b.as_ref().clone(),
+                })
+                .collect(),
+            None => vec![HostMsg::Snapshot {
+                session: id,
+                seq: last,
+                size: s.info.size,
+                vt: engine.snapshot_vt(),
+            }],
+        };
+        for m in msgs {
+            self.deliver(client, m);
+        }
+    }
+
+    fn begin_shutdown(&mut self) {
+        if self.shutdown_deadline.is_some() {
+            return;
+        }
+        self.shutdown_deadline = Some(Instant::now() + SHUTDOWN_GRACE);
+        for s in self.sessions.values_mut().filter(|s| s.is_active()) {
+            s.kill_requested = true;
+            if let Some(io) = &s.io {
+                kill_in_background(io.handle.clone());
+            }
+        }
+    }
+
+    // ----- backend events ---------------------------------------------------------------
+
+    fn on_backend(&mut self, ev: BackendEvent) {
+        match ev {
+            BackendEvent::Output { session, bytes } => self.on_output(session, bytes),
+            BackendEvent::Exited { session, code } => {
+                let Some(s) = self.sessions.get_mut(&session) else {
+                    return;
+                };
+                if let Some(boot) = &mut s.boot {
+                    boot.early_exit = Some(code);
+                } else {
+                    self.finish(session, code);
+                }
+            }
+            BackendEvent::Metrics { session, metrics } => {
+                if self.sessions.get(&session).is_some_and(Session::is_active) {
+                    self.broadcast(HostMsg::Metrics(metrics));
+                }
+            }
+            BackendEvent::ProcTree { session, procs } => {
+                // A late sample of a session that already ended must not resurrect agents.
+                if self.sessions.get(&session).is_some_and(Session::is_active) {
+                    let out = self.agents.on_proc_tree(session, &procs, now_ms());
+                    self.broadcast_agent_msgs(out);
+                }
+            }
+            BackendEvent::BackendError { session, message } => match session {
+                Some(s) => eprintln!("menel-host: backend error (session {}): {message}", s.0),
+                None => eprintln!("menel-host: backend error: {message}"),
+            },
+        }
+    }
+
+    fn on_output(&mut self, id: SessionId, bytes: Vec<u8>) {
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let Some(engine) = &mut s.engine else {
+            return;
+        };
+        s.info.last_seq += 1;
+        let seq = s.info.last_seq;
+        engine.feed(&bytes);
+        let events = engine.drain_events();
+        let bytes = Arc::new(bytes);
+        s.ring.push(seq, bytes.clone());
+        let attached: Vec<ClientId> = s.attached.iter().copied().collect();
+        let has_tty = attached
+            .iter()
+            .any(|c| self.clients.get(c).is_some_and(|c| c.tty));
+        let io_tx = s.io.as_ref().map(|io| io.tx.clone());
+        for c in attached {
+            self.deliver(
+                c,
+                HostMsg::Output {
+                    session: id,
+                    seq,
+                    bytes: bytes.as_ref().clone(),
+                },
+            );
+        }
+        let now = now_ms();
+        let mut out = self.agents.on_output(id, &bytes, now);
+        for ev in events {
+            match ev {
+                EngineEvent::Reply(reply) => {
+                    // Host policy (see `TerminalEngine`): answer queries only when no real
+                    // terminal is attached to answer them itself.
+                    if !has_tty && let Some(tx) = &io_tx {
+                        let _ = tx.send(IoCmd::Write(reply));
+                    }
+                }
+                other => out.extend(self.agents.on_engine_event(id, &other, now)),
+            }
+        }
+        self.broadcast_agent_msgs(out);
+    }
+
+    /// The leader of `id` is gone: record the final state and tell everyone.
+    fn finish(&mut self, id: SessionId, code: Option<i32>) {
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        if !s.is_active() {
+            return;
+        }
+        let killed = s.kill_requested;
+        s.info.state = if killed {
+            SessionState::Killed
+        } else {
+            SessionState::Exited(code)
+        };
+        let state = s.info.state;
+        s.io = None;
+        s.finished_at = Some(Instant::now());
+        self.dirty = true;
+        self.broadcast(HostMsg::SessionState { session: id, state });
+        let out = self.agents.on_exit(id, code, killed, now_ms());
+        self.broadcast_agent_msgs(out);
+    }
+}
+
+fn kill_in_background(handle: Arc<dyn SessionHandle>) {
+    let _ = thread::Builder::new()
+        .name("menel-kill".into())
+        .spawn(move || {
+            let _ = handle.kill();
+        });
+}

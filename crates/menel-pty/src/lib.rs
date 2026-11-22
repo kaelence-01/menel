@@ -1,13 +1,16 @@
 //! Pseudo-terminal abstraction.
 //!
 //! Responsibility: spawn a child process attached to a PTY and expose resize, wait and kill.
-//! Backends are ConPTY on Windows and `openpty` on Unix; they land in milestone M2.
+//! Backends are ConPTY on Windows ([`backend::ConPty`]) and a POSIX PTY on Unix
+//! (`backend::UnixPty`).
 //!
 //! OS-specific code: ALLOWED here (ADR-006), confined to the [`backend`] module.
 
 pub mod backend;
 pub mod cmdline;
 pub mod text;
+
+pub use backend::spawn_native;
 
 use std::io;
 use std::path::PathBuf;
@@ -68,11 +71,15 @@ impl PtyCommand {
 /// Output is delivered as byte chunks over a bounded channel: when the consumer is slow the
 /// backend's reader thread blocks (backpressure), so bytes are never dropped. The channel
 /// disconnects when the output stream ends.
-// DRAFT(M2): the Unix backend does not implement this yet; the exit code type may widen to carry
-// signal information there.
+///
+/// The output receiver is handed out exactly once with [`Pty::take_output`]; the receiver is
+/// `Send` but not `Sync`, so it lives with a single consumer thread while the control object
+/// (everything else here) stays shareable between threads. Keep draining (or drop) the receiver
+/// while the control object is being dropped, otherwise the backend's shutdown may wait on a full
+/// channel.
 pub trait Pty {
-    /// Receiving end of the output channel.
-    fn output(&self) -> &Receiver<Vec<u8>>;
+    /// Hands out the receiving end of the output channel. Returns `None` after the first call.
+    fn take_output(&self) -> Option<Receiver<Vec<u8>>>;
 
     /// Writes all of `data` to the child's input.
     fn write_all(&self, data: &[u8]) -> io::Result<()>;

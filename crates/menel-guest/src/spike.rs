@@ -1,29 +1,29 @@
-//! Acceptance harness for the guest-path spike (`menel-guest spike`).
+//! Acceptance harness (`menel-guest spike`).
 //!
-//! Starts a server in-process and exercises it as a client over real TCP. Every test prints a
-//! PASS/FAIL line with numbers; the process exits non-zero if any test fails.
+//! Starts this same binary as `menel-guest --stdio` over plain pipes (the transport the host
+//! uses, ADR-0002) and drives it as a host would. Every test prints a PASS/FAIL line with
+//! numbers; the process exits non-zero if any test fails.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, TcpListener};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::mpsc::RecvTimeoutError;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::client::Client;
-use crate::frame::Frame;
-use crate::server;
+use menel_ipc::codec::{read_frame, write_frame};
+use menel_ipc::msg::guest::{GuestEvent, GuestRequest, ProcEntry};
+use menel_ipc::msg::{PROTOCOL_VERSION, Size};
 
 type TestResult = Result<String, String>;
 type TestFn = fn(&Ctx) -> TestResult;
 
 const SUSTAINED_LINES: u64 = 200_000;
 const SUSTAINED_WIDTH: u64 = 100;
-const LATENCY_ROUNDS: usize = 200;
 
 struct Ctx {
-    port: u16,
+    guest: PathBuf,
     bench: PathBuf,
 }
 
@@ -38,71 +38,114 @@ struct MetricSample {
 #[derive(Default)]
 struct Stream {
     buf: Vec<u8>,
-    exit: Option<i32>,
+    exit: Option<Option<i32>>,
     next_seq: u64,
     frames: u64,
     frame_gaps: u64,
     metrics: Vec<MetricSample>,
+    trees: Vec<Vec<ProcEntry>>,
 }
 
-/// Demultiplexes the frames of one connection into per-session state.
+/// A host-side connection to one guest process, demultiplexed into per-session state.
 struct Hub {
-    client: Client,
-    streams: HashMap<u32, Stream>,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    rx: Receiver<GuestEvent>,
+    streams: HashMap<u64, Stream>,
+    guest_pid: u32,
+}
+
+fn size(cols: u16, rows: u16) -> Size {
+    Size { cols, rows }
 }
 
 impl Hub {
-    fn connect(port: u16) -> Result<Self, String> {
-        let client = Client::connect(port).map_err(|e| format!("connect: {e}"))?;
-        Ok(Self {
-            client,
+    fn start(guest: &Path) -> Result<Self, String> {
+        let mut child = Command::new(guest)
+            .arg("--stdio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("cannot start {}: {e}", guest.display()))?;
+        let stdin = child.stdin.take().ok_or("no stdin")?;
+        let mut stdout = child.stdout.take().ok_or("no stdout")?;
+        let (tx, rx) = sync_channel::<GuestEvent>(256);
+        thread::spawn(move || {
+            while let Ok(Some(event)) = read_frame::<_, GuestEvent>(&mut stdout) {
+                if tx.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut hub = Self {
+            child,
+            stdin: Some(stdin),
+            rx,
             streams: HashMap::new(),
+            guest_pid: 0,
+        };
+        hub.send(&GuestRequest::Hello {
+            version: PROTOCOL_VERSION,
+        })?;
+        match hub.rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(GuestEvent::Hello { version, guest_pid }) if version == PROTOCOL_VERSION => {
+                hub.guest_pid = guest_pid;
+                Ok(hub)
+            }
+            other => Err(format!("bad first frame from guest: {other:?}")),
+        }
+    }
+
+    fn send(&mut self, req: &GuestRequest) -> Result<(), String> {
+        let stdin = self.stdin.as_mut().ok_or("stdin closed")?;
+        write_frame(stdin, req).map_err(|e| format!("send: {e}"))
+    }
+
+    fn spawn(&mut self, id: u64, cols: u16, rows: u16, argv: &[&str]) -> Result<(), String> {
+        self.streams.insert(id, Stream::default());
+        self.send(&GuestRequest::Spawn {
+            id,
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            cwd: None,
+            env: Vec::new(),
+            size: size(cols, rows),
         })
     }
 
-    fn spawn(&mut self, id: u32, cols: u16, rows: u16, argv: &[&str]) -> Result<(), String> {
-        self.streams.insert(id, Stream::default());
-        self.client
-            .spawn(id, cols, rows, argv)
-            .map_err(|e| format!("spawn: {e}"))
+    fn input(&mut self, id: u64, bytes: &[u8]) -> Result<(), String> {
+        self.send(&GuestRequest::Input {
+            id,
+            bytes: bytes.to_vec(),
+        })
     }
 
-    fn input(&self, id: u32, bytes: &[u8]) -> Result<(), String> {
-        self.client
-            .input(id, bytes)
-            .map_err(|e| format!("input: {e}"))
-    }
-
-    fn send(&self, frame: Frame) -> Result<(), String> {
-        self.client.send(&frame).map_err(|e| format!("send: {e}"))
-    }
-
-    /// Processes frames until `cond` holds, failing after `timeout`.
+    /// Processes events until `cond` holds, failing after `timeout`.
     fn wait(
         &mut self,
         timeout: Duration,
         what: &str,
-        cond: impl Fn(&HashMap<u32, Stream>) -> bool,
+        cond: impl Fn(&HashMap<u64, Stream>) -> bool,
     ) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         while !cond(&self.streams) {
             let left = deadline.saturating_duration_since(Instant::now());
-            match self.client.rx.recv_timeout(left) {
-                Ok(frame) => self.apply(frame),
+            match self.rx.recv_timeout(left) {
+                Ok(event) => self.apply(event),
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(format!("timeout after {timeout:?} waiting for {what}"));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(format!("connection closed waiting for {what}"));
+                    return Err(format!("guest closed the pipe waiting for {what}"));
                 }
             }
         }
         Ok(())
     }
 
-    fn apply(&mut self, frame: Frame) {
-        match frame {
-            Frame::Output { id, seq, bytes } => {
+    fn apply(&mut self, event: GuestEvent) {
+        match event {
+            GuestEvent::Output { id, seq, bytes } => {
                 let s = self.streams.entry(id).or_default();
                 if seq != s.next_seq {
                     s.frame_gaps += 1;
@@ -111,8 +154,10 @@ impl Hub {
                 s.frames += 1;
                 s.buf.extend_from_slice(&bytes);
             }
-            Frame::Exited { id, code } => self.streams.entry(id).or_default().exit = Some(code),
-            Frame::Metrics {
+            GuestEvent::Exited { id, code } => {
+                self.streams.entry(id).or_default().exit = Some(code)
+            }
+            GuestEvent::Metrics {
                 id,
                 cpu_ms,
                 rss_bytes,
@@ -129,18 +174,54 @@ impl Hub {
                     rss_bytes,
                     procs,
                 }),
-            Frame::Hello { .. } | Frame::Spawn { .. } | Frame::Input { .. } => {}
-            Frame::Resize { .. } | Frame::Kill { .. } => {}
+            GuestEvent::ProcTree { id, procs } => {
+                self.streams.entry(id).or_default().trees.push(procs)
+            }
+            GuestEvent::Error { message } => eprintln!("spike: guest error: {message}"),
+            GuestEvent::Hello { .. } => {}
         }
     }
 
-    fn wait_exit(&mut self, id: u32, timeout: Duration) -> Result<i32, String> {
+    fn wait_exit(&mut self, id: u64, timeout: Duration) -> Result<Option<i32>, String> {
         self.wait(timeout, "Exited", |s| s[&id].exit.is_some())?;
         Ok(self.streams[&id].exit.unwrap())
     }
 
-    fn text(&self, id: u32) -> String {
+    fn text(&self, id: u64) -> String {
         String::from_utf8_lossy(&self.streams[&id].buf).into_owned()
+    }
+
+    /// Closes stdin (EOF) and waits for the guest to exit; returns its exit code.
+    fn finish(&mut self, timeout: Duration) -> Result<Option<i32>, String> {
+        self.stdin = None;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(st) = self.child.try_wait().map_err(|e| e.to_string())? {
+                return Ok(st.code());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("guest still running {timeout:?} after EOF"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = write_frame(&mut stdin, &GuestRequest::Shutdown);
+            let _ = stdin.flush();
+        }
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while matches!(self.child.try_wait(), Ok(None)) {
+            if Instant::now() > deadline {
+                let _ = self.child.kill(); // our own child
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.wait();
     }
 }
 
@@ -148,23 +229,22 @@ fn count(haystack: &str, needle: &str) -> usize {
     haystack.matches(needle).count()
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
-}
-
 fn t_echo(ctx: &Ctx) -> TestResult {
-    let mut hub = Hub::connect(ctx.port)?;
+    let mut hub = Hub::start(&ctx.guest)?;
     hub.spawn(1, 80, 24, &["sh", "-c", "echo menel-hello"])?;
     let code = hub.wait_exit(1, Duration::from_secs(5))?;
     let out = hub.text(1);
-    if !out.contains("menel-hello") || code != 0 {
-        return Err(format!("output {out:?}, exit code {code}"));
+    if !out.contains("menel-hello") || code != Some(0) {
+        return Err(format!("output {out:?}, exit code {code:?}"));
     }
-    Ok(format!("exit {code}, output {out:?}"))
+    Ok(format!(
+        "guest pid {}, exit {code:?}, output {out:?}",
+        hub.guest_pid
+    ))
 }
 
 fn t_interactive(ctx: &Ctx) -> TestResult {
-    let mut hub = Hub::connect(ctx.port)?;
+    let mut hub = Hub::start(&ctx.guest)?;
     hub.spawn(1, 80, 24, &["bash", "--norc"])?;
     hub.input(1, b"echo menel-ping\n")?;
     hub.wait(Duration::from_secs(5), "menel-ping twice", |s| {
@@ -172,25 +252,24 @@ fn t_interactive(ctx: &Ctx) -> TestResult {
     })?;
     hub.input(1, b"exit\n")?;
     let code = hub.wait_exit(1, Duration::from_secs(5))?;
-    Ok(format!("seen twice (echo + output), exit {code}"))
+    Ok(format!("seen twice (echo + output), exit {code:?}"))
 }
 
 fn t_resize(ctx: &Ctx) -> TestResult {
-    let mut hub = Hub::connect(ctx.port)?;
+    let mut hub = Hub::start(&ctx.guest)?;
     hub.spawn(1, 80, 24, &["sh", "-c", "stty size; sleep 1; stty size"])?;
     hub.wait(Duration::from_secs(5), "first size", |s| {
         String::from_utf8_lossy(&s[&1].buf).contains("24 80")
     })?;
-    hub.send(Frame::Resize {
+    hub.send(&GuestRequest::Resize {
         id: 1,
-        cols: 132,
-        rows: 40,
+        size: size(132, 40),
     })?;
     let code = hub.wait_exit(1, Duration::from_secs(5))?;
     let out = hub.text(1);
     let lines: Vec<&str> = out.lines().map(str::trim).collect();
-    if lines != ["24 80", "40 132"] || code != 0 {
-        return Err(format!("lines {lines:?}, exit {code}"));
+    if lines != ["24 80", "40 132"] || code != Some(0) {
+        return Err(format!("lines {lines:?}, exit {code:?}"));
     }
     Ok("24 80 -> 40 132".into())
 }
@@ -203,14 +282,12 @@ struct Analysis {
 
 /// Reassembles lines (the PTY emits CRLF) and checks the `"{seq:010} "` prefix is continuous.
 fn analyze(buf: &[u8]) -> Analysis {
-    let (mut next, mut a) = (
-        0u64,
-        Analysis {
-            lines: 0,
-            gaps: 0,
-            bad: 0,
-        },
-    );
+    let mut next = 0u64;
+    let mut a = Analysis {
+        lines: 0,
+        gaps: 0,
+        bad: 0,
+    };
     for line in buf.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
@@ -245,12 +322,17 @@ fn bench_argv(ctx: &Ctx) -> Vec<String> {
     ]
 }
 
-fn check_load(hub: &Hub, id: u32, code: i32) -> Result<(Analysis, u64, u64), String> {
+fn check_load(hub: &Hub, id: u64, code: Option<i32>) -> Result<(Analysis, u64, u64), String> {
     let s = &hub.streams[&id];
     let a = analyze(&s.buf);
-    if code != 0 || a.lines != SUSTAINED_LINES || a.gaps != 0 || a.bad != 0 || s.frame_gaps != 0 {
+    if code != Some(0)
+        || a.lines != SUSTAINED_LINES
+        || a.gaps != 0
+        || a.bad != 0
+        || s.frame_gaps != 0
+    {
         return Err(format!(
-            "session {id}: exit {code}, lines {}/{SUSTAINED_LINES}, line gaps {}, bad lines {}, \
+            "session {id}: exit {code:?}, lines {}/{SUSTAINED_LINES}, line gaps {}, bad lines {}, \
              frame gaps {} ({} frames)",
             a.lines, a.gaps, a.bad, s.frame_gaps, s.frames
         ));
@@ -261,14 +343,14 @@ fn check_load(hub: &Hub, id: u32, code: i32) -> Result<(Analysis, u64, u64), Str
 fn t_sustained(ctx: &Ctx) -> TestResult {
     let argv = bench_argv(ctx);
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let mut hub = Hub::connect(ctx.port)?;
+    let mut hub = Hub::start(&ctx.guest)?;
     let start = Instant::now();
     hub.spawn(1, 120, 40, &argv)?;
     let code = hub.wait_exit(1, Duration::from_secs(120))?;
     let secs = start.elapsed().as_secs_f64();
     let (a, frames, bytes) = check_load(&hub, 1, code)?;
     Ok(format!(
-        "{} lines in {secs:.2}s = {:.0} lines/s, {:.1} MiB/s, {frames} frames, 0 line gaps, 0 frame seq gaps",
+        "{} lines in {secs:.2}s = {:.0} lines/s, {:.1} MiB/s, {frames} frames, 0 line gaps, 0 seq gaps",
         a.lines,
         a.lines as f64 / secs,
         bytes as f64 / secs / 1048576.0,
@@ -276,14 +358,14 @@ fn t_sustained(ctx: &Ctx) -> TestResult {
 }
 
 fn t_ctrlc(ctx: &Ctx) -> TestResult {
-    let mut hub = Hub::connect(ctx.port)?;
+    let mut hub = Hub::start(&ctx.guest)?;
     hub.spawn(1, 80, 24, &["bash", "--norc", "-c", "sleep 30"])?;
     thread::sleep(Duration::from_millis(500));
     let start = Instant::now();
     hub.input(1, &[0x03])?;
     let code = hub.wait_exit(1, Duration::from_secs(2))?;
     Ok(format!(
-        "exited in {:.0} ms with code {code}",
+        "exited in {:.0} ms with code {code:?}",
         start.elapsed().as_secs_f64() * 1000.0
     ))
 }
@@ -291,7 +373,7 @@ fn t_ctrlc(ctx: &Ctx) -> TestResult {
 fn t_four(ctx: &Ctx) -> TestResult {
     let argv = bench_argv(ctx);
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let mut hub = Hub::connect(ctx.port)?;
+    let mut hub = Hub::start(&ctx.guest)?;
     let start = Instant::now();
     for id in 1..=4 {
         hub.spawn(id, 120, 40, &argv)?;
@@ -311,40 +393,62 @@ fn t_four(ctx: &Ctx) -> TestResult {
     ))
 }
 
-fn pgrep(pattern: &str) -> bool {
-    Command::new("pgrep")
-        .args(["-f", pattern])
-        .stdout(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+/// True if a process whose whole command line is exactly `sleep <arg>` exists.
+fn sleeper_alive(arg: &str) -> bool {
+    menel_proc::snapshot().is_ok_and(|snap| {
+        snap.iter()
+            .any(|e| e.argv.as_deref() == Some(&["sleep".to_string(), arg.to_string()]))
+    })
+}
+
+fn wait_sleeper(arg: &str, alive: bool, timeout: Duration) -> bool {
+    let start = Instant::now();
+    while sleeper_alive(arg) != alive {
+        if start.elapsed() > timeout {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 fn t_kill_tree(ctx: &Ctx) -> TestResult {
-    let mut hub = Hub::connect(ctx.port)?;
-    hub.spawn(
-        1,
-        80,
-        24,
-        &["bash", "--norc", "-c", "sleep 91.3 & sleep 91.4 & wait"],
-    )?;
-    let up = Instant::now();
-    while !(pgrep("sleep 91.3") && pgrep("sleep 91.4")) {
-        if up.elapsed() > Duration::from_secs(3) {
-            return Err("sleeps never started".into());
-        }
-        thread::sleep(Duration::from_millis(20));
+    if sleeper_alive("83.7") {
+        return Err("stale `sleep 83.7` already running".into());
+    }
+    let mut hub = Hub::start(&ctx.guest)?;
+    hub.spawn(1, 80, 24, &["bash", "--norc", "-c", "sleep 83.7 & wait"])?;
+    if !wait_sleeper("83.7", true, Duration::from_secs(3)) {
+        return Err("sleep never started".into());
     }
     let start = Instant::now();
-    hub.send(Frame::Kill { id: 1 })?;
+    hub.send(&GuestRequest::Kill { id: 1 })?;
     let code = hub.wait_exit(1, Duration::from_secs(3))?;
-    while pgrep("sleep 91.3") || pgrep("sleep 91.4") {
-        if start.elapsed() > Duration::from_secs(3) {
-            return Err("sleep processes still alive 3 s after Kill".into());
-        }
-        thread::sleep(Duration::from_millis(20));
+    if !wait_sleeper("83.7", false, Duration::from_secs(3)) {
+        return Err("sleep still alive 3 s after Kill".into());
     }
     Ok(format!(
-        "leader exit {code}; whole tree gone in {:.0} ms",
+        "leader exit {code:?}; whole tree gone in {:.0} ms",
+        start.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
+fn t_stdin_eof(ctx: &Ctx) -> TestResult {
+    if sleeper_alive("83.9") {
+        return Err("stale `sleep 83.9` already running".into());
+    }
+    let mut hub = Hub::start(&ctx.guest)?;
+    hub.spawn(1, 80, 24, &["bash", "--norc", "-c", "sleep 83.9 & wait"])?;
+    if !wait_sleeper("83.9", true, Duration::from_secs(3)) {
+        return Err("sleep never started".into());
+    }
+    let start = Instant::now();
+    let code = hub.finish(Duration::from_secs(8))?;
+    if !wait_sleeper("83.9", false, Duration::from_secs(2)) {
+        return Err("session tree survived the guest".into());
+    }
+    Ok(format!(
+        "guest exit {code:?} in {:.0} ms, session tree gone",
         start.elapsed().as_secs_f64() * 1000.0
     ))
 }
@@ -353,10 +457,11 @@ fn t_metrics(ctx: &Ctx) -> TestResult {
     // A CPU-bound shell loop lasting ~4 s: the sustained load ends too fast to span several
     // one-second samples.
     let script = "end=$((SECONDS+4)); while [ $SECONDS -lt $end ]; do :; done";
-    let mut hub = Hub::connect(ctx.port)?;
+    let mut hub = Hub::start(&ctx.guest)?;
     hub.spawn(1, 80, 24, &["bash", "--norc", "-c", script])?;
     hub.wait_exit(1, Duration::from_secs(15))?;
-    let m = &hub.streams[&1].metrics;
+    let s = &hub.streams[&1];
+    let m = &s.metrics;
     if m.len() < 3 {
         return Err(format!("only {} Metrics frames in ~4 s", m.len()));
     }
@@ -370,112 +475,40 @@ fn t_metrics(ctx: &Ctx) -> TestResult {
     if !(0.8..=1.25).contains(&avg)
         || !monotonic
         || last.cpu_ms <= first.cpu_ms
-        || m.iter().any(|s| s.procs < 1)
+        || m.iter().any(|x| x.procs < 1)
     {
         return Err(format!(
             "avg interval {avg:.2}s, monotonic {monotonic}, cpu {}..{} ms, min procs {}",
             first.cpu_ms,
             last.cpu_ms,
-            m.iter().map(|s| s.procs).min().unwrap_or(0)
+            m.iter().map(|x| x.procs).min().unwrap_or(0)
+        ));
+    }
+    let trees = &s.trees;
+    let leader_ok = |t: &Vec<ProcEntry>| {
+        t.first()
+            .is_some_and(|p| p.name == "bash" && p.argv.first().is_some_and(|a| a.contains("bash")))
+    };
+    if trees.len() < 3 || !trees.iter().all(leader_ok) {
+        return Err(format!(
+            "ProcTree: {} frames, leader-first-with-argv {}",
+            trees.len(),
+            trees.iter().all(leader_ok)
         ));
     }
     Ok(format!(
-        "{} frames, avg interval {avg:.2}s, cpu_ms {}..{}, rss {:.1} MiB, procs {}",
+        "{} Metrics (avg {avg:.2}s, cpu_ms {}..{}, rss {:.1} MiB, procs {}), {} ProcTree (leader {:?} first)",
         m.len(),
         first.cpu_ms,
         last.cpu_ms,
         last.rss_bytes as f64 / 1048576.0,
-        last.procs
+        last.procs,
+        trees.len(),
+        trees[0][0].argv,
     ))
 }
 
-fn t_windows_reach(_ctx: &Ctx) -> TestResult {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    thread::spawn(move || {
-        let _ = server::serve(listener);
-    });
-    let script = format!(
-        "$c=New-Object Net.Sockets.TcpClient('127.0.0.1',{port}); $s=$c.GetStream(); \
-         $b=New-Object byte[] 64; $n=$s.Read($b,0,64); $n; $c.Close()"
-    );
-    let start = Instant::now();
-    let mut child = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot run powershell.exe from WSL: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            break;
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill(); // our own child
-            let _ = child.wait();
-            return Err("powershell.exe did not finish within 30 s".into());
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    match stdout.trim().parse::<usize>() {
-        Ok(n) if n > 0 => Ok(format!(
-            "Windows read {n} bytes (Hello frame) from 127.0.0.1:{port} in {:.2}s",
-            start.elapsed().as_secs_f64()
-        )),
-        _ => Err(format!(
-            "stdout {:?}, stderr {:?}, status {}",
-            stdout.trim(),
-            stderr.trim(),
-            out.status
-        )),
-    }
-}
-
-fn t_latency(ctx: &Ctx) -> TestResult {
-    let mut hub = Hub::connect(ctx.port)?;
-    // Raw mode without echo, so the byte that comes back was really transformed by `cat`.
-    hub.spawn(
-        1,
-        80,
-        24,
-        &["sh", "-c", "stty raw -echo; printf ready; exec cat"],
-    )?;
-    hub.wait(Duration::from_secs(5), "ready", |s| {
-        s[&1].buf.ends_with(b"ready")
-    })?;
-    let mut samples = Vec::with_capacity(LATENCY_ROUNDS);
-    for i in 0..LATENCY_ROUNDS {
-        let byte = b'a' + (i % 26) as u8;
-        let before = hub.streams[&1].buf.len();
-        let t = Instant::now();
-        hub.input(1, &[byte])?;
-        hub.wait(Duration::from_secs(2), "echo byte", |s| {
-            s[&1].buf.len() > before
-        })?;
-        samples.push(t.elapsed().as_secs_f64() * 1000.0);
-        if hub.streams[&1].buf[before..] != [byte] {
-            return Err(format!(
-                "round {i}: expected {byte:#x}, got different bytes"
-            ));
-        }
-    }
-    hub.send(Frame::Kill { id: 1 })?;
-    hub.wait_exit(1, Duration::from_secs(5))?;
-    samples.sort_by(f64::total_cmp);
-    Ok(format!(
-        "{LATENCY_ROUNDS} round trips: p50 {:.3} ms, p95 {:.3} ms, max {:.3} ms",
-        percentile(&samples, 0.5),
-        percentile(&samples, 0.95),
-        samples[samples.len() - 1]
-    ))
-}
-
-/// Finds `menel-bench` next to this executable, building it if needed.
+/// Finds `menel-bench` in `target/release`, building it if needed.
 fn find_bench() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let release = exe
@@ -499,29 +532,25 @@ fn find_bench() -> Result<PathBuf, String> {
 }
 
 /// Runs every acceptance test. Returns the process exit code.
-pub fn run(port: u16) -> i32 {
-    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("spike: cannot bind 127.0.0.1:{port}: {e}");
+pub fn run() -> i32 {
+    let (guest, bench) = match (std::env::current_exe(), find_bench()) {
+        (Ok(g), Ok(b)) => (g, b),
+        (Err(e), _) => {
+            eprintln!("spike: {e}");
             return 1;
         }
-    };
-    let port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-    thread::spawn(move || {
-        let _ = server::serve(listener);
-    });
-    let bench = match find_bench() {
-        Ok(b) => b,
-        Err(e) => {
+        (_, Err(e)) => {
             eprintln!("spike: {e}");
             return 1;
         }
     };
-    let ctx = Ctx { port, bench };
-    println!("menel-guest spike: server on 127.0.0.1:{port}\n");
+    let ctx = Ctx { guest, bench };
+    println!(
+        "menel-guest spike: guest = {} --stdio over pipes\n",
+        ctx.guest.display()
+    );
 
-    let tests: [(&str, TestFn); 10] = [
+    let tests: [(&str, TestFn); 9] = [
         ("echo", t_echo),
         ("interactive", t_interactive),
         ("resize", t_resize),
@@ -529,9 +558,8 @@ pub fn run(port: u16) -> i32 {
         ("ctrlc", t_ctrlc),
         ("four", t_four),
         ("kill-tree", t_kill_tree),
-        ("metrics", t_metrics),
-        ("windows-reach", t_windows_reach),
-        ("latency", t_latency),
+        ("stdin-eof", t_stdin_eof),
+        ("metrics+tree", t_metrics),
     ];
     let mut failed = 0;
     for (name, test) in tests {

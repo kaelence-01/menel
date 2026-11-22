@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -151,7 +152,8 @@ pub struct ConPty {
     pid: u32,
     job: Option<JobObject>,
     input: Option<OwnedHandle>,
-    rx: Receiver<Vec<u8>>,
+    /// Handed out once by `take_output`; the `Mutex` keeps the type `Sync` without `unsafe`.
+    rx: Mutex<Option<Receiver<Vec<u8>>>>,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -192,7 +194,7 @@ impl ConPty {
             pid,
             job: Some(job),
             input: Some(in_write),
-            rx,
+            rx: Mutex::new(Some(rx)),
             reader: Some(reader),
         })
     }
@@ -289,10 +291,14 @@ impl ConPty {
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut done_at: Option<Instant> = None;
             loop {
-                match self.rx.recv_timeout(Duration::from_millis(5)) {
-                    Ok(_) => {}
-                    Err(RecvTimeoutError::Disconnected) => break,
-                    Err(RecvTimeoutError::Timeout) => {}
+                // If the consumer took the receiver it keeps draining (or dropped it, which
+                // ends the reader); only an untaken receiver is drained here.
+                match self.drain_step(Duration::from_millis(5)) {
+                    Some(RecvTimeoutError::Disconnected) => break,
+                    Some(RecvTimeoutError::Timeout) | None => {}
+                }
+                if self.reader.as_ref().is_none_or(|r| r.is_finished()) {
+                    break; // pipe broken: nothing left to drain
                 }
                 if closer.is_finished() {
                     let t = *done_at.get_or_insert_with(Instant::now);
@@ -314,13 +320,27 @@ impl ConPty {
         // 3. Join the reader (keep draining in case it is blocked on a full channel).
         if let Some(reader) = self.reader.take() {
             while !reader.is_finished() {
-                while self.rx.try_recv().is_ok() {}
+                self.drain_step(Duration::ZERO);
                 thread::sleep(Duration::from_millis(1));
             }
             let _ = reader.join();
         }
         // 4. Remaining handles (input pipe, process) close via OwnedHandle::drop.
         self.input = None;
+    }
+
+    /// Discards one chunk of an untaken output receiver, waiting up to `wait`. `None` when a
+    /// chunk was discarded or the receiver was taken (then this only sleeps for `wait`).
+    fn drain_step(&self, wait: Duration) -> Option<RecvTimeoutError> {
+        let guard = self.rx.lock().unwrap();
+        match guard.as_ref() {
+            Some(rx) => rx.recv_timeout(wait).err(),
+            None => {
+                drop(guard);
+                thread::sleep(wait);
+                None
+            }
+        }
     }
 
     fn cancel_reader(&self) {
@@ -353,8 +373,8 @@ impl Drop for ConPty {
 }
 
 impl Pty for ConPty {
-    fn output(&self) -> &Receiver<Vec<u8>> {
-        &self.rx
+    fn take_output(&self) -> Option<Receiver<Vec<u8>>> {
+        self.rx.lock().unwrap().take()
     }
 
     fn write_all(&self, mut data: &[u8]) -> io::Result<()> {

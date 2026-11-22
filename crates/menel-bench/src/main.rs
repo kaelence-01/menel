@@ -5,6 +5,7 @@ use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use menel_bench::agent_sim;
 use menel_bench::fixture_line;
 use menel_bench::fixtures::{Pacer, TUI_ENTER, TUI_LEAVE, ansi_line, tui_frame, write_bursts};
 
@@ -13,6 +14,8 @@ const USAGE: &str = "Usage:
   menel-bench ansi --lines N --width W [--rate LPS]
   menel-bench tui --frames F --rows R --cols C [--fps N]
   menel-bench burst --bursts B --burst-lines L --width W --pause-ms P
+  menel-bench agent-sim [--seed N] [--duration-s D] [--prompt-every-s P] [--width W] [--tools]
+  menel-bench tool-sim --ms N
   menel-bench --help";
 
 /// Marker for a usage error (exit 2).
@@ -113,6 +116,20 @@ fn run(args: &[String]) -> Result<io::Result<()>, Usage> {
             let width = to_usize(req_flag(args, "--width")?)?;
             let pause = Duration::from_millis(req_flag(args, "--pause-ms")?);
             Ok(write_bursts(&mut out, bursts, burst_lines, width, pause).and_then(|_| out.flush()))
+        }
+        "agent-sim" => {
+            let opts = agent_sim::Options {
+                seed: opt_flag(args, "--seed")?.unwrap_or(1),
+                duration_s: opt_flag(args, "--duration-s")?.unwrap_or(60),
+                prompt_every_s: opt_flag(args, "--prompt-every-s")?.unwrap_or(30),
+                width: to_usize(opt_flag(args, "--width")?.unwrap_or(100))?,
+                tools: args.iter().any(|a| a == "--tools"),
+            };
+            Ok(agent_sim::run(opts, &mut io::stdin().lock(), &mut out).map(|_| ()))
+        }
+        "tool-sim" => {
+            agent_sim::tool_sim(req_flag(args, "--ms")?);
+            Ok(Ok(()))
         }
         _ => Err(Usage),
     }

@@ -58,4 +58,16 @@ and input latency per session. Running them is **optional** and never blocks a m
 - [x] Wave 1: `menel-guest` spike (native Linux PTY, `/proc` metrics, framed TCP): 10/10, ~1.2M lines/s, 0 gaps
 - [x] ADR-0002 accepted: `menel-guest` first for WSL, ConPTY for Windows and as WSL fallback
 - [x] ADR-0005 v1 proposed: session and agent model
-- [ ] Gate review with the owner
+- [x] Gate review with the owner
+
+## M3 checklist
+
+- [x] `menel-ipc` protocol v1 (postcard frames), same-user local transport (ADR-0007)
+- [x] `UnixPty` and cross-platform process snapshots/metrics in `menel-pty` / `menel-proc`
+- [x] `menel-core`: `AlacrittyEngine`, screen snapshots for reattach, terminal query replies, BEL/OSC 9/777 scanner
+- [x] `menel-host`: persistent host, output ring with seq, attach by replay or snapshot, persistence, slow-client protection
+- [x] `menel-guest` over `wsl.exe` stdio (~1.06M lines/s, 0 gaps; ADR-0002 Decision 3 confirmed)
+- [x] `menel-agent` detection v0 wired into the host: agent states and attention queue
+- [x] `menel-cli`: ls, spawn, attach, dump, send, kill, forget, agents, attention, ack, notify, watch, shutdown
+- [x] Gate: 60-minute soak, 4 synthetic agents (2 Windows + 2 WSL): 28/28 checks, 281 prompts detected and answered, 64 reconnections without gaps, host memory plateau ~200 MB
+- [ ] Calibrate detection with real agents (claude, codex, qwen, opencode) — carried into M4 dogfooding
