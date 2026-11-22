@@ -51,3 +51,11 @@ and input latency per session. Running them is **optional** and never blocks a m
 - [x] B0–B8 scenario harness (Windows sampler + Linux sampler inside WSL)
 - [x] Version inventory scripts (Windows and WSL)
 - [ ] *(Optional track)* Baseline of Windows Terminal and VS Code, and its report
+
+## M2 checklist
+
+- [x] Wave 1: ConPTY spike (`menel-pty` Windows backend, `JobObject` in `menel-proc`): 10/10 acceptance tests, ~235k lines/s with 0 gaps
+- [x] Wave 1: `menel-guest` spike (native Linux PTY, `/proc` metrics, framed TCP): 10/10, ~1.2M lines/s, 0 gaps
+- [x] ADR-0002 accepted: `menel-guest` first for WSL, ConPTY for Windows and as WSL fallback
+- [x] ADR-0005 v1 proposed: session and agent model
+- [ ] Gate review with the owner

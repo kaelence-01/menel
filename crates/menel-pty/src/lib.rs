@@ -6,8 +6,12 @@
 //! OS-specific code: ALLOWED here (ADR-006), confined to the [`backend`] module.
 
 pub mod backend;
+pub mod cmdline;
+pub mod text;
 
+use std::io;
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 
 /// Size of a PTY in character cells. Both dimensions are always non-zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +38,9 @@ impl PtySize {
 }
 
 /// Description of the process to spawn inside a PTY.
-// DRAFT(M2): the final shape depends on the ConPTY/openpty spikes (env inheritance, args quoting).
+///
+/// Arguments are quoted for the Windows command line by [`cmdline::command_line`]; the program
+/// is resolved through `PATH` when it has no directory part.
 #[derive(Debug, Clone, Default)]
 pub struct PtyCommand {
     /// Program to execute.
@@ -58,25 +64,33 @@ impl PtyCommand {
 }
 
 /// A live pseudo-terminal with a child process attached.
-// DRAFT(M2): error type, reader/writer handles and exit status type are placeholders.
+///
+/// Output is delivered as byte chunks over a bounded channel: when the consumer is slow the
+/// backend's reader thread blocks (backpressure), so bytes are never dropped. The channel
+/// disconnects when the output stream ends.
+// DRAFT(M2): the Unix backend does not implement this yet; the exit code type may widen to carry
+// signal information there.
 pub trait Pty {
-    /// Error type of this backend.
-    type Error;
+    /// Receiving end of the output channel.
+    fn output(&self) -> &Receiver<Vec<u8>>;
+
+    /// Writes all of `data` to the child's input.
+    fn write_all(&self, data: &[u8]) -> io::Result<()>;
 
     /// Resizes the PTY.
-    fn resize(&mut self, size: PtySize) -> Result<(), Self::Error>;
+    fn resize(&self, size: PtySize) -> io::Result<()>;
 
-    /// Process id of the child, if still known.
-    fn child_id(&self) -> Option<u32>;
+    /// Process id of the child.
+    fn child_id(&self) -> u32;
 
-    /// Blocks until the child exits and returns its exit code, if any.
-    fn wait(&mut self) -> Result<Option<i32>, Self::Error>;
+    /// Blocks until the child exits and returns its exit code.
+    fn wait(&self) -> io::Result<u32>;
 
     /// Non-blocking check: `Ok(None)` if the child is still running.
-    fn try_wait(&mut self) -> Result<Option<Option<i32>>, Self::Error>;
+    fn try_wait(&self) -> io::Result<Option<u32>>;
 
-    /// Terminates the child process.
-    fn kill(&mut self) -> Result<(), Self::Error>;
+    /// Terminates the child and every descendant.
+    fn kill(&self) -> io::Result<()>;
 }
 
 #[cfg(test)]

@@ -7,5 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+# rustix: safe bindings for the PTY, termios, process-group and /proc-related syscalls. It is the
+# only dependency; the Linux-only code must not leak into the Windows/macOS stub build.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "pty", "process", "termios", "fs", "stdio", "param"] }
+
 [lints]
 workspace = true
