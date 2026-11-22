@@ -42,6 +42,24 @@ fn skip_on_windows() -> bool {
     is_windows()
 }
 
+/// Agent detection reads the session's process tree. Where `menel-proc` cannot inspect processes
+/// yet (macOS until M8), detection cannot happen and these tests are skipped.
+fn skip_without_proc_inspection() -> bool {
+    let unsupported = matches!(
+        menel_proc::snapshot(),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported
+    );
+    if unsupported {
+        println!("SKIP: process inspection is not supported on this platform");
+    }
+    unsupported
+}
+
+/// Unix-only detection flows: need a POSIX shell and process inspection.
+fn skip_unix_detection() -> bool {
+    skip_on_windows() || skip_without_proc_inspection()
+}
+
 fn spec(name: &str, program: &str, args: &[&str]) -> SessionSpec {
     SessionSpec {
         name: name.into(),
@@ -274,7 +292,7 @@ fn claude_waiting(host: &Host) -> (Client, SessionInfo, AgentInfo, AttentionItem
 
 #[test]
 fn claude_lifecycle_detected_working_waiting_resumed_done() {
-    if skip_on_windows() {
+    if skip_unix_detection() {
         return;
     }
     let host = Host::start("life", "", Limits::default());
@@ -305,7 +323,7 @@ fn claude_lifecycle_detected_working_waiting_resumed_done() {
 
 #[test]
 fn nonzero_exit_is_failed() {
-    if skip_on_windows() {
+    if skip_unix_detection() {
         return;
     }
     let host = Host::start("fail", "", Limits::default());
@@ -319,7 +337,7 @@ fn nonzero_exit_is_failed() {
 
 #[test]
 fn late_client_sees_agents_and_open_attention_on_hello() {
-    if skip_on_windows() {
+    if skip_unix_detection() {
         return;
     }
     let host = Host::start("late", "", Limits::default());
@@ -347,7 +365,7 @@ fn late_client_sees_agents_and_open_attention_on_hello() {
 
 #[test]
 fn ack_attention_resolves_and_late_clients_no_longer_see_it() {
-    if skip_on_windows() {
+    if skip_unix_detection() {
         return;
     }
     let host = Host::start("ack", "", Limits::default());
@@ -388,7 +406,7 @@ fn ack_attention_resolves_and_late_clients_no_longer_see_it() {
 
 #[test]
 fn notify_from_a_client_is_a_waiting_hint() {
-    if skip_on_windows() {
+    if skip_unix_detection() {
         return;
     }
     let host = Host::start("notify", "", Limits::default());
@@ -411,6 +429,9 @@ fn notify_from_a_client_is_a_waiting_hint() {
 
 #[test]
 fn custom_template_detects_the_shell_and_ids_survive_a_restart() {
+    if skip_without_proc_inspection() {
+        return;
+    }
     let dir = std::env::temp_dir().join(unique("ids"));
     let name = unique("ids");
     let mut host = Host::start_in(name.clone(), dir.clone(), SHELL_TEMPLATE, Limits::default());
@@ -497,6 +518,9 @@ fn start_bin(tag: &str, templates: Option<&str>, extra: &[&str]) -> (Bin, String
 
 #[test]
 fn env_templates_add_a_kind_to_the_builtins() {
+    if skip_without_proc_inspection() {
+        return;
+    }
     let json = r#"[{"kind":"envagent","match_any":[{"name":"sh"},{"name":"cmd"}]}]"#;
     let (mut bin, name) = start_bin("env", Some(json), &[]);
     let mut c = Client::connect(&name, "c");
@@ -510,7 +534,7 @@ fn env_templates_add_a_kind_to_the_builtins() {
 
 #[test]
 fn builtins_still_work_next_to_env_templates() {
-    if skip_on_windows() {
+    if skip_unix_detection() {
         return;
     }
     let json = r#"[{"kind":"envagent","match_any":[{"argv0":"nomatch-zz"}]}]"#;
@@ -565,7 +589,7 @@ fn guest_direct_with_a_missing_binary_fails_the_spawn_cleanly() {
 
 #[test]
 fn guest_direct_runs_wsl_sessions_through_the_real_guest() {
-    if skip_on_windows() {
+    if skip_unix_detection() {
         return;
     }
     let guest = std::env::var_os("MENEL_GUEST_PATH")

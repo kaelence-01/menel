@@ -113,6 +113,9 @@ cargo build --release -p menel-host -p menel-cli --target x86_64-pc-windows-gnu
   - Second rounds: m3-c-core (terminal query replies), and m3-g-soak, which was stopped because it
     iterated long soak runs. That breaks the team rule, which is now recorded in the delegar
     lessons: long tests always go to free runners.
+- **macOS CI:** `menel-proc` does not inspect processes on macOS yet (M8), so agent detection
+  cannot run there. The detection and guest tests in `menel-host/tests/agents.rs` print `SKIP`
+  when process inspection is unsupported, as the Windows-only skips already do.
 - **Pending:**
   - calibrate detection windows and prompt hints with real agents (M4 dogfooding);
   - per-agent CPU (`on_cpu`) is not wired;
