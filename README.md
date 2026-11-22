@@ -78,8 +78,9 @@ rustup target add x86_64-pc-windows-gnu x86_64-unknown-linux-gnu x86_64-apple-da
 - [Roadmap](docs/roadmap.md)
 - [Architecture decisions (ADRs)](docs/adr/README.md)
 - [Benchmark methodology](docs/benchmarks/methodology.md)
+- [M1 measurement session plan](docs/benchmarks/m1-measurement-plan.md)
 - [Change log (devlog)](docs/devlog/README.md)
 
 ## License
 
-Pending [ADR-000](docs/adr/0000-license.md).
+Licensed under the [Apache License, Version 2.0](LICENSE) ([ADR-0000](docs/adr/0000-license.md)).
