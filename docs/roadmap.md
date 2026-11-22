@@ -20,7 +20,7 @@ Dates are estimates for one part-time developer and are recalculated at every ga
 - [x] CI on Windows, Linux and macOS; portability check
 - [x] ADR-0001, ADR-0003, ADR-0006 accepted; ADR-0005 v0 drafted
 - [x] Benchmark methodology v0.2: unified scenarios B0–B8 and process attribution
-- [ ] ADR-0000 license accepted
+- [x] ADR-0000 license accepted (Apache-2.0)
 - [ ] GitHub repository, milestones and labels (`scripts/github-bootstrap.sh`)
 - [ ] Name, domain and trademark check before the repository goes public
 - [x] Reference machine version inventory (done in M1 wave 2: `bench/inventory/`)
@@ -33,5 +33,5 @@ Dates are estimates for one part-time developer and are recalculated at every ga
 - [x] Wave 2: `menel-latency` input latency probe
 - [x] Wave 2: B0–B8 scenario harness (Windows sampler + Linux sampler inside WSL)
 - [x] Wave 2: version inventory scripts (Windows and WSL)
-- [ ] Baseline run on the reference machine (owner)
+- [ ] Baseline run on the reference machine (owner), following `docs/benchmarks/m1-measurement-plan.md`
 - [ ] Baseline report, invalidation criterion applied and MVP thresholds set (gate)

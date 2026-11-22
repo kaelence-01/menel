@@ -5,7 +5,7 @@ it. Accepted ADRs are not rewritten; a later ADR supersedes them.
 
 | ADR | Title | Status | Milestone |
 | --- | --- | --- | --- |
-| [0000](0000-license.md) | License | Proposed | M0 |
+| [0000](0000-license.md) | License: Apache-2.0 | Accepted | M0 |
 | [0001](0001-rust.md) | Core language: Rust | Accepted | M0 (confirmed by the M2 spike) |
 | 0002 | WSL2 session transport: ConPTY vs `menel-guest` | Pending | End of M2 |
 | [0003](0003-vt-parser.md) | VT parser: reuse `alacritty_terminal` | Accepted | M0 (confirmed by M3 snapshots) |
