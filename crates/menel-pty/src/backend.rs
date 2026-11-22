@@ -1,7 +1,9 @@
-//! Platform backends (ConPTY on Windows, `openpty` on Unix), landing in M2.
+//! Platform backends: ConPTY on Windows (M2 spike), `openpty` on Unix (stub for now).
 
 #[cfg(windows)]
 mod conpty;
+#[cfg(windows)]
+pub use conpty::ConPty;
 #[cfg(unix)]
 mod unix;
 

@@ -7,6 +7,9 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub use windows::JobObject;
+
 /// Name of the process-control mechanism used on this platform.
 pub fn mechanism() -> &'static str {
     #[cfg(windows)]
