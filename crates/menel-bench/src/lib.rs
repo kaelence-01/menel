@@ -6,6 +6,7 @@
 //! OS-specific code: ALLOWED here (ADR-006), confined to future platform modules. The fixture
 //! code below is OS-agnostic.
 
+pub mod agent_sim;
 pub mod fixtures;
 
 /// Width of the zero-padded sequence prefix.

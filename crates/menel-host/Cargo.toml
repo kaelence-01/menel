@@ -9,3 +9,12 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+menel-ipc = { path = "../menel-ipc" }
+menel-agent = { path = "../menel-agent" }
+menel-core = { path = "../menel-core" }
+menel-pty = { path = "../menel-pty" }
+menel-proc = { path = "../menel-proc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

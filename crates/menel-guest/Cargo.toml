@@ -7,10 +7,13 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
-# rustix: safe bindings for the PTY, termios, process-group and /proc-related syscalls. It is the
-# only dependency; the Linux-only code must not leak into the Windows/macOS stub build.
+# The guest only makes sense on Linux; the Windows/macOS build is an exit-2 stub with no
+# dependencies. rustix is used only to duplicate stdout as an unbuffered `File`.
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "pty", "process", "termios", "fs", "stdio", "param"] }
+menel-ipc = { path = "../menel-ipc" }
+menel-pty = { path = "../menel-pty" }
+menel-proc = { path = "../menel-proc" }
+rustix = { version = "1", default-features = false, features = ["std", "stdio"] }
 
 [lints]
 workspace = true

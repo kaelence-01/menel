@@ -1,0 +1,485 @@
+//! WSL2 sessions through `menel-guest` (ADR-0002).
+//!
+//! The host starts one guest process per distro, lazily, with plain pipes (no ConPTY):
+//! `wsl.exe -d <distro> -e <guest> --stdio` for WSL, or `<guest> --stdio` for a direct launch
+//! (Linux tests). Frames are the `menel-ipc` guest protocol over the child's stdin/stdout. Only
+//! the host holds those pipes, so unlike the spike's TCP channel nobody else can open shells.
+//!
+//! A reader thread per guest turns `GuestEvent`s into [`BackendEvent`]s. If the guest dies, every
+//! session it owned gets `BackendError` then `Exited { code: None }`, and the next spawn for that
+//! distro starts a fresh guest.
+
+use std::collections::HashMap;
+use std::io;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use menel_ipc::PROTOCOL_VERSION;
+use menel_ipc::codec::{read_frame, write_frame};
+use menel_ipc::msg::guest::{GuestEvent, GuestRequest};
+use menel_ipc::msg::{
+    Metrics, MetricsScope, SeqCheck, SeqTracker, SessionId, SessionKind, SessionSpec, Size,
+};
+
+use crate::backend::{Backend, BackendEvent, ProcObservation, SessionHandle};
+
+/// How long to wait for the guest's `Hello` (a cold WSL distro can take a few seconds to boot).
+const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest `Input` payload per frame.
+const INPUT_CHUNK: usize = 64 * 1024;
+
+/// How the guest process is started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestLauncher {
+    /// `<wsl_exe> -d <distro> -e <guest_path> --stdio` (`-d` omitted for an empty distro).
+    Wsl {
+        /// Path or name of `wsl.exe`.
+        wsl_exe: String,
+        /// Path of `menel-guest` inside the distro.
+        guest_path: String,
+    },
+    /// `<guest_path> --stdio`, directly on this machine (Linux tests).
+    Direct {
+        /// Path of the `menel-guest` binary.
+        guest_path: String,
+    },
+}
+
+/// Configuration of a [`GuestBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestConfig {
+    /// How to start a guest.
+    pub launcher: GuestLauncher,
+}
+
+/// Backend that runs sessions inside a WSL distro through `menel-guest`.
+pub struct GuestBackend {
+    config: GuestConfig,
+    guests: Mutex<HashMap<String, Arc<Guest>>>,
+}
+
+impl GuestBackend {
+    /// Creates a backend; no guest is started until the first session is spawned.
+    pub fn new(config: GuestConfig) -> Self {
+        Self {
+            config,
+            guests: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Process ids of the guests currently alive (the `guest_pid` they announced in `Hello`).
+    pub fn guest_pids(&self) -> Vec<u32> {
+        let guests = self.guests.lock().unwrap();
+        guests
+            .values()
+            .filter(|g| !g.shared.state.lock().unwrap().dead)
+            .map(|g| g.pid.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    fn command(&self, distro: &str) -> Command {
+        match &self.config.launcher {
+            GuestLauncher::Wsl {
+                wsl_exe,
+                guest_path,
+            } => {
+                let mut c = Command::new(wsl_exe);
+                if !distro.is_empty() {
+                    c.args(["-d", distro]);
+                }
+                c.args(["-e", guest_path, "--stdio"]);
+                // The host is usually windowless: do not flash a console for `wsl.exe`.
+                menel_proc::hide_console_window(&mut c);
+                c
+            }
+            GuestLauncher::Direct { guest_path } => {
+                let mut c = Command::new(guest_path);
+                c.arg("--stdio");
+                c
+            }
+        }
+    }
+
+    /// The live guest for `distro`, starting one if there is none (or it died).
+    fn guest_for(&self, distro: &str) -> io::Result<Arc<Guest>> {
+        let mut guests = self.guests.lock().unwrap();
+        if let Some(g) = guests.get(distro)
+            && !g.shared.state.lock().unwrap().dead
+        {
+            return Ok(Arc::clone(g));
+        }
+        let guest = Guest::start(self.command(distro))?;
+        guests.insert(distro.to_string(), Arc::clone(&guest));
+        Ok(guest)
+    }
+}
+
+impl Backend for GuestBackend {
+    fn name(&self) -> &'static str {
+        "guest"
+    }
+
+    fn spawn(
+        &self,
+        session: SessionId,
+        spec: &SessionSpec,
+        events: Sender<BackendEvent>,
+    ) -> io::Result<Box<dyn SessionHandle>> {
+        // `Native` is accepted as "the default distro" so a direct launch works on Linux.
+        let distro = match &spec.kind {
+            SessionKind::Wsl { distro } => distro.as_str(),
+            SessionKind::Native => "",
+        };
+        let guest = self.guest_for(distro)?;
+        let leader = Arc::new(AtomicU32::new(0));
+        guest.register(session.0, events, Arc::clone(&leader))?;
+
+        let mut argv = Vec::with_capacity(1 + spec.args.len());
+        argv.push(spec.program.clone());
+        argv.extend(spec.args.iter().cloned());
+        let sent = guest.send(&GuestRequest::Spawn {
+            id: session.0,
+            argv,
+            cwd: spec.cwd.clone(),
+            env: spec.env.clone(),
+            size: spec.size,
+        });
+        if let Err(e) = sent {
+            guest
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .sessions
+                .remove(&session.0);
+            return Err(e);
+        }
+        Ok(Box::new(GuestSession {
+            guest,
+            id: session.0,
+            leader,
+        }))
+    }
+}
+
+struct Entry {
+    events: Sender<BackendEvent>,
+    seq: SeqTracker,
+    leader: Arc<AtomicU32>,
+}
+
+#[derive(Default)]
+struct State {
+    sessions: HashMap<u64, Entry>,
+    dead: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+}
+
+struct Guest {
+    /// `None` once closed.
+    stdin: Mutex<Option<ChildStdin>>,
+    shared: Arc<Shared>,
+    /// Guest process id announced in its `Hello`.
+    pid: AtomicU32,
+}
+
+impl Guest {
+    /// Starts the process, sends the host `Hello` and waits for the guest's.
+    fn start(mut command: Command) -> io::Result<Arc<Self>> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("guest pipes unavailable"));
+        };
+        let child = Arc::new(Mutex::new(child));
+        let shared = Arc::new(Shared::default());
+        let (hello_tx, hello_rx) = channel::<io::Result<u32>>();
+        {
+            let (shared, child) = (Arc::clone(&shared), Arc::clone(&child));
+            thread::Builder::new()
+                .name("guest-reader".into())
+                .spawn(move || reader(stdout, shared, child, hello_tx))?;
+        }
+        let guest = Arc::new(Self {
+            stdin: Mutex::new(Some(stdin)),
+            shared,
+            pid: AtomicU32::new(0),
+        });
+        let hello = guest
+            .send(&GuestRequest::Hello {
+                version: PROTOCOL_VERSION,
+            })
+            .and_then(|()| {
+                hello_rx.recv_timeout(HELLO_TIMEOUT).map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "guest did not answer Hello")
+                })?
+            });
+        match hello {
+            Ok(pid) => {
+                guest.pid.store(pid, Ordering::Relaxed);
+                Ok(guest)
+            }
+            Err(e) => {
+                let _ = child.lock().unwrap().kill();
+                Err(e)
+            }
+        }
+    }
+
+    fn register(
+        &self,
+        id: u64,
+        events: Sender<BackendEvent>,
+        leader: Arc<AtomicU32>,
+    ) -> io::Result<()> {
+        let mut st = self.shared.state.lock().unwrap();
+        if st.dead {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "guest is not running",
+            ));
+        }
+        if st.sessions.contains_key(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("session {id} already exists"),
+            ));
+        }
+        st.sessions.insert(
+            id,
+            Entry {
+                events,
+                seq: SeqTracker::new(),
+                leader,
+            },
+        );
+        Ok(())
+    }
+
+    fn send(&self, request: &GuestRequest) -> io::Result<()> {
+        let mut stdin = self.stdin.lock().unwrap();
+        match stdin.as_mut() {
+            Some(w) => write_frame(w, request),
+            None => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "guest stdin closed",
+            )),
+        }
+    }
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        // Nobody holds the guest any more: ask it to stop; closing stdin makes it kill every
+        // session tree and exit even if the frame is lost.
+        let _ = self.send(&GuestRequest::Shutdown);
+        self.stdin.lock().unwrap().take();
+    }
+}
+
+/// Reads the guest's frames until its stdout ends, then fails every remaining session.
+fn reader(
+    mut out: ChildStdout,
+    shared: Arc<Shared>,
+    child: Arc<Mutex<Child>>,
+    hello_tx: Sender<io::Result<u32>>,
+) {
+    let reason = match read_frame::<_, GuestEvent>(&mut out) {
+        Ok(Some(GuestEvent::Hello { version, guest_pid })) if version == PROTOCOL_VERSION => {
+            let _ = hello_tx.send(Ok(guest_pid));
+            read_events(&mut out, &shared)
+        }
+        Ok(Some(GuestEvent::Hello { version, .. })) => {
+            let msg = format!("guest speaks protocol {version}, host {PROTOCOL_VERSION}");
+            let _ = hello_tx.send(Err(io::Error::new(io::ErrorKind::InvalidData, msg.clone())));
+            msg
+        }
+        Ok(other) => {
+            let msg = format!("guest did not start with Hello: {other:?}");
+            let _ = hello_tx.send(Err(io::Error::new(io::ErrorKind::InvalidData, msg.clone())));
+            msg
+        }
+        Err(e) => {
+            let msg = format!("cannot read guest Hello: {e}");
+            let _ = hello_tx.send(Err(io::Error::new(e.kind(), msg.clone())));
+            msg
+        }
+    };
+    fail_all(&shared, &reason);
+    // Reap it (kill first: for `wsl.exe` the process may outlive a dead guest).
+    let mut child = child.lock().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn read_events(out: &mut ChildStdout, shared: &Shared) -> String {
+    loop {
+        match read_frame::<_, GuestEvent>(out) {
+            Ok(Some(event)) => handle(event, shared),
+            Ok(None) => return "guest process ended (stdout closed)".into(),
+            Err(e) => return format!("guest stream failed: {e}"),
+        }
+    }
+}
+
+/// Marks the guest dead and ends every remaining session with `BackendError` + `Exited(None)`.
+fn fail_all(shared: &Shared, reason: &str) {
+    let mut st = shared.state.lock().unwrap();
+    st.dead = true;
+    for (id, entry) in st.sessions.drain() {
+        let _ = entry.events.send(BackendEvent::BackendError {
+            session: Some(SessionId(id)),
+            message: reason.to_string(),
+        });
+        let _ = entry.events.send(BackendEvent::Exited {
+            session: SessionId(id),
+            code: None,
+        });
+    }
+}
+
+fn handle(event: GuestEvent, shared: &Shared) {
+    let mut st = shared.state.lock().unwrap();
+    match event {
+        GuestEvent::Output { id, seq, bytes } => {
+            let Some(entry) = st.sessions.get_mut(&id) else {
+                return;
+            };
+            match entry.seq.observe(seq) {
+                SeqCheck::Duplicate => return,
+                SeqCheck::Gap { missing } => {
+                    let _ = entry.events.send(BackendEvent::BackendError {
+                        session: Some(SessionId(id)),
+                        message: format!(
+                            "session {id}: {missing} output chunk(s) lost (seq {seq})"
+                        ),
+                    });
+                }
+                SeqCheck::Ok => {}
+            }
+            let _ = entry.events.send(BackendEvent::Output {
+                session: SessionId(id),
+                bytes,
+            });
+        }
+        GuestEvent::Exited { id, code } => {
+            if let Some(entry) = st.sessions.remove(&id) {
+                let _ = entry.events.send(BackendEvent::Exited {
+                    session: SessionId(id),
+                    code,
+                });
+            }
+        }
+        GuestEvent::Metrics {
+            id,
+            cpu_ms,
+            rss_bytes,
+            io_read_bytes,
+            io_write_bytes,
+            procs,
+        } => {
+            if let Some(entry) = st.sessions.get(&id) {
+                let session = SessionId(id);
+                let _ = entry.events.send(BackendEvent::Metrics {
+                    session,
+                    metrics: Metrics {
+                        scope: MetricsScope::Session(session),
+                        cpu_ms,
+                        rss_bytes,
+                        io_read_bytes,
+                        io_write_bytes,
+                        procs,
+                    },
+                });
+            }
+        }
+        GuestEvent::ProcTree { id, procs } => {
+            if let Some(entry) = st.sessions.get(&id) {
+                if let Some(first) = procs.first() {
+                    entry.leader.store(first.pid, Ordering::Relaxed);
+                }
+                let procs = procs
+                    .into_iter()
+                    .map(|p| ProcObservation {
+                        pid: p.pid,
+                        ppid: p.ppid,
+                        name: p.name,
+                        argv: (!p.argv.is_empty()).then_some(p.argv),
+                        start_time: p.start_time,
+                    })
+                    .collect();
+                let _ = entry.events.send(BackendEvent::ProcTree {
+                    session: SessionId(id),
+                    procs,
+                });
+            }
+        }
+        GuestEvent::Error { message } => {
+            // Request-level failure without a session id: report it once (every session of
+            // this guest shares the same events channel).
+            if let Some(entry) = st.sessions.values().next() {
+                let _ = entry.events.send(BackendEvent::BackendError {
+                    session: None,
+                    message,
+                });
+            }
+        }
+        GuestEvent::Hello { .. } => {}
+    }
+}
+
+struct GuestSession {
+    guest: Arc<Guest>,
+    id: u64,
+    leader: Arc<AtomicU32>,
+}
+
+impl GuestSession {
+    /// A dead guest has no sessions left to act on: treat a closed pipe as success.
+    fn request(&self, request: &GuestRequest) -> io::Result<()> {
+        match self.guest.send(request) {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            other => other,
+        }
+    }
+}
+
+impl SessionHandle for GuestSession {
+    fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        for chunk in bytes.chunks(INPUT_CHUNK) {
+            self.guest.send(&GuestRequest::Input {
+                id: self.id,
+                bytes: chunk.to_vec(),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn resize(&self, size: Size) -> io::Result<()> {
+        self.guest.send(&GuestRequest::Resize { id: self.id, size })
+    }
+
+    fn kill(&self) -> io::Result<()> {
+        self.request(&GuestRequest::Kill { id: self.id })
+    }
+
+    fn pid(&self) -> Option<u32> {
+        match self.leader.load(Ordering::Relaxed) {
+            0 => None,
+            pid => Some(pid),
+        }
+    }
+}
