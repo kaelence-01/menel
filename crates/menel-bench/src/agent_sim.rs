@@ -224,10 +224,10 @@ impl<W: Write, R: Read> Sim<'_, W, R> {
     }
 
     fn work(&mut self, ms: u64, lps: u64, tool_ms: u64, deadline: Instant) -> io::Result<()> {
-        if self.opts.tools {
-            if let Some(child) = spawn_tool(tool_ms) {
-                self.children.push(child);
-            }
+        if self.opts.tools
+            && let Some(child) = spawn_tool(tool_ms)
+        {
+            self.children.push(child);
         }
         let start = Instant::now();
         let end = (start + Duration::from_millis(ms)).min(deadline);

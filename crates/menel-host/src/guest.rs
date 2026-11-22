@@ -49,6 +49,33 @@ pub enum GuestLauncher {
     },
 }
 
+/// Arguments for `wsl.exe` (without the executable) that start the guest in `distro`.
+///
+/// `wsl.exe -e` does not expand `~`, so a `~/` path is resolved by a shell in the distro through
+/// `$HOME`. Characters the shell would interpret inside the double quotes are rejected.
+pub fn wsl_guest_args(distro: &str, guest_path: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    if !distro.is_empty() {
+        args.extend(["-d".to_string(), distro.to_string()]);
+    }
+    if let Some(rest) = guest_path.strip_prefix("~/") {
+        if rest.contains(['"', '$', '`', '\\', '\n']) {
+            return Err(format!(
+                "unsupported characters in guest path `{guest_path}` (no quotes, `$`, backticks, backslashes or newlines after `~/`)"
+            ));
+        }
+        args.extend(
+            ["-e", "sh", "-c"]
+                .map(String::from)
+                .into_iter()
+                .chain([format!("exec \"$HOME/{rest}\" --stdio")]),
+        );
+    } else {
+        args.extend(["-e", guest_path, "--stdio"].map(String::from));
+    }
+    Ok(args)
+}
+
 /// Configuration of a [`GuestBackend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestConfig {
@@ -81,25 +108,24 @@ impl GuestBackend {
             .collect()
     }
 
-    fn command(&self, distro: &str) -> Command {
+    fn command(&self, distro: &str) -> io::Result<Command> {
         match &self.config.launcher {
             GuestLauncher::Wsl {
                 wsl_exe,
                 guest_path,
             } => {
+                let args = wsl_guest_args(distro, guest_path)
+                    .map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
                 let mut c = Command::new(wsl_exe);
-                if !distro.is_empty() {
-                    c.args(["-d", distro]);
-                }
-                c.args(["-e", guest_path, "--stdio"]);
+                c.args(args);
                 // The host is usually windowless: do not flash a console for `wsl.exe`.
                 menel_proc::hide_console_window(&mut c);
-                c
+                Ok(c)
             }
             GuestLauncher::Direct { guest_path } => {
                 let mut c = Command::new(guest_path);
                 c.arg("--stdio");
-                c
+                Ok(c)
             }
         }
     }
@@ -112,7 +138,19 @@ impl GuestBackend {
         {
             return Ok(Arc::clone(g));
         }
-        let guest = Guest::start(self.command(distro))?;
+        let guest = Guest::start(self.command(distro)?).map_err(|e| {
+            let GuestLauncher::Wsl { guest_path, .. } = &self.config.launcher else {
+                return e;
+            };
+            let shown = if distro.is_empty() { "default" } else { distro };
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "menel-guest did not start in WSL distro `{shown}` (expected at {guest_path}). \
+                     Build and install it from the repo with `make dev-install`. Detail: {e}"
+                ),
+            )
+        })?;
         guests.insert(distro.to_string(), Arc::clone(&guest));
         Ok(guest)
     }
@@ -480,6 +518,48 @@ impl SessionHandle for GuestSession {
         match self.leader.load(Ordering::Relaxed) {
             0 => None,
             pid => Some(pid),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wsl_guest_args;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn plain_path_with_and_without_distro() {
+        assert_eq!(
+            wsl_guest_args("Ubuntu", "/usr/bin/g").unwrap(),
+            v(&["-d", "Ubuntu", "-e", "/usr/bin/g", "--stdio"])
+        );
+        assert_eq!(
+            wsl_guest_args("", "/usr/bin/g").unwrap(),
+            v(&["-e", "/usr/bin/g", "--stdio"])
+        );
+    }
+
+    #[test]
+    fn home_path_goes_through_sh() {
+        let want = "exec \"$HOME/.local/share/menel/bin/menel-guest\" --stdio";
+        assert_eq!(
+            wsl_guest_args("Debian", "~/.local/share/menel/bin/menel-guest").unwrap(),
+            v(&["-d", "Debian", "-e", "sh", "-c", want])
+        );
+        assert_eq!(
+            wsl_guest_args("", "~/.local/share/menel/bin/menel-guest").unwrap(),
+            v(&["-e", "sh", "-c", want])
+        );
+    }
+
+    #[test]
+    fn home_path_rejects_shell_metacharacters() {
+        for bad in ["~/a\"b", "~/a$b", "~/a`b", "~/a\\b", "~/a\nb"] {
+            let e = wsl_guest_args("", bad).unwrap_err();
+            assert!(e.contains("unsupported characters in guest path"), "{e}");
         }
     }
 }

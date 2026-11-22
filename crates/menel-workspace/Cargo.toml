@@ -1,0 +1,16 @@
+[package]
+name = "menel-workspace"
+description = "Declarative workspaces (menel.toml) for MENEL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+menel-ipc = { path = "../menel-ipc" }
+serde = { version = "1", features = ["derive"] }
+toml = "1"

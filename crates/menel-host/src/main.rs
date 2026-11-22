@@ -1,7 +1,8 @@
 //! MENEL session host.
 //!
 //! Usage: `menel-host serve [--name NAME] [--state-dir DIR] [--wsl-guest PATH_INSIDE_WSL |
-//! --guest-direct PATH]`.
+//! --guest-direct PATH | --no-wsl]`. On Windows, WSL sessions default to the guest at
+//! `~/.local/share/menel/bin/menel-guest` inside the distro.
 //!
 //! OS-specific code: NOT allowed (ADR-0006); it goes through `menel-pty`/`menel-proc`/`menel-ipc`.
 #![forbid(unsafe_code)]
@@ -17,7 +18,7 @@ const HELP: &str = "menel-host: MENEL session host
 
 USAGE:
     menel-host serve [--name NAME] [--state-dir DIR]
-                     [--wsl-guest PATH_INSIDE_WSL | --guest-direct PATH]
+                     [--wsl-guest PATH_INSIDE_WSL | --guest-direct PATH | --no-wsl]
     menel-host --help | --version
 
 OPTIONS:
@@ -25,9 +26,12 @@ OPTIONS:
     --state-dir DIR           where state.json lives (default: %LOCALAPPDATA%\\menel or
                               $XDG_STATE_HOME/menel)
     --wsl-guest PATH          path of menel-guest inside WSL, enables WSL sessions (runs
-                              `wsl.exe -d <distro> -e PATH --stdio`)
+                              `wsl.exe -d <distro> -e PATH --stdio`); a leading `~/` is
+                              resolved against $HOME in the distro. Default on Windows:
+                              ~/.local/share/menel/bin/menel-guest
     --guest-direct PATH       run menel-guest directly on this machine for WSL sessions
-                              (testing on Linux); excludes --wsl-guest
+                              (testing on Linux); excludes --wsl-guest and --no-wsl
+    --no-wsl                  disable WSL sessions (no default guest); excludes the other two
 
 ENVIRONMENT:
     MENEL_AGENT_TEMPLATES     JSON array of extra agent templates merged with the built-in
@@ -37,6 +41,9 @@ ENVIRONMENT:
                               replaces the built-in template.
 
 EXIT CODES: 0 ok, 2 usage error, 3 another host already serves this name, 1 other failure";
+
+/// Where `menel-guest` lives inside the distro by default (Windows).
+const DEFAULT_WSL_GUEST: &str = "~/.local/share/menel/bin/menel-guest";
 
 fn usage(msg: &str) -> ExitCode {
     eprintln!("menel-host: {msg}\n\n{HELP}");
@@ -63,6 +70,7 @@ fn main() -> ExitCode {
     let mut state_dir: Option<PathBuf> = None;
     let mut wsl_guest: Option<String> = None;
     let mut guest_direct: Option<String> = None;
+    let mut no_wsl = false;
     while let Some(a) = args.next() {
         let mut value = |flag: &str| args.next().ok_or_else(|| format!("{flag} needs a value"));
         let r = match a.as_str() {
@@ -70,6 +78,10 @@ fn main() -> ExitCode {
             "--state-dir" => value("--state-dir").map(|v| state_dir = Some(v.into())),
             "--wsl-guest" => value("--wsl-guest").map(|v| wsl_guest = Some(v)),
             "--guest-direct" => value("--guest-direct").map(|v| guest_direct = Some(v)),
+            "--no-wsl" => {
+                no_wsl = true;
+                Ok(())
+            }
             "--help" | "-h" => {
                 println!("{HELP}");
                 return ExitCode::SUCCESS;
@@ -83,6 +95,14 @@ fn main() -> ExitCode {
     let Some(state_dir) = state_dir.or_else(default_state_dir) else {
         return usage("cannot determine a state directory; pass --state-dir");
     };
+    if no_wsl && (wsl_guest.is_some() || guest_direct.is_some()) {
+        return usage("--no-wsl excludes --wsl-guest and --guest-direct");
+    }
+    if no_wsl {
+        // Explicitly disabled: skip the Windows default below.
+    } else if wsl_guest.is_none() && guest_direct.is_none() && std::env::consts::OS == "windows" {
+        wsl_guest = Some(DEFAULT_WSL_GUEST.to_string());
+    }
     let launcher = match (wsl_guest, guest_direct) {
         (Some(_), Some(_)) => return usage("--wsl-guest and --guest-direct exclude each other"),
         (Some(guest_path), None) => Some(GuestLauncher::Wsl {

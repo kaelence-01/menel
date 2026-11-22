@@ -143,10 +143,10 @@ impl Scanner {
     }
 
     fn finish_osc(&mut self, out: &mut Vec<Signal>) {
-        if !self.overflow {
-            if let Some(signal) = parse_osc(&self.buf) {
-                out.push(signal);
-            }
+        if !self.overflow
+            && let Some(signal) = parse_osc(&self.buf)
+        {
+            out.push(signal);
         }
         self.reset();
     }

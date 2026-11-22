@@ -5,13 +5,16 @@ use std::io::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
 
+use crate::grid::{GridSnapshot, Modes, Theme};
 use crate::{EngineEvent, TerminalEngine};
+
+mod render;
 
 /// Default scrollback size, in lines.
 pub const DEFAULT_SCROLLBACK: usize = 10_000;
@@ -150,6 +153,8 @@ pub struct AlacrittyEngine {
     ready: Vec<EngineEvent>,
     cols: u16,
     rows: u16,
+    /// Shown content may have changed since the last `take_dirty`.
+    dirty: bool,
 }
 
 impl std::fmt::Debug for AlacrittyEngine {
@@ -187,6 +192,7 @@ impl AlacrittyEngine {
             ready: Vec::new(),
             cols,
             rows,
+            dirty: true,
         }
     }
 
@@ -303,6 +309,7 @@ impl TerminalEngine for AlacrittyEngine {
     fn feed(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
         self.resolve_pending();
+        self.dirty |= !bytes.is_empty();
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -314,6 +321,7 @@ impl TerminalEngine for AlacrittyEngine {
         });
         self.cols = cols;
         self.rows = rows;
+        self.dirty = true;
     }
 
     fn size(&self) -> (u16, u16) {
@@ -404,6 +412,28 @@ impl TerminalEngine for AlacrittyEngine {
 
     fn drain_events(&mut self) -> Vec<EngineEvent> {
         std::mem::take(&mut self.ready)
+    }
+
+    fn grid(&self, theme: &Theme) -> GridSnapshot {
+        render::grid(&self.term, self.cols, self.rows, theme)
+    }
+
+    fn scroll_display(&mut self, delta: i32) {
+        self.term.scroll_display(Scroll::Delta(delta));
+        self.dirty = true;
+    }
+
+    fn scroll_to_bottom(&mut self) {
+        self.term.scroll_display(Scroll::Bottom);
+        self.dirty = true;
+    }
+
+    fn modes(&self) -> Modes {
+        render::modes(*self.term.mode())
+    }
+
+    fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
     }
 }
 

@@ -19,7 +19,9 @@ name = "menel_cli"
 path = "src/lib.rs"
 
 [dependencies]
+menel-client = { path = "../menel-client" }
 menel-ipc = { path = "../menel-ipc" }
+menel-workspace = { path = "../menel-workspace" }
 crossterm = "0.29"
 serde_json = "1"
 

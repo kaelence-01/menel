@@ -43,7 +43,7 @@ impl Pacer {
     ///
     /// Returns true when the clock was checked, so the caller can flush buffered output.
     pub fn tick(&mut self, units_done: u64) -> bool {
-        if self.rate == 0 || units_done % self.check_every != 0 {
+        if self.rate == 0 || !units_done.is_multiple_of(self.check_every) {
             return false;
         }
         self.sleep_until_due(units_done);

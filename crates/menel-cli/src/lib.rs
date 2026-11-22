@@ -10,3 +10,4 @@ pub mod attach;
 pub mod client;
 pub mod commands;
 pub mod format;
+pub mod workspace;

@@ -356,10 +356,11 @@ fn line_numbers(stripped: &str) -> Vec<u64> {
     while let Some(i) = rest.find(TAG) {
         rest = &rest[i + TAG.len()..];
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0 && digits < rest.len() {
-            if let Ok(n) = rest[..digits].parse() {
-                out.push(n);
-            }
+        if digits > 0
+            && digits < rest.len()
+            && let Ok(n) = rest[..digits].parse()
+        {
+            out.push(n);
         }
     }
     out

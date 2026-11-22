@@ -290,7 +290,7 @@ fn bridge(client: &mut Client, rx: &std::sync::mpsc::Receiver<Ev>, session: Sess
                 TermAction::Detach => return Outcome::Detached,
                 TermAction::Msg(m) => {
                     if let Err(e) = client.send(m) {
-                        return Outcome::Failed(e);
+                        return Outcome::Failed(e.into());
                     }
                 }
             },
@@ -331,7 +331,7 @@ fn bridge(client: &mut Client, rx: &std::sync::mpsc::Receiver<Ev>, session: Sess
                                 from_seq: None,
                             };
                             if let Err(e) = client.send(m) {
-                                return Outcome::Failed(e);
+                                return Outcome::Failed(e.into());
                             }
                         }
                     }
