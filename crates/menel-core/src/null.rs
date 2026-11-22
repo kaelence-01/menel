@@ -1,10 +1,22 @@
+use crate::grid::{CellFlags, GridSnapshot, Modes, RenderCell, Theme};
 use crate::{EngineEvent, TerminalEngine};
 
 /// Trivial test double: treats input as UTF-8 text split on `\n`, with no VT parsing.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct NullEngine {
     lines: Vec<String>,
     size: (u16, u16),
+    dirty: bool,
+}
+
+impl Default for NullEngine {
+    fn default() -> Self {
+        Self {
+            lines: Vec::new(),
+            size: (0, 0),
+            dirty: true,
+        }
+    }
 }
 
 impl NullEngine {
@@ -16,6 +28,7 @@ impl NullEngine {
 
 impl TerminalEngine for NullEngine {
     fn feed(&mut self, bytes: &[u8]) {
+        self.dirty |= !bytes.is_empty();
         let text = String::from_utf8_lossy(bytes);
         for (i, part) in text.split('\n').enumerate() {
             if i == 0 {
@@ -31,6 +44,7 @@ impl TerminalEngine for NullEngine {
 
     fn resize(&mut self, cols: u16, rows: u16) {
         self.size = (cols, rows);
+        self.dirty = true;
     }
 
     fn size(&self) -> (u16, u16) {
@@ -63,6 +77,38 @@ impl TerminalEngine for NullEngine {
     fn drain_events(&mut self) -> Vec<EngineEvent> {
         Vec::new()
     }
+
+    /// Blank cells in the theme colours, no cursor.
+    fn grid(&self, theme: &Theme) -> GridSnapshot {
+        let (cols, rows) = self.size;
+        let blank = RenderCell {
+            ch: ' ',
+            fg: theme.foreground,
+            bg: theme.background,
+            flags: CellFlags::default(),
+        };
+        GridSnapshot {
+            cols,
+            rows,
+            cells: vec![blank; usize::from(cols) * usize::from(rows)],
+            cursor: None,
+            display_offset: 0,
+            history: 0,
+            background: theme.background,
+        }
+    }
+
+    fn scroll_display(&mut self, _delta: i32) {}
+
+    fn scroll_to_bottom(&mut self) {}
+
+    fn modes(&self) -> Modes {
+        Modes::default()
+    }
+
+    fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
 }
 
 #[cfg(test)]
@@ -94,5 +140,27 @@ mod tests {
         assert!(e.drain_events().is_empty());
         assert!(!e.alt_screen());
         assert_eq!(e.title(), None);
+    }
+
+    #[test]
+    fn grid_is_blank_and_dirty_tracks_feed_and_resize() {
+        let mut e = NullEngine::new();
+        e.resize(4, 2);
+        let theme = Theme::menel();
+        let g = e.grid(&theme);
+        assert_eq!((g.cols, g.rows, g.cells.len()), (4, 2, 8));
+        assert!(g.cursor.is_none());
+        assert!(
+            g.cells
+                .iter()
+                .all(|c| c.ch == ' ' && c.fg == theme.foreground && c.bg == theme.background)
+        );
+        assert_eq!(e.modes(), Modes::default());
+        assert!(e.take_dirty());
+        assert!(!e.take_dirty());
+        e.feed(b"");
+        assert!(!e.take_dirty());
+        e.feed(b"x");
+        assert!(e.take_dirty());
     }
 }

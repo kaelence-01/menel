@@ -441,6 +441,32 @@ fn resize_updates_session_info() {
 }
 
 #[test]
+fn forget_broadcasts_session_removed() {
+    let host = Host::start("forget");
+    let mut a = host.client("a");
+    let mut b = host.client("b");
+    let info = a.spawn_shell("forget");
+    a.send(ClientMsg::Kill { session: info.id });
+    a.expect(|m| match m {
+        HostMsg::SessionState { session, state }
+            if *session == info.id
+                && matches!(state, SessionState::Killed | SessionState::Exited(_)) =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    a.send(ClientMsg::Forget { session: info.id });
+    for c in [&a, &b] {
+        c.expect(|m| match m {
+            HostMsg::SessionRemoved { session } if *session == info.id => Some(()),
+            _ => None,
+        });
+    }
+    assert!(b.list().iter().all(|s| s.id != info.id));
+}
+
+#[test]
 fn kill_ends_the_process() {
     let host = Host::start("kill");
     let mut c = host.client("t");

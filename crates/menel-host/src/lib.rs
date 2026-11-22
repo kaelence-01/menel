@@ -55,7 +55,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            ring_bytes: 8 * 1024 * 1024,
+            ring_bytes: 4 * 1024 * 1024,
             queue_msgs: 4096,
             queue_bytes: 64 * 1024 * 1024,
             finished_retain: Duration::from_secs(60),

@@ -576,6 +576,7 @@ impl Core {
         }
         self.sessions.remove(&id);
         self.dirty = true;
+        self.broadcast(HostMsg::SessionRemoved { session: id });
         let out = self.agents.forget_session(id);
         self.broadcast_agent_msgs(out);
     }

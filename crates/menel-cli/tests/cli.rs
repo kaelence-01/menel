@@ -340,3 +340,166 @@ fn help_and_version() {
         assert!(o.text().contains(&format!("menel-cli {cmd}")), "{cmd}");
     }
 }
+
+/// Locates `menel-host` next to the test executable, building it on demand.
+fn host_exe() -> PathBuf {
+    let mut dir = std::env::current_exe().unwrap();
+    dir.pop(); // deps/
+    dir.pop(); // <profile>/
+    let exe = dir.join(format!("menel-host{}", std::env::consts::EXE_SUFFIX));
+    if !exe.exists() {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let st = std::process::Command::new(cargo)
+            .args(["build", "-p", "menel-host"])
+            .status()
+            .expect("run cargo build -p menel-host");
+        assert!(st.success(), "cargo build -p menel-host failed");
+    }
+    exe
+}
+
+#[test]
+fn start_host_starts_then_reports_running() {
+    let name = unique("start");
+    let dir = std::env::temp_dir().join(&name);
+    let run_cli = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_menel-cli"))
+            .args(["--host", &name])
+            .args(args)
+            .env("MENEL_HOST_EXE", host_exe())
+            .env("MENEL_HOST_ARGS", format!("--state-dir {}", dir.display()))
+            .output()
+            .expect("run menel-cli")
+    };
+    let first = run_cli(&["start-host"]);
+    let text = String::from_utf8_lossy(&first.stdout).into_owned();
+    let result = std::panic::catch_unwind(|| {
+        assert!(first.status.success(), "{first:?}");
+        assert!(text.starts_with("started "), "{text}");
+        let pid = text.trim().strip_prefix("started ").unwrap().to_string();
+        let again = run_cli(&["start-host"]);
+        assert_eq!(
+            String::from_utf8_lossy(&again.stdout).trim(),
+            format!("running {pid}")
+        );
+        let json = run_cli(&["start-host", "--json"]);
+        let v: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert_eq!(v["started"], false);
+        assert_eq!(v["pid"].to_string(), pid);
+    });
+    let down = run_cli(&["shutdown"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(down.status.success(), "{down:?}");
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}
+
+/// Writes a `menel.toml` with two long-running sessions and returns its directory.
+fn workspace_dir(tag: &str, ws: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(unique(tag));
+    std::fs::create_dir_all(&dir).unwrap();
+    let command = if std::env::consts::OS == "windows" {
+        r#"["cmd.exe", "/c", "ping -n 30 127.0.0.1 >nul"]"#
+    } else {
+        r#"["sh", "-c", "sleep 30"]"#
+    };
+    std::fs::write(
+        dir.join("menel.toml"),
+        format!(
+            "[workspace]\nname = \"{ws}\"\n\n[[session]]\nname = \"one\"\ncommand = {command}\n\n[[session]]\nname = \"two\"\ncommand = {command}\n"
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn workspace_up_status_down() {
+    let host = Host::start("ws");
+    let dir = workspace_dir("wsdir", "wsx");
+    let d = dir.to_str().unwrap();
+
+    let o = host.cli(&["up", d]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let t = o.text();
+    assert!(t.starts_with("SESSION"), "{t}");
+    assert_eq!(t.matches("started").count(), 2, "{t}");
+    assert!(t.contains("wsx/one") && t.contains("wsx/two"), "{t}");
+
+    let o = host.cli(&["up", d, "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v: serde_json::Value = serde_json::from_slice(&o.out).unwrap();
+    assert_eq!(v["host_started"], false);
+    let rows = v["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r["action"] == "running" && r["id"].is_u64())
+    );
+    assert!(rows.iter().all(|r| r["error"].is_null()));
+
+    let o = host.cli(&["up", d]);
+    assert_eq!(o.text().matches("running").count(), 2, "{}", o.text());
+
+    let o = host.cli(&["status", d]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let t = o.text();
+    assert!(t.starts_with("SESSION"), "{t}");
+    assert_eq!(t.matches("running").count(), 2, "{t}");
+
+    let o = host.cli(&["down", d, "--forget"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(
+        o.text().matches("killed, forgotten").count(),
+        2,
+        "{}",
+        o.text()
+    );
+
+    let o = host.cli(&["status", d]);
+    let t = o.text();
+    assert_eq!(t.matches("not running").count(), 2, "{t}");
+    assert!(!t.contains("(undeclared)"), "{t}");
+    let o = host.cli(&["ls", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.out).unwrap();
+    assert!(v.as_array().unwrap().is_empty(), "{v}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_errors_and_no_host() {
+    let dir = workspace_dir("wserr", "wse");
+    let d = dir.to_str().unwrap();
+    // No host: status reports everything as not running, down fails with exit 3.
+    let name = unique("nohost");
+    let o = cli_on(&name, &["status", d]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(o.text().matches("not running").count(), 2);
+    assert_eq!(cli_on(&name, &["down", d]).code, 3);
+    // Invalid or missing file: usage error.
+    let empty = std::env::temp_dir().join(unique("wsempty"));
+    std::fs::create_dir_all(&empty).unwrap();
+    let o = cli_on(&name, &["up", empty.to_str().unwrap()]);
+    assert_eq!(o.code, 2, "{}", o.err);
+    std::fs::write(
+        empty.join("menel.toml"),
+        "[workspace]\nname = \"a\"\nbogus = 1\n",
+    )
+    .unwrap();
+    let o = cli_on(&name, &["status", empty.to_str().unwrap()]);
+    assert_eq!(o.code, 2);
+    assert!(
+        o.err.contains("bogus") && o.err.contains("menel.toml"),
+        "{}",
+        o.err
+    );
+    for c in ["up", "down", "status"] {
+        let o = cli_on(&name, &[c, "--help"]);
+        assert_eq!(o.code, 0);
+        assert!(o.text().contains(&format!("menel-cli {c}")));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&empty);
+}

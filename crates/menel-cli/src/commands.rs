@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use menel_client::{HostLaunch, ensure_host};
 use menel_ipc::SeqTracker;
 use menel_ipc::msg::{
     AgentId, AgentInfo, AttentionId, AttentionItem, ClientMsg, HostMsg, Metrics, MetricsScope,
@@ -43,12 +44,16 @@ Commands:
   kill ID                          kill a session
   forget ID                        remove a finished session from the host
   shutdown                         ask the host to exit
+  start-host [--json]              start the host in the background if it is not running
   agents [--json]                  list detected agents
   attention [--json]               list open attention items
   ack ID                           acknowledge an attention item
   notify [--session ID] TEXT       raise a notification
   watch [--seconds S] [--json] [--metrics]
                                    live event feed
+  up [PATH] [--json]               start the sessions declared in menel.toml (and the host)
+  down [PATH] [--forget] [--json]  stop the sessions of a workspace
+  status [PATH] [--json]           declared vs running sessions of a workspace
 
 Options:
   --host NAME   host to talk to (default: default)
@@ -82,6 +87,9 @@ fn command_help(cmd: &str) -> Option<&'static str> {
         "shutdown" => {
             "Usage: menel-cli shutdown\n\nAsks the host to exit and waits until it closes the connection.\n"
         }
+        "start-host" => {
+            "Usage: menel-cli start-host [--json]\n\nEnsures the host is running, starting `menel-host` in the background when it is not\n(waits up to 5 s). Prints `started <pid>` or `running <pid>`; --json prints\n{\"started\":true|false,\"pid\":N}. MENEL_HOST_EXE and MENEL_HOST_ARGS override the launch.\n"
+        }
         "agents" => {
             "Usage: menel-cli agents [--json]\n\nLists detected agents: id, session, kind, state, confidence, pid.\n"
         }
@@ -95,21 +103,30 @@ fn command_help(cmd: &str) -> Option<&'static str> {
         "watch" => {
             "Usage: menel-cli watch [--seconds S] [--json] [--metrics]\n\nPrints one line per event until S seconds pass (default: until the host closes).\n--json prints NDJSON; --metrics also prints Metrics samples.\n"
         }
+        "up" => {
+            "Usage: menel-cli up [PATH] [--json]\n\nPATH is a directory holding menel.toml or the file itself (default: .). Starts the host\nif it is not running and spawns every declared session that is not already running; the\nsessions are named `<workspace>/<session>`. Prints SESSION ACTION ID with ACTION started,\nrunning or failed: <message>, preceded by `host started (pid N)` when it started the host.\n--json prints {\"host_started\":bool,\"sessions\":[{\"name\",\"action\",\"id\",\"error\"}]}.\nExit 0 if nothing failed, 1 if a session failed, 2 for a usage or menel.toml error.\n"
+        }
+        "down" => {
+            "Usage: menel-cli down [PATH] [--forget] [--json]\n\nKills the running sessions named `<workspace>/...` (waits up to 5 s for them to end). With\n--forget also removes the finished ones of that workspace from the host. Never starts the\nhost: exit 3 when it is not running. Prints SESSION RESULT.\n"
+        }
+        "status" => {
+            "Usage: menel-cli status [PATH] [--json]\n\nPrints SESSION STATE ID AGENT for every session declared in menel.toml (`not running` when\nthe host has none) and for the host's `<workspace>/...` sessions that are not declared\n(marked `(undeclared)`). Without a host every session is `not running` (exit 0).\n"
+        }
         _ => return None,
     })
 }
 
 /// Parsed command arguments.
 #[derive(Debug, Default)]
-struct Parsed {
+pub(crate) struct Parsed {
     flags: Vec<String>,
     opts: HashMap<String, String>,
-    pos: Vec<String>,
+    pub(crate) pos: Vec<String>,
     rest: Vec<String>,
 }
 
 impl Parsed {
-    fn flag(&self, n: &str) -> bool {
+    pub(crate) fn flag(&self, n: &str) -> bool {
         self.flags.iter().any(|f| f == n)
     }
 
@@ -127,7 +144,7 @@ impl Parsed {
     }
 
     /// Exactly `n` positionals.
-    fn exact(&self, cmd: &str, n: usize) -> Result<(), CliError> {
+    pub(crate) fn exact(&self, cmd: &str, n: usize) -> Result<(), CliError> {
         if self.pos.len() == n {
             Ok(())
         } else {
@@ -139,7 +156,12 @@ impl Parsed {
     }
 }
 
-fn parse(cmd: &str, args: &[String], flags: &[&str], opts: &[&str]) -> Result<Parsed, CliError> {
+pub(crate) fn parse(
+    cmd: &str,
+    args: &[String],
+    flags: &[&str],
+    opts: &[&str],
+) -> Result<Parsed, CliError> {
     let mut p = Parsed::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -187,7 +209,7 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn put(out: &mut dyn Write, s: &str) -> Result<(), CliError> {
+pub(crate) fn put(out: &mut dyn Write, s: &str) -> Result<(), CliError> {
     out.write_all(s.as_bytes())
         .and_then(|()| out.flush())
         // A closed stdout (for example `| head`) ends the command quietly.
@@ -271,7 +293,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
             let session = session_id(&p.pos[0])?;
             let mut c = Client::connect(&host, "menel-cli")?;
             c.send(ClientMsg::Kill { session })?;
-            c.list().map(|_| ())
+            c.list().map(|_| ()).map_err(CliError::from)
         }
         "forget" => {
             let p = parse(name, rest, &[], &[])?;
@@ -279,9 +301,10 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
             let session = session_id(&p.pos[0])?;
             let mut c = Client::connect(&host, "menel-cli")?;
             c.send(ClientMsg::Forget { session })?;
-            c.list().map(|_| ())
+            c.list().map(|_| ()).map_err(CliError::from)
         }
         "shutdown" => cmd_shutdown(&host, rest),
+        "start-host" => cmd_start_host(&host, rest, io),
         "agents" => cmd_agents(&host, rest, io),
         "attention" => cmd_attention(&host, rest, io),
         "ack" => {
@@ -293,7 +316,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
                 .map_err(|_| CliError::usage(format!("invalid attention id `{}`", p.pos[0])))?;
             let mut c = Client::connect(&host, "menel-cli")?;
             c.send(ClientMsg::AckAttention { id })?;
-            c.list().map(|_| ())
+            c.list().map(|_| ()).map_err(CliError::from)
         }
         "notify" => {
             let p = parse(name, rest, &[], &["session"])?;
@@ -304,9 +327,12 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
                 session,
                 text: p.pos[0].clone(),
             })?;
-            c.list().map(|_| ())
+            c.list().map(|_| ()).map_err(CliError::from)
         }
         "watch" => cmd_watch(&host, rest, io),
+        "up" => crate::workspace::cmd_up(&host, rest, io),
+        "down" => crate::workspace::cmd_down(&host, rest, io),
+        "status" => crate::workspace::cmd_status(&host, rest, io),
         _ => unreachable!("command_help covers every command"),
     }
 }
@@ -315,14 +341,14 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
 
 /// Agents as the host reports them, kept current from `Agents` and agent events.
 #[derive(Default)]
-struct AgentTable {
-    agents: BTreeMap<AgentId, AgentInfo>,
-    seen_snapshot: bool,
+pub(crate) struct AgentTable {
+    pub(crate) agents: BTreeMap<AgentId, AgentInfo>,
+    pub(crate) seen_snapshot: bool,
 }
 
 impl AgentTable {
     /// Applies a message; true when it concerned agents.
-    fn apply(&mut self, m: &HostMsg) -> bool {
+    pub(crate) fn apply(&mut self, m: &HostMsg) -> bool {
         match m {
             HostMsg::Agents(v) => {
                 self.seen_snapshot = true;
@@ -651,7 +677,7 @@ fn cmd_send(host: &str, args: &[String]) -> Result<(), CliError> {
     let bytes = format::unescape(&p.pos[1]).map_err(CliError::usage)?;
     let mut c = Client::connect(host, "menel-cli")?;
     c.send(ClientMsg::Input { session, bytes })?;
-    c.list().map(|_| ())
+    c.list().map(|_| ()).map_err(CliError::from)
 }
 
 fn cmd_shutdown(host: &str, args: &[String]) -> Result<(), CliError> {
@@ -678,6 +704,25 @@ fn cmd_shutdown(host: &str, args: &[String]) -> Result<(), CliError> {
             }
             Recv::Msg(_) => {}
         }
+    }
+}
+
+fn cmd_start_host(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
+    let p = parse("start-host", args, &["json"], &[])?;
+    p.exact("start-host", 0)?;
+    let launch = HostLaunch::default_for(host)?;
+    let (c, started) = ensure_host(host, "cli:start-host", &launch, Duration::from_secs(5))?;
+    let pid = c.host_pid;
+    if p.flag("json") {
+        put(
+            io.out,
+            &format!("{}\n", json!({ "started": started, "pid": pid })),
+        )
+    } else {
+        put(
+            io.out,
+            &format!("{} {pid}\n", if started { "started" } else { "running" }),
+        )
     }
 }
 

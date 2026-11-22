@@ -12,10 +12,12 @@
 #![forbid(unsafe_code)]
 
 mod alacritty;
+pub mod grid;
 mod null;
 pub mod signals;
 
 pub use alacritty::{AlacrittyEngine, CELL_SIZE_PX, DEFAULT_SCROLLBACK};
+pub use grid::{CellFlags, CursorShape, CursorView, GridSnapshot, Modes, RenderCell, Rgb, Theme};
 pub use null::NullEngine;
 
 /// A typed terminal event surfaced by the engine without altering the byte stream.
@@ -75,4 +77,20 @@ pub trait TerminalEngine {
 
     /// Takes the events collected since the last call, in order.
     fn drain_events(&mut self) -> Vec<EngineEvent>;
+
+    /// The shown rows (screen, or scrollback when scrolled up) resolved with `theme`.
+    fn grid(&self, theme: &Theme) -> GridSnapshot;
+
+    /// Scrolls the view: positive = up into the scrollback, negative = down. Clamped.
+    fn scroll_display(&mut self, delta: i32);
+
+    /// Returns the view to the live screen (display offset 0).
+    fn scroll_to_bottom(&mut self);
+
+    /// Modes that change input encoding.
+    fn modes(&self) -> Modes;
+
+    /// True when the shown content may have changed since the last call (feed, resize or
+    /// scroll); resets the flag.
+    fn take_dirty(&mut self) -> bool;
 }

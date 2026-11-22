@@ -275,3 +275,156 @@ fn replies_keep_order_with_other_events() {
         ]
     );
 }
+
+mod render_tests {
+    use super::*;
+    use crate::grid::{CellFlags, CursorShape, Rgb as GRgb, Theme};
+
+    fn th() -> Theme {
+        Theme::menel()
+    }
+
+    #[test]
+    fn grid_simple_text() {
+        let t = th();
+        let g = engine(10, 3, "hello").grid(&t);
+        assert_eq!(g.cells.len(), 30);
+        assert_eq!(g.row_text(0), "hello");
+        let c = g.cursor.unwrap();
+        assert_eq!((c.col, c.row, c.shape), (5, 0, CursorShape::Block));
+        assert_eq!(g.cells[0].fg, t.foreground);
+        assert_eq!(g.cells[0].bg, t.background);
+        assert_eq!(g.background, t.background);
+    }
+
+    #[test]
+    fn grid_sgr_colors_and_flags() {
+        let t = th();
+        let g = engine(
+            20,
+            1,
+            "\x1b[31mR\x1b[0m\x1b[1;31mB\x1b[0m\x1b[38;5;196mX\x1b[0m\x1b[38;2;1;2;3mY\x1b[0m\
+             \x1b[7mI\x1b[0m\x1b[8mH\x1b[0m\x1b[4mU\x1b[0m\x1b[9mS",
+        )
+        .grid(&t);
+        let c = &g.cells;
+        assert_eq!(c[0].fg, t.ansi[1]);
+        assert_eq!(c[1].fg, t.ansi[9]);
+        assert!(c[1].flags.has(CellFlags::BOLD));
+        assert_eq!(c[2].fg, GRgb { r: 255, g: 0, b: 0 });
+        assert_eq!(c[3].fg, GRgb { r: 1, g: 2, b: 3 });
+        assert_eq!((c[4].fg, c[4].bg), (t.background, t.foreground));
+        assert_eq!(c[5].fg, c[5].bg);
+        assert!(c[6].flags.has(CellFlags::UNDERLINE));
+        assert!(c[7].flags.has(CellFlags::STRIKEOUT));
+    }
+
+    #[test]
+    fn grid_gray_ramp_and_dim() {
+        let t = th();
+        let g = engine(5, 1, "\x1b[38;5;240mG\x1b[0m\x1b[2mD").grid(&t);
+        assert_eq!(
+            g.cells[0].fg,
+            GRgb {
+                r: 88,
+                g: 88,
+                b: 88
+            }
+        );
+        assert_ne!(g.cells[1].fg, t.foreground);
+        assert!(g.cells[1].fg.r < t.foreground.r);
+    }
+
+    #[test]
+    fn grid_osc4_overrides_index() {
+        let t = th();
+        let g = engine(5, 1, "\x1b]4;1;rgb:12/34/56\x07\x1b[31mR").grid(&t);
+        assert_eq!(
+            g.cells[0].fg,
+            GRgb {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56
+            }
+        );
+    }
+
+    #[test]
+    fn grid_wide_char() {
+        let g = engine(6, 1, "界").grid(&th());
+        assert!(g.cells[0].flags.has(CellFlags::WIDE));
+        assert!(g.cells[1].flags.has(CellFlags::SPACER));
+        assert_eq!(g.row_text(0), "界");
+    }
+
+    #[test]
+    fn grid_cursor_visibility_and_shape() {
+        let t = th();
+        assert!(engine(5, 2, "\x1b[?25l").grid(&t).cursor.is_none());
+        let c = engine(5, 2, "\x1b[6 q").grid(&t).cursor.unwrap();
+        assert_eq!(c.shape, CursorShape::Beam);
+    }
+
+    #[test]
+    fn grid_scroll_display() {
+        let t = th();
+        let mut e = AlacrittyEngine::with_scrollback(10, 3, 100);
+        for i in 0..10 {
+            e.feed(format!("line{i}\r\n").as_bytes());
+        }
+        let live = e.grid(&t);
+        assert!(live.history >= 7);
+        assert_eq!(live.display_offset, 0);
+        assert!(live.cursor.is_some());
+        e.scroll_display(2);
+        let g = e.grid(&t);
+        assert_eq!(g.display_offset, 2);
+        assert_eq!(g.row_text(0), "line6");
+        assert_eq!(g.row_text(2), "line8");
+        assert!(g.cursor.is_none());
+        e.scroll_display(-1);
+        assert_eq!(e.grid(&t).display_offset, 1);
+        e.scroll_to_bottom();
+        assert_eq!(e.grid(&t).display_offset, 0);
+    }
+
+    #[test]
+    fn modes_are_reported() {
+        assert_eq!(engine(5, 2, "").modes(), Modes::default());
+        assert!(engine(5, 2, "\x1b[?1h").modes().app_cursor);
+        assert!(engine(5, 2, "\x1b=").modes().app_keypad);
+        assert!(engine(5, 2, "\x1b[?2004h").modes().bracketed_paste);
+        assert!(engine(5, 2, "\x1b[?1049h").modes().alt_screen);
+        let m = engine(5, 2, "\x1b[?1000h\x1b[?1006h").modes();
+        assert!(m.mouse_reporting && m.sgr_mouse);
+        assert!(engine(5, 2, "\x1b[?1004h").modes().focus_reporting);
+    }
+
+    #[test]
+    fn dirty_flag() {
+        let mut e = AlacrittyEngine::new(5, 2);
+        assert!(e.take_dirty());
+        assert!(!e.take_dirty());
+        e.feed(b"x");
+        assert!(e.take_dirty());
+        e.feed(b"");
+        assert!(!e.take_dirty());
+        e.resize(6, 3);
+        assert!(e.take_dirty());
+        e.scroll_display(1);
+        assert!(e.take_dirty());
+    }
+
+    #[test]
+    fn grid_large_screen_repeated() {
+        let t = th();
+        let mut e = AlacrittyEngine::new(200, 60);
+        for r in 0..60 {
+            e.feed(format!("\x1b[{}m{}\x1b[0m\r\n", 31 + r % 7, "x".repeat(199)).as_bytes());
+        }
+        for _ in 0..100 {
+            let g = e.grid(&t);
+            assert_eq!(g.cells.len(), 200 * 60);
+        }
+    }
+}

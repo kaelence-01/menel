@@ -12,7 +12,7 @@ TARGETS := x86_64-pc-windows-gnu x86_64-unknown-linux-gnu x86_64-apple-darwin
 DEVLOG_VERIFY := .claude/skills/devlog/scripts/verify.sh
 
 .PHONY: help sync start check push pr merge finish push-pr push-pr-merge merge-finish ship prune \
-	fmt fmt-check lint test check-targets portability devlog ci
+	fmt fmt-check lint test check-targets portability devlog ci dev-install
 
 ##@ Git (develop is the integration branch; main only receives develop)
 
@@ -102,6 +102,27 @@ portability: ## Verify OS-specific code stays in the allowed crates (ADR-0006)
 	bash scripts/check-portability.sh
 
 ci: fmt-check lint test portability check-targets ## Everything CI runs, plus cross-target checks
+
+##@ Daily use (Windows + WSL, run from WSL)
+
+WIN_TARGET := x86_64-pc-windows-gnu
+GUEST_DIR  := $(HOME)/.local/share/menel/bin
+
+dev-install: ## Build release binaries; install menel.exe, menel-host.exe, menel-cli.exe and the WSL guest
+	cargo build --release -p menel-guest
+	cargo build --release -p menel -p menel-host -p menel-cli --target $(WIN_TARGET)
+	install -D -m 755 target/release/menel-guest $(GUEST_DIR)/menel-guest
+	@set -e; \
+	lad=$$(cmd.exe /d /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r'); \
+	[ -n "$$lad" ] || { echo "cannot find %LOCALAPPDATA% (is this WSL with Windows interop?)"; exit 1; }; \
+	dir="$$(wslpath "$$lad")/menel/bin"; mkdir -p "$$dir"; \
+	for b in menel menel-host menel-cli; do \
+		cp target/$(WIN_TARGET)/release/$$b.exe "$$dir/$$b.exe" 2>/dev/null || { \
+			echo "cannot replace $$dir/$$b.exe: it is running. Stop it first: \"$$dir/menel-cli.exe\" shutdown"; exit 1; }; \
+	done; \
+	echo "installed: guest -> $(GUEST_DIR)/menel-guest"; \
+	echo "           Windows -> $$lad\\menel\\bin (menel.exe, menel-host.exe, menel-cli.exe)"; \
+	echo "start: \"$$dir/menel.exe\"   restore a workspace: \"$$dir/menel-cli.exe\" up <dir>"
 
 ##@ Change log
 

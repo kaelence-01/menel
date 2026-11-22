@@ -370,6 +370,11 @@ pub enum HostMsg {
         /// Human-readable detail.
         message: String,
     },
+    /// A session was removed from the host (`Forget`); clients drop it.
+    SessionRemoved {
+        /// Session removed.
+        session: SessionId,
+    },
 }
 
 /// Returns true if `next` directly follows `prev` in the output sequence.
@@ -529,5 +534,18 @@ mod tests {
             }),
             11
         );
+    }
+
+    #[test]
+    fn session_removed_is_the_last_host_variant() {
+        let m = HostMsg::SessionRemoved {
+            session: SessionId(3),
+        };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(
+            bytes[0], 14,
+            "SessionRemoved must stay appended after Error"
+        );
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
     }
 }

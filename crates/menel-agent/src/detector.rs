@@ -362,18 +362,18 @@ impl Detector {
         self.advance(session, now_ms, &mut out);
         let busy = self.config.busy_cpu_percent;
         let mut hit = None;
-        if let Some(rec) = self.sessions.get_mut(&session) {
-            if let Some(a) = rec.agents.iter_mut().find(|a| a.pid == pid) {
-                if let Some((c0, t0)) = a.cpu_prev
-                    && now_ms > t0
-                {
-                    let pct = cpu_ms_total.saturating_sub(c0) as f64 * 100.0 / (now_ms - t0) as f64;
-                    if pct >= busy {
-                        hit = Some(a.id);
-                    }
+        if let Some(rec) = self.sessions.get_mut(&session)
+            && let Some(a) = rec.agents.iter_mut().find(|a| a.pid == pid)
+        {
+            if let Some((c0, t0)) = a.cpu_prev
+                && now_ms > t0
+            {
+                let pct = cpu_ms_total.saturating_sub(c0) as f64 * 100.0 / (now_ms - t0) as f64;
+                if pct >= busy {
+                    hit = Some(a.id);
                 }
-                a.cpu_prev = Some((cpu_ms_total, now_ms));
             }
+            a.cpu_prev = Some((cpu_ms_total, now_ms));
         }
         if let Some(id) = hit {
             self.activity(session, Some(id), now_ms, Activity::Output, &mut out);

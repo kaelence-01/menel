@@ -42,6 +42,52 @@ pub fn hide_console_window(cmd: &mut std::process::Command) {
     }
 }
 
+/// Prepares `cmd` to run as a background process that outlives the caller and its terminal:
+/// a new process group on Unix (`process_group(0)`, so terminal job control and hangups of the
+/// caller's foreground group do not reach it); `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`
+/// on Windows. Stdio is not touched.
+pub fn detach_background(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` from the Win32 process-creation flags.
+        const FLAGS: u32 = 0x0000_0200 | 0x0800_0000;
+        cmd.creation_flags(FLAGS);
+        // Windows children inherit every inheritable handle of the parent, including its own
+        // standard handles. A background process must not keep the caller's stdout/stderr pipes
+        // open, or whoever reads the caller's output (a script, a test) waits until the
+        // background process exits. Clearing the flag on our own std handles is safe: std
+        // duplicates them as inheritable when a later child uses `Stdio::inherit`.
+        use ::windows::Win32::Foundation::{
+            HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+        };
+        use std::os::windows::io::AsRawHandle;
+        let handles = [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ];
+        for h in handles {
+            if !h.is_null() {
+                // SAFETY: `h` is one of this process's standard handles (or an invalid value,
+                // which the call rejects); only its inherit flag changes.
+                let _ = unsafe {
+                    SetHandleInformation(HANDLE(h), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))
+                };
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = cmd;
+    }
+}
+
 /// Name of the process-control mechanism used on this platform.
 pub fn mechanism() -> &'static str {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -90,5 +136,20 @@ mod tests {
     #[test]
     fn mechanism_is_named() {
         assert!(!super::mechanism().is_empty());
+    }
+
+    #[test]
+    fn detach_background_keeps_the_command_working() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd.exe");
+            c.args(["/c", "exit", "0"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "exit 0"]);
+            c
+        };
+        super::detach_background(&mut cmd);
+        assert!(cmd.status().unwrap().success());
     }
 }

@@ -71,3 +71,11 @@ and input latency per session. Running them is **optional** and never blocks a m
 - [x] `menel-cli`: ls, spawn, attach, dump, send, kill, forget, agents, attention, ack, notify, watch, shutdown
 - [x] Gate: 60-minute soak, 4 synthetic agents (2 Windows + 2 WSL): 28/28 checks, 281 prompts detected and answered, 64 reconnections without gaps, host memory plateau ~200 MB
 - [ ] Calibrate detection with real agents (claude, codex, qwen, opencode) — carried into M4 dogfooding
+
+## M4 checklist
+
+- [x] ADR-0004 accepted: `winit` + `wgpu` + `glyphon`, our own thin UI layer, render on demand, only visible sessions streamed
+- [x] Wave 1: `menel-core` renderable grid (`GridSnapshot`, MENEL theme, scroll, modes, dirty); `menel-render` (wgpu + glyphon, on-screen and off-screen); `menel-client` (shared connection and host autostart)
+- [x] Wave 2: `menel` app (window, focus and grid layouts, keyboard and paste, sidebar, attention queue, resources); `menel-workspace` (`menel.toml`) with `menel-cli up/down/status`; host follow-ups (`SessionRemoved`, guest path in the distro, smaller ring)
+- [x] Wave 3: workspace from the UI (`menel --workspace`), `menel --selftest`, `make dev-install`, mouse selection and mouse reports; Windows smoke run by the owner
+- [ ] Gate: 2 weeks of daily use with 3–4 agents (owner); a workspace restores in one command; detection calibrated with real agents

@@ -1,0 +1,153 @@
+//! App shortcuts. They are intercepted before a key reaches the terminal and all use
+//! Ctrl+Shift, so plain Ctrl combinations keep working inside programs.
+
+use std::time::{Duration, Instant};
+
+use menel_ipc::msg::SessionId;
+
+use crate::input::{Key, Mods};
+
+/// How long the second press of the kill shortcut counts as a confirmation.
+const KILL_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
+
+/// An action triggered by a shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    /// Ctrl+Shift+T: new session.
+    NewSession,
+    /// Ctrl+Shift+W: kill the focused session (asks for confirmation).
+    KillFocused,
+    /// Ctrl+Shift+G: switch layout.
+    ToggleLayout,
+    /// Ctrl+Shift+B: show or hide the right panel.
+    ToggleRightPanel,
+    /// Ctrl+Shift+A: open the oldest attention item.
+    OpenAttention,
+    /// Ctrl+Shift+C: copy the visible text of the focused session.
+    Copy,
+    /// Ctrl+Shift+V: paste.
+    Paste,
+    /// Scroll half a screen up (Ctrl+Shift+PageUp, Shift+PageUp).
+    ScrollUp,
+    /// Scroll half a screen down (Ctrl+Shift+PageDown, Shift+PageDown).
+    ScrollDown,
+    /// Ctrl+Tab: next session.
+    NextSession,
+    /// Ctrl+Shift+Tab: previous session.
+    PrevSession,
+}
+
+/// The shortcut for a key press, if any.
+pub fn shortcut(key: &Key, mods: Mods) -> Option<Shortcut> {
+    if mods.alt {
+        return None;
+    }
+    match (key, mods.ctrl, mods.shift) {
+        (Key::Tab, true, false) => Some(Shortcut::NextSession),
+        (Key::Tab, true, true) => Some(Shortcut::PrevSession),
+        (Key::PageUp, _, true) => Some(Shortcut::ScrollUp),
+        (Key::PageDown, _, true) => Some(Shortcut::ScrollDown),
+        (Key::Char(s), true, true) => match s.to_ascii_lowercase().as_str() {
+            "t" => Some(Shortcut::NewSession),
+            "w" => Some(Shortcut::KillFocused),
+            "g" => Some(Shortcut::ToggleLayout),
+            "b" => Some(Shortcut::ToggleRightPanel),
+            "a" => Some(Shortcut::OpenAttention),
+            "c" => Some(Shortcut::Copy),
+            "v" => Some(Shortcut::Paste),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Two-step confirmation for killing a session.
+#[derive(Debug, Default)]
+pub struct KillConfirm {
+    pending: Option<(SessionId, Instant)>,
+}
+
+impl KillConfirm {
+    /// Registers a press on `id`; true when it confirms a press of less than 3 s ago.
+    pub fn press(&mut self, id: SessionId, now: Instant) -> bool {
+        match self.pending.take() {
+            Some((p, at)) if p == id && now.saturating_duration_since(at) < KILL_CONFIRM_WINDOW => {
+                true
+            }
+            _ => {
+                self.pending = Some((id, now));
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CS: Mods = Mods {
+        ctrl: true,
+        alt: false,
+        shift: true,
+    };
+
+    fn ch(s: &str) -> Key {
+        Key::Char(s.into())
+    }
+
+    #[test]
+    fn ctrl_shift_letters_map_to_actions() {
+        assert_eq!(shortcut(&ch("T"), CS), Some(Shortcut::NewSession));
+        assert_eq!(shortcut(&ch("w"), CS), Some(Shortcut::KillFocused));
+        assert_eq!(shortcut(&ch("G"), CS), Some(Shortcut::ToggleLayout));
+        assert_eq!(shortcut(&ch("B"), CS), Some(Shortcut::ToggleRightPanel));
+        assert_eq!(shortcut(&ch("A"), CS), Some(Shortcut::OpenAttention));
+        assert_eq!(shortcut(&ch("C"), CS), Some(Shortcut::Copy));
+        assert_eq!(shortcut(&ch("V"), CS), Some(Shortcut::Paste));
+        assert_eq!(shortcut(&ch("X"), CS), None);
+    }
+
+    #[test]
+    fn plain_ctrl_letters_reach_the_terminal() {
+        let ctrl = Mods {
+            ctrl: true,
+            alt: false,
+            shift: false,
+        };
+        assert_eq!(shortcut(&ch("c"), ctrl), None);
+        assert_eq!(shortcut(&ch("t"), ctrl), None);
+    }
+
+    #[test]
+    fn tab_and_scroll_shortcuts() {
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        assert_eq!(shortcut(&Key::Tab, ctrl), Some(Shortcut::NextSession));
+        assert_eq!(shortcut(&Key::Tab, CS), Some(Shortcut::PrevSession));
+        assert_eq!(shortcut(&Key::PageUp, shift), Some(Shortcut::ScrollUp));
+        assert_eq!(shortcut(&Key::PageDown, CS), Some(Shortcut::ScrollDown));
+        assert_eq!(shortcut(&Key::PageUp, Mods::default()), None);
+        assert_eq!(shortcut(&Key::Tab, shift), None);
+    }
+
+    #[test]
+    fn kill_needs_a_second_press_within_three_seconds() {
+        let mut k = KillConfirm::default();
+        let t0 = Instant::now();
+        let id = SessionId(1);
+        assert!(!k.press(id, t0));
+        assert!(k.press(id, t0 + Duration::from_secs(2)));
+        // Confirmed: the next press starts over.
+        assert!(!k.press(id, t0 + Duration::from_secs(2)));
+        assert!(!k.press(id, t0 + Duration::from_secs(6)));
+        // A different session never confirms.
+        assert!(!k.press(SessionId(2), t0 + Duration::from_secs(7)));
+    }
+}
