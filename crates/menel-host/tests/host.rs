@@ -472,6 +472,14 @@ fn kill_ends_the_process() {
 
 #[test]
 fn metrics_arrive_about_once_per_second() {
+    // Metrics come from process inspection, which macOS lacks until M8.
+    if matches!(
+        menel_proc::snapshot(),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported
+    ) {
+        println!("SKIP: process inspection is not supported on this platform");
+        return;
+    }
     let host = Host::start("metrics");
     let mut c = host.client("t");
     let info = c.spawn_shell("metrics");

@@ -1,7 +1,8 @@
 //! `GuestBackend` against a real `menel-guest` (direct launch), through the `Backend` trait.
 //!
 //! Needs the guest binary: `cargo build -p menel-guest`, or point `MENEL_GUEST_PATH` at one.
-//! Without it every test prints `SKIP` and passes.
+//! Without it, or where process inspection is unsupported (macOS until M8), every test prints
+//! `SKIP` and passes.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
@@ -22,6 +23,15 @@ fn guest_path() -> PathBuf {
 }
 
 fn backend() -> Option<GuestBackend> {
+    // The guest runs inside WSL/Linux and reports process trees; where `menel-proc` cannot
+    // inspect processes (macOS until M8) it does not start, so there is nothing to test.
+    if matches!(
+        menel_proc::snapshot(),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported
+    ) {
+        println!("SKIP: process inspection is not supported on this platform");
+        return None;
+    }
     let path = guest_path();
     if !path.is_file() {
         println!(
