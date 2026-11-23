@@ -26,8 +26,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
 use menel_ipc::msg::{
-    ClientMsg, ErrorCode, HostMsg, PROTOCOL_VERSION, SessionId, SessionInfo, SessionKind,
-    SessionSpec, SessionState, Size,
+    ClientMsg, ErrorCode, HostMsg, MetricsScope, PROTOCOL_VERSION, SessionId, SessionInfo,
+    SessionKind, SessionSpec, SessionState, Size,
 };
 use menel_ipc::transport::Connection;
 
@@ -35,7 +35,7 @@ use crate::Limits;
 use crate::agents::Agents;
 use crate::backend::{Backend, BackendEvent, SessionHandle};
 use crate::state::{self, StateFile};
-use menel_agent::AgentTemplate;
+use menel_agent::{AgentTemplate, SESSION_ENV};
 
 /// Identifier of a connected client (host-local).
 pub(crate) type ClientId = u64;
@@ -258,6 +258,7 @@ pub(crate) struct CoreParts {
     pub state_dir: PathBuf,
     pub state: StateFile,
     pub agent_templates: Vec<AgentTemplate>,
+    pub agent_trace: Option<crate::TraceConfig>,
 }
 
 /// The core thread's state.
@@ -349,7 +350,8 @@ impl Core {
                 parts.agent_templates,
                 parts.state.next_agent_id,
                 parts.state.next_attention_id,
-            ),
+            )
+            .with_trace(parts.agent_trace),
             dirty: false,
             last_save: Instant::now(),
             last_tick: Instant::now(),
@@ -583,7 +585,7 @@ impl Core {
 
     // ----- requests ---------------------------------------------------------------------
 
-    fn spawn(&mut self, client: ClientId, spec: SessionSpec) {
+    fn spawn(&mut self, client: ClientId, mut spec: SessionSpec) {
         if self.shutdown_deadline.is_some() {
             return self.deliver(client, err(ErrorCode::Internal, "host is shutting down"));
         }
@@ -610,6 +612,10 @@ impl Core {
         };
         let id = SessionId(self.next_session);
         self.next_session += 1;
+        // Lets agent hooks run `menel-cli notify` without `--session`.
+        if !spec.env.iter().any(|(k, _)| k == SESSION_ENV) {
+            spec.env.push((SESSION_ENV.to_owned(), id.0.to_string()));
+        }
         let info = SessionInfo {
             id,
             name: spec.name.clone(),
@@ -842,6 +848,9 @@ impl Core {
             }
             BackendEvent::Metrics { session, metrics } => {
                 if self.sessions.get(&session).is_some_and(Session::is_active) {
+                    if let MetricsScope::Session(s) = metrics.scope {
+                        self.agents.on_metrics(s, &metrics, now_ms());
+                    }
                     self.broadcast(HostMsg::Metrics(metrics));
                 }
             }

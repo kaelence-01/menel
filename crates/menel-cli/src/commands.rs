@@ -46,9 +46,13 @@ Commands:
   shutdown                         ask the host to exit
   start-host [--json]              start the host in the background if it is not running
   agents [--json]                  list detected agents
+  agents replay FILE [--marks FILE] [--templates FILE] [--set KEY=VALUE]... [--verbose]
+                                   replay a recorded agent trace offline and score it
+  agents mark LABEL [--session ID] [--note TEXT]
+                                   label what a session is really doing (for calibration)
   attention [--json]               list open attention items
   ack ID                           acknowledge an attention item
-  notify [--session ID] TEXT       raise a notification
+  notify [--session ID] TEXT       raise a notification (default session: MENEL_SESSION_ID)
   watch [--seconds S] [--json] [--metrics]
                                    live event feed
   up [PATH] [--json]               start the sessions declared in menel.toml (and the host)
@@ -91,14 +95,14 @@ fn command_help(cmd: &str) -> Option<&'static str> {
             "Usage: menel-cli start-host [--json]\n\nEnsures the host is running, starting `menel-host` in the background when it is not\n(waits up to 5 s). Prints `started <pid>` or `running <pid>`; --json prints\n{\"started\":true|false,\"pid\":N}. MENEL_HOST_EXE and MENEL_HOST_ARGS override the launch.\n"
         }
         "agents" => {
-            "Usage: menel-cli agents [--json]\n\nLists detected agents: id, session, kind, state, confidence, pid.\n"
+            "Usage: menel-cli agents [--json]\n       menel-cli agents replay FILE [--marks FILE] [--templates FILE] [--set KEY=VALUE]... [--verbose]\n       menel-cli agents mark LABEL [--session ID] [--note TEXT]\n\nWithout a subcommand, lists detected agents: id, session, kind, state, confidence, pid.\n\nreplay (no host needed): replays an agent trace (a file the host writes when\nMENEL_AGENT_TRACE is set) through the detector and prints the report with the score against\nthe marks. Marks come from --marks FILE, else from marks.jsonl next to FILE if it exists.\n--templates FILE (JSON array, the MENEL_AGENT_TEMPLATES format) REPLACES the templates of the\ntrace header; it is not merged with the built-in ones. --set KEY=VALUE overrides a detector\nsetting of the header and may be repeated (keys: quiet_window_ms, idle_window_ms,\nbusy_cpu_percent, exit_grace_ms, hint_grace_ms). --verbose adds detail to the report.\n\nmark (no host needed): appends a label (working | waiting | idle | done | failed) with an\noptional --note to marks.jsonl in the directory MENEL_AGENT_TRACE (created if missing). The\nsession is --session ID, else MENEL_SESSION_ID (set in every MENEL session). Prints\n`marked session <id> <label>`. See docs/guide/calibration.md.\n"
         }
         "attention" => {
             "Usage: menel-cli attention [--json]\n\nLists open attention items: id, kind, session, agent, text, age.\n"
         }
         "ack" => "Usage: menel-cli ack ID\n\nMarks an attention item as handled.\n",
         "notify" => {
-            "Usage: menel-cli notify [--session ID] TEXT\n\nRaises a user-visible notification (for agent hooks).\n"
+            "Usage: menel-cli notify [--session ID] TEXT\n\nRaises a user-visible notification (for agent hooks). Without --session the session is\nMENEL_SESSION_ID when set (the host sets it in every session), else none.\n"
         }
         "watch" => {
             "Usage: menel-cli watch [--seconds S] [--json] [--metrics]\n\nPrints one line per event until S seconds pass (default: until the host closes).\n--json prints NDJSON; --metrics also prints Metrics samples.\n"
@@ -121,6 +125,7 @@ fn command_help(cmd: &str) -> Option<&'static str> {
 pub(crate) struct Parsed {
     flags: Vec<String>,
     opts: HashMap<String, String>,
+    multi: HashMap<String, Vec<String>>,
     pub(crate) pos: Vec<String>,
     rest: Vec<String>,
 }
@@ -130,8 +135,13 @@ impl Parsed {
         self.flags.iter().any(|f| f == n)
     }
 
-    fn opt(&self, n: &str) -> Option<&str> {
+    pub(crate) fn opt(&self, n: &str) -> Option<&str> {
         self.opts.get(n).map(String::as_str)
+    }
+
+    /// Every value of a repeatable option, in command-line order.
+    pub(crate) fn multi(&self, n: &str) -> &[String] {
+        self.multi.get(n).map_or(&[], Vec::as_slice)
     }
 
     fn num<T: std::str::FromStr>(&self, n: &str) -> Result<Option<T>, CliError> {
@@ -162,6 +172,18 @@ pub(crate) fn parse(
     flags: &[&str],
     opts: &[&str],
 ) -> Result<Parsed, CliError> {
+    parse_multi(cmd, args, flags, opts, &[])
+}
+
+/// Like [`parse`], with `multi` options that may be repeated (all values are kept, see
+/// [`Parsed::multi`]).
+pub(crate) fn parse_multi(
+    cmd: &str,
+    args: &[String],
+    flags: &[&str],
+    opts: &[&str],
+    multi: &[&str],
+) -> Result<Parsed, CliError> {
     let mut p = Parsed::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -179,7 +201,7 @@ pub(crate) fn parse(
         };
         if flags.contains(&name) && inline.is_none() {
             p.flags.push(name.to_string());
-        } else if opts.contains(&name) {
+        } else if opts.contains(&name) || multi.contains(&name) {
             let v = match inline {
                 Some(v) => v,
                 None => it
@@ -187,7 +209,11 @@ pub(crate) fn parse(
                     .cloned()
                     .ok_or_else(|| CliError::usage(format!("--{name} needs a value")))?,
             };
-            p.opts.insert(name.to_string(), v);
+            if multi.contains(&name) {
+                p.multi.entry(name.to_string()).or_default().push(v);
+            } else {
+                p.opts.insert(name.to_string(), v);
+            }
         } else {
             return Err(CliError::usage(format!(
                 "unknown option `{a}` for `{cmd}`; see `menel-cli {cmd} --help`"
@@ -197,13 +223,13 @@ pub(crate) fn parse(
     Ok(p)
 }
 
-fn session_id(s: &str) -> Result<SessionId, CliError> {
+pub(crate) fn session_id(s: &str) -> Result<SessionId, CliError> {
     s.parse::<u64>()
         .map(SessionId)
         .map_err(|_| CliError::usage(format!("invalid session id `{s}`")))
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -305,7 +331,11 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
         }
         "shutdown" => cmd_shutdown(&host, rest),
         "start-host" => cmd_start_host(&host, rest, io),
-        "agents" => cmd_agents(&host, rest, io),
+        "agents" => match rest.first().map(String::as_str) {
+            Some("replay") => crate::calibrate::cmd_replay(&rest[1..], io),
+            Some("mark") => crate::calibrate::cmd_mark(&rest[1..], io),
+            _ => cmd_agents(&host, rest, io),
+        },
         "attention" => cmd_attention(&host, rest, io),
         "ack" => {
             let p = parse(name, rest, &[], &[])?;
@@ -321,7 +351,10 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
         "notify" => {
             let p = parse(name, rest, &[], &["session"])?;
             p.exact(name, 1)?;
-            let session = p.opt("session").map(session_id).transpose()?;
+            let session = crate::calibrate::session_from(
+                p.opt("session"),
+                crate::calibrate::env_session().as_deref(),
+            )?;
             let mut c = Client::connect(&host, "menel-cli")?;
             c.send(ClientMsg::Notify {
                 session,

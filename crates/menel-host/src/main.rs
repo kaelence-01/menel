@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use menel_host::guest::{GuestBackend, GuestConfig, GuestLauncher};
-use menel_host::{HostConfig, agent_templates_from_env, default_state_dir, run};
+use menel_host::{
+    HostConfig, agent_templates_from_env, agent_trace_from_env, default_state_dir, run,
+};
 
 const HELP: &str = "menel-host: MENEL session host
 
@@ -39,6 +41,13 @@ ENVIRONMENT:
                               Matchers: {\"name\":..} {\"argv0\":..} {\"argv_contains\":..};
                               optional \"prompt_hints\":[..]. A kind that is also built-in
                               replaces the built-in template.
+    MENEL_AGENT_TRACE         directory to write agent detection traces into, one JSON Lines
+                              file per session (for calibrating detection with
+                              `menel-cli agents`); unset or blank disables tracing
+    MENEL_AGENT_TRACE_TEXT    1 or true: traces also record the visible-text tail of each
+                              session (what the agent shows on screen); off by default
+    MENEL_SESSION_ID          set by the host in every session: the session's id, so agent
+                              hooks can run `menel-cli notify` without --session
 
 EXIT CODES: 0 ok, 2 usage error, 3 another host already serves this name, 1 other failure";
 
@@ -123,6 +132,7 @@ fn main() -> ExitCode {
             as Box<dyn menel_host::backend::Backend>
     });
     config.agent_templates = agent_templates;
+    config.agent_trace = agent_trace_from_env();
     match run(config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {

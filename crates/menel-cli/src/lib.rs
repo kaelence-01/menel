@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod attach;
+pub mod calibrate;
 pub mod client;
 pub mod commands;
 pub mod format;

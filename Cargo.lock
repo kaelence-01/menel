@@ -1100,6 +1100,7 @@ name = "menel-cli"
 version = "0.0.0"
 dependencies = [
  "crossterm",
+ "menel-agent",
  "menel-client",
  "menel-host",
  "menel-ipc",

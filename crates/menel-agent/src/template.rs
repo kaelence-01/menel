@@ -1,12 +1,12 @@
 //! Agent templates: data that says which processes are which agent.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// One way of recognizing an agent process.
 ///
 /// Comparisons are case-insensitive and a trailing `.exe` is ignored on both sides. Path
 /// separators of both styles are understood so Windows argv works on any host.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Matcher {
     /// The executable name equals this (`.exe` stripped).
@@ -19,7 +19,7 @@ pub enum Matcher {
 }
 
 /// Detection template of one agent kind (a future `[agent_template.<name>]` of `menel.toml`).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTemplate {
     /// Agent kind, for example `"claude"`.
     pub kind: String,

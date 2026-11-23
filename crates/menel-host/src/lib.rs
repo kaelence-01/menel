@@ -20,6 +20,7 @@ pub mod local;
 mod registry;
 mod server;
 pub mod state;
+mod trace;
 
 use std::io;
 use std::path::PathBuf;
@@ -78,6 +79,20 @@ pub struct HostConfig {
     /// [`menel_agent::merge_templates`]); the `menel-host` binary fills it from the
     /// `MENEL_AGENT_TEMPLATES` environment variable.
     pub agent_templates: Vec<AgentTemplate>,
+    /// Agent trace recording for detector calibration; `None` (the default) records nothing.
+    /// The `menel-host` binary fills it from `MENEL_AGENT_TRACE` (see
+    /// [`agent_trace_from_env`]).
+    pub agent_trace: Option<TraceConfig>,
+}
+
+/// Where and what the host records for agent detection traces (see [`menel_agent::trace`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceConfig {
+    /// Directory the per-session trace files are written into; created when missing.
+    pub dir: PathBuf,
+    /// Also record the visible-text tail of each session. Off by default: the tail is what the
+    /// agent shows on screen.
+    pub text: bool,
 }
 
 impl HostConfig {
@@ -89,8 +104,25 @@ impl HostConfig {
             guest: None,
             limits: Limits::default(),
             agent_templates: Vec::new(),
+            agent_trace: None,
         }
     }
+}
+
+/// Reads the trace settings from the environment: `MENEL_AGENT_TRACE` names the directory
+/// (unset or blank disables tracing) and `MENEL_AGENT_TRACE_TEXT` set to `1` or `true`
+/// (case-insensitive) also records text tails.
+pub fn agent_trace_from_env() -> Option<TraceConfig> {
+    let dir = std::env::var_os(menel_agent::trace::TRACE_ENV)
+        .filter(|v| !v.to_string_lossy().trim().is_empty())?;
+    let text = std::env::var(menel_agent::trace::TRACE_TEXT_ENV).is_ok_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true")
+    });
+    Some(TraceConfig {
+        dir: PathBuf::from(dir),
+        text,
+    })
 }
 
 /// Reads extra agent templates from the `MENEL_AGENT_TEMPLATES` environment variable: a JSON array
@@ -156,6 +188,7 @@ pub fn run(config: HostConfig) -> io::Result<()> {
         state_dir: config.state_dir,
         state: st,
         agent_templates: config.agent_templates,
+        agent_trace: config.agent_trace,
     })?;
 
     let stop = Arc::new(AtomicBool::new(false));
