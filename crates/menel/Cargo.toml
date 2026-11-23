@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 menel-core = { path = "../menel-core" }
 menel-ipc = { path = "../menel-ipc" }
+menel-proc = { path = "../menel-proc" }
 menel-client = { path = "../menel-client" }
 menel-render = { path = "../menel-render" }
 menel-workspace = { path = "../menel-workspace" }

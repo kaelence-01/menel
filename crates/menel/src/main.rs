@@ -6,7 +6,9 @@
 //! OS-specific code: NOT allowed (ADR-006); the platform is read at runtime from
 //! `std::env::consts`.
 #![forbid(unsafe_code)]
-// No console window next to the GUI on Windows; ignored on other platforms.
+// No console window next to the GUI on Windows; ignored on other platforms. Because of it,
+// `--help`, `--version`, argument errors and `--selftest` call `menel_proc::attach_parent_console`
+// so their output reaches the terminal that launched the program.
 #![windows_subsystem = "windows"]
 
 mod app;
@@ -92,16 +94,22 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String
 fn main() -> ExitCode {
     match parse_args(std::env::args().skip(1)) {
         Ok(Command::Help) => {
+            menel_proc::attach_parent_console();
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
         Ok(Command::Version) => {
+            menel_proc::attach_parent_console();
             println!("menel {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Ok(Command::Selftest) => selftest::run(),
+        Ok(Command::Selftest) => {
+            menel_proc::attach_parent_console();
+            selftest::run()
+        }
         Ok(Command::Run { host, workspace }) => app::run(host, workspace),
         Err(e) => {
+            menel_proc::attach_parent_console();
             eprintln!("menel: {e}\n\n{USAGE}");
             ExitCode::from(2)
         }

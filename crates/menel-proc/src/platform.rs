@@ -42,6 +42,24 @@ pub fn hide_console_window(cmd: &mut std::process::Command) {
     }
 }
 
+/// Makes `println!`/`eprintln!` reach the terminal that started this process, for programs
+/// built as Windows GUI applications (no console of their own). Call it before printing.
+///
+/// Windows: when standard output is already a valid handle (redirected to a file or pipe)
+/// nothing changes. Otherwise it attaches to the parent's console and points standard output
+/// and error at it. Returns false when there is no parent console (started from Explorer).
+/// Other platforms: does nothing and returns true.
+pub fn attach_parent_console() -> bool {
+    #[cfg(windows)]
+    {
+        sys::attach_parent_console()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 /// Prepares `cmd` to run as a background process that outlives the caller and its terminal:
 /// a new process group on Unix (`process_group(0)`, so terminal job control and hangups of the
 /// caller's foreground group do not reach it); `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`
@@ -136,6 +154,13 @@ mod tests {
     #[test]
     fn mechanism_is_named() {
         assert!(!super::mechanism().is_empty());
+    }
+
+    #[test]
+    fn attach_parent_console_is_harmless() {
+        // On Linux and macOS it is a no-op that reports success.
+        #[cfg(not(windows))]
+        assert!(super::attach_parent_console());
     }
 
     #[test]

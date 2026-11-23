@@ -1,10 +1,9 @@
-//! Mouse selection: coordinates, text extraction, word/line picking and click counting.
+//! Mouse selection: coordinates, word/line picking and click counting.
 //!
 //! Pure: no windowing, no clipboard. A selection lives in **absolute line** coordinates
 //! (`line = row - display_offset`, so line 0 is the first row of the live screen and scrollback
-//! lines are negative); scrolling the view therefore does not move it.
-//!
-//! M4 limit: copying covers only the lines currently on screen.
+//! lines are negative); scrolling the view therefore does not move it. The text of a selection
+//! comes from the engine (`TerminalEngine::text_range`), scrollback included.
 
 use std::time::{Duration, Instant};
 
@@ -94,25 +93,22 @@ pub fn cell_clamped(rect: &Rect, cell: (f32, f32), x: f32, y: f32) -> (u16, u16)
     )
 }
 
-/// Text of the selected cells that are on screen: lines joined with `\n`, trailing spaces
-/// trimmed, `SPACER` cells omitted.
-pub fn selected_text(grid: &GridSnapshot, sel: &Selection) -> String {
-    let cols = usize::from(grid.cols);
-    let mut lines = Vec::new();
-    for row in 0..grid.rows {
-        let line = line_of_row(row, grid.display_offset);
-        let Some((a, b)) = sel.span(line, grid.cols) else {
-            continue;
-        };
-        let start = usize::from(row) * cols;
-        let text: String = grid.cells[start + usize::from(a)..start + usize::from(b)]
-            .iter()
-            .filter(|c| !c.flags.has(CellFlags::SPACER))
-            .map(|c| c.ch)
-            .collect();
-        lines.push(text.trim_end().to_string());
-    }
-    lines.join("\n")
+/// Most lines the view scrolls per pointer-move event while dragging past a pane edge.
+pub const EDGE_SCROLL_MAX: i32 = 5;
+
+/// Lines to scroll the view while a drag is at pixel row `y`: positive (up into the scrollback)
+/// above `rect`, negative (down) below it, `0` inside. The size grows with the distance in
+/// cells and is capped at [`EDGE_SCROLL_MAX`].
+pub fn edge_scroll_lines(rect: &Rect, cell_h: f32, y: f32) -> i32 {
+    let cell_h = cell_h.max(1.0);
+    let (dist, sign) = if y < rect.y {
+        (rect.y - y, 1)
+    } else if y >= rect.y + rect.h {
+        (y - (rect.y + rect.h) + 1.0, -1)
+    } else {
+        return 0;
+    };
+    sign * ((dist / cell_h).ceil() as i32).clamp(1, EDGE_SCROLL_MAX)
 }
 
 /// Inclusive column range of the word (or the run of delimiters and blanks) at `(col, row)`.
@@ -244,49 +240,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn text_of_one_line() {
-        let g = grid(&["hello world   "], 14);
-        assert_eq!(selected_text(&g, &sel((6, 0), (10, 0))), "world");
-        // Trailing spaces are trimmed.
-        assert_eq!(selected_text(&g, &sel((6, 0), (13, 0))), "world");
-    }
-
-    #[test]
-    fn text_of_several_lines() {
-        let g = grid(&["first line", "second", "third one"], 12);
-        assert_eq!(
-            selected_text(&g, &sel((6, 0), (4, 2))),
-            "line\nsecond\nthird"
-        );
-        // Backwards gives the same text.
-        assert_eq!(
-            selected_text(&g, &sel((4, 2), (6, 0))),
-            "line\nsecond\nthird"
-        );
-    }
-
-    #[test]
-    fn text_uses_absolute_lines_when_scrolled() {
-        let mut g = grid(&["old", "mid", "new"], 5);
-        g.display_offset = 2;
-        // Row 0 is line -2, row 2 is line 0.
-        assert_eq!(selected_text(&g, &sel((0, -2), (2, -1))), "old\nmid");
-        assert_eq!(selected_text(&g, &sel((0, 1), (2, 3))), "");
-    }
-
-    #[test]
-    fn spacer_cells_are_omitted() {
-        let mut g = grid(&["a世 b"], 5);
-        g.cells[1].flags = CellFlags(CellFlags::WIDE);
-        g.cells[2] = RenderCell {
-            ch: ' ',
-            flags: CellFlags(CellFlags::SPACER),
-            ..g.cells[2]
-        };
-        assert_eq!(selected_text(&g, &sel((0, 0), (4, 0))), "a世b");
-    }
-
-    #[test]
     fn double_click_picks_a_word() {
         let g = grid(&["ls (foo-bar) \"x\" y"], 20);
         assert_eq!(word_span(&g, 0, 0), (0, 1));
@@ -297,7 +250,7 @@ pub(crate) mod tests {
         assert_eq!(word_span(&g, 0, 3), (2, 3));
         assert_eq!(word_span(&g, 0, 11), (11, 13));
         let s = word_selection(SessionId(1), &g, 5, 0);
-        assert_eq!(selected_text(&g, &s), "foo-bar");
+        assert_eq!((s.anchor, s.head), ((4, 0), (10, 0)));
     }
 
     #[test]
@@ -306,7 +259,30 @@ pub(crate) mod tests {
         let s = line_selection(SessionId(1), &g, 1);
         assert_eq!(s.anchor, (0, 1));
         assert_eq!(s.head, (11, 1));
-        assert_eq!(selected_text(&g, &s), "two words");
+    }
+
+    #[test]
+    fn edge_scroll_amount_grows_with_distance_and_is_capped() {
+        let r = Rect {
+            x: 0.0,
+            y: 100.0,
+            w: 80.0,
+            h: 160.0,
+        };
+        // Inside (including both edge pixels): no scrolling.
+        assert_eq!(edge_scroll_lines(&r, 16.0, 100.0), 0);
+        assert_eq!(edge_scroll_lines(&r, 16.0, 259.0), 0);
+        // Above: positive, ceil(distance / cell height).
+        assert_eq!(edge_scroll_lines(&r, 16.0, 99.0), 1);
+        assert_eq!(edge_scroll_lines(&r, 16.0, 84.0), 1);
+        assert_eq!(edge_scroll_lines(&r, 16.0, 83.0), 2);
+        assert_eq!(edge_scroll_lines(&r, 16.0, 20.0), 5);
+        assert_eq!(edge_scroll_lines(&r, 16.0, -500.0), 5);
+        // Below: negative.
+        assert_eq!(edge_scroll_lines(&r, 16.0, 260.0), -1);
+        assert_eq!(edge_scroll_lines(&r, 16.0, 275.0), -1);
+        assert_eq!(edge_scroll_lines(&r, 16.0, 292.0), -3);
+        assert_eq!(edge_scroll_lines(&r, 16.0, 2000.0), -5);
     }
 
     #[test]

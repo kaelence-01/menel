@@ -7,7 +7,7 @@ use menel_render::{FontRole, GridSnapshot, Rect, Rgb};
 
 use super::theme::{self, CYAN, format_cpu, format_mem};
 use super::vm::*;
-use super::{build, pane_rects};
+use super::{Panel, build, pane_rects, panel_at};
 
 const W: f32 = 1600.0;
 const H: f32 = 900.0;
@@ -98,6 +98,8 @@ fn sample() -> ViewModel {
         },
         banner: None,
         show_right_panel: true,
+        sidebar_scroll: 0,
+        attention_scroll: 0,
     }
 }
 
@@ -283,4 +285,123 @@ fn dot_colours() {
     ] {
         assert_eq!(dot_color(d), c);
     }
+}
+
+fn many_sessions(n: u64) -> ViewModel {
+    let mut vm = sample();
+    vm.sessions = (1..=n).map(|i| session(i, "", i == 1)).collect();
+    vm
+}
+
+fn many_attention(n: u64) -> ViewModel {
+    let mut vm = sample();
+    vm.attention = (1..=n)
+        .map(|id| AttentionRow {
+            id: AttentionId(id),
+            session: SessionId(id),
+            kind: AttentionKind::Done,
+            title: format!("s{id}"),
+            text: "done".into(),
+            age: "1s".into(),
+        })
+        .collect();
+    vm
+}
+
+fn text_with(frame: &menel_render::Frame, prefix: &str) -> Option<String> {
+    frame
+        .texts
+        .iter()
+        .find(|t| t.text.starts_with(prefix))
+        .map(|t| t.text.clone())
+}
+
+fn session_hits(hits: &[HitRegion]) -> Vec<u64> {
+    hits.iter()
+        .filter_map(|r| match r.hit {
+            Hit::Session(id) => Some(id.0),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn sidebar_at_top_shows_only_the_down_marker() {
+    let vm = many_sessions(40);
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert!(text_with(&frame, "▲").is_none());
+    let down = text_with(&frame, "▼").expect("down marker");
+    let shown = session_hits(&hits);
+    assert_eq!(shown[0], 1);
+    assert_eq!(down, format!("▼ {} more", 40 - shown.len()));
+}
+
+#[test]
+fn sidebar_scrolled_shows_both_markers_and_starts_at_offset() {
+    let mut vm = many_sessions(40);
+    vm.sidebar_scroll = 10;
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert_eq!(text_with(&frame, "▲").as_deref(), Some("▲ 10 more"));
+    let shown = session_hits(&hits);
+    assert_eq!(shown[0], 11);
+    assert_eq!(
+        text_with(&frame, "▼"),
+        Some(format!("▼ {} more", 40 - 10 - shown.len()))
+    );
+    assert!(frame.texts.iter().any(|t| t.text == "Local"));
+}
+
+#[test]
+fn sidebar_offset_past_the_end_shows_the_last_session() {
+    let mut vm = many_sessions(40);
+    vm.sidebar_scroll = 999;
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert_eq!(session_hits(&hits), vec![40]);
+    assert!(text_with(&frame, "▼").is_none());
+    assert_eq!(text_with(&frame, "▲").as_deref(), Some("▲ 39 more"));
+}
+
+#[test]
+fn attention_offsets_show_markers_and_clamp() {
+    let attention_ids = |hits: &[HitRegion]| -> Vec<u64> {
+        hits.iter()
+            .filter_map(|r| match r.hit {
+                Hit::AttentionOpen(id) => Some(id.0),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut vm = many_attention(10);
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert!(text_with(&frame, "▲").is_none());
+    let shown = attention_ids(&hits);
+    assert_eq!(shown[0], 1);
+    assert_eq!(
+        text_with(&frame, "▼"),
+        Some(format!("▼ {} more", 10 - shown.len()))
+    );
+
+    vm.attention_scroll = 3;
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert_eq!(text_with(&frame, "▲").as_deref(), Some("▲ 3 more"));
+    let shown = attention_ids(&hits);
+    assert_eq!(shown[0], 4);
+    assert!(text_with(&frame, "▼").is_some());
+
+    vm.attention_scroll = 999;
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert_eq!(attention_ids(&hits), vec![10]);
+    assert!(text_with(&frame, "▼").is_none());
+}
+
+#[test]
+fn panel_at_routes_points_to_panels() {
+    let c = cfg(1.0);
+    let at = |x, y, right| panel_at(x, y, W, H, right, &c);
+    assert_eq!(at(100.0, 300.0, true), Some(Panel::Sidebar));
+    assert_eq!(at(W - 100.0, 100.0, true), Some(Panel::Attention));
+    assert_eq!(at(W - 100.0, 800.0, true), None);
+    assert_eq!(at(W / 2.0, 300.0, true), None);
+    assert_eq!(at(W - 100.0, 100.0, false), None);
+    assert_eq!(at(100.0, 10.0, true), None);
 }

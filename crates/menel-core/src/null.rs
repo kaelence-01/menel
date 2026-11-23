@@ -98,6 +98,10 @@ impl TerminalEngine for NullEngine {
         }
     }
 
+    fn text_range(&self, _start: (u16, i64), _end: (u16, i64)) -> String {
+        String::new()
+    }
+
     fn scroll_display(&mut self, _delta: i32) {}
 
     fn scroll_to_bottom(&mut self) {}

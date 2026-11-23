@@ -428,3 +428,54 @@ mod render_tests {
         }
     }
 }
+
+#[test]
+fn mouse_drag_and_motion_modes_are_distinct() {
+    let mut e = engine(5, 2, "\x1b[?1002h");
+    let m = e.modes();
+    assert!(m.mouse_reporting && m.mouse_drag && !m.mouse_motion);
+    e.feed(b"\x1b[?1003h");
+    let m = e.modes();
+    assert!(m.mouse_reporting && m.mouse_motion);
+    e.feed(b"\x1b[?1003l\x1b[?1002l");
+    let m = e.modes();
+    assert!(!m.mouse_reporting && !m.mouse_drag && !m.mouse_motion);
+}
+
+/// Ten numbered lines on a 3-row screen: `l0`..`l9`, the screen shows `l7`..`l9`.
+fn numbered() -> AlacrittyEngine {
+    let text: Vec<String> = (0..10).map(|i| format!("l{i}")).collect();
+    engine(10, 3, &text.join("\r\n"))
+}
+
+#[test]
+fn text_range_spans_scrollback_and_screen() {
+    let mut e = numbered();
+    // Screen row 0 is `l7`; line -2 is `l5`.
+    let expected = "5\nl6\nl7\nl8";
+    assert_eq!(e.text_range((1, -2), (1, 1)), expected);
+    e.scroll_display(2);
+    assert_eq!(e.text_range((1, -2), (1, 1)), expected);
+    assert_eq!(e.text_range((1, 1), (1, -2)), expected);
+}
+
+#[test]
+fn text_range_soft_wrap_is_one_line() {
+    let e = engine(5, 3, "abcdefgh  \r\nx");
+    assert_eq!(e.text_range((0, 0), (4, 1)), "abcdefgh");
+    assert_eq!(e.text_range((0, 0), (4, 2)), "abcdefgh\nx");
+}
+
+#[test]
+fn text_range_wide_char_has_no_spacer() {
+    let e = engine(6, 1, "a漢b");
+    assert_eq!(e.text_range((0, 0), (5, 0)), "a漢b");
+}
+
+#[test]
+fn text_range_clamps_columns_and_skips_outside_lines() {
+    let e = numbered();
+    assert_eq!(e.text_range((0, 0), (500, 0)), "l7");
+    assert_eq!(e.text_range((0, 100), (3, 200)), "");
+    assert_eq!(e.text_range((0, -500), (3, -400)), "");
+}

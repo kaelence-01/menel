@@ -213,6 +213,8 @@ pub(super) fn modes(mode: TermMode) -> Modes {
         mouse_reporting: mode.intersects(
             TermMode::MOUSE_REPORT_CLICK | TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION,
         ),
+        mouse_drag: mode.contains(TermMode::MOUSE_DRAG),
+        mouse_motion: mode.contains(TermMode::MOUSE_MOTION),
         sgr_mouse: mode.contains(TermMode::SGR_MOUSE),
         focus_reporting: mode.contains(TermMode::FOCUS_IN_OUT),
     }

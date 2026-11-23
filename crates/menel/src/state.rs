@@ -126,12 +126,24 @@ pub struct State {
     pub selection: Option<Selection>,
     drag: Option<Drag>,
     workspace: Option<WorkspaceInfo>,
+    /// Index of the first session row shown in the sidebar.
+    sidebar_scroll: usize,
+    /// Index of the first attention card shown.
+    attention_scroll: usize,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// New offset after moving `delta` items towards the top, clamped to `0 ..= len - 1`, and whether
+/// it differs from `cur`.
+fn scrolled(cur: usize, delta: i32, len: usize) -> (usize, bool) {
+    let max = len.saturating_sub(1) as i64;
+    let new = (cur as i64 - i64::from(delta)).clamp(0, max) as usize;
+    (new, new != cur)
 }
 
 /// Copy of `grid` with the background of the selected cells set to the selection colour.
@@ -233,6 +245,8 @@ impl State {
             selection: None,
             drag: None,
             workspace: None,
+            sidebar_scroll: 0,
+            attention_scroll: 0,
         }
     }
 
@@ -544,7 +558,27 @@ impl State {
         self.focused = Some(id);
         self.selection = None;
         self.drag = None;
+        // Only the "above the window" case can be handled here: the state does not know how many
+        // rows fit, so a session below the visible rows is not scrolled into view.
+        if let Some(i) = self.ordered_ids().iter().position(|s| *s == id) {
+            self.sidebar_scroll = self.sidebar_scroll.min(i);
+        }
         true
+    }
+
+    /// Scrolls the sidebar; positive `delta` goes towards the top. Returns whether it moved.
+    pub fn scroll_sidebar(&mut self, delta: i32) -> bool {
+        let (new, changed) = scrolled(self.sidebar_scroll, delta, self.sessions.len());
+        self.sidebar_scroll = new;
+        changed
+    }
+
+    /// Scrolls the attention list; positive `delta` goes towards the top. Returns whether it
+    /// moved.
+    pub fn scroll_attention(&mut self, delta: i32) -> bool {
+        let (new, changed) = scrolled(self.attention_scroll, delta, self.attention.len());
+        self.attention_scroll = new;
+        changed
     }
 
     /// Moves the focus `delta` sessions along the sidebar order, wrapping around.
@@ -665,13 +699,19 @@ impl State {
 
     // ----- selection -------------------------------------------------------------------------
 
-    /// Lines the session's view is scrolled up (the cached grid when there is one).
+    /// Lines the session's view is scrolled up. Read from the engine when there is one: the cached
+    /// grid lags behind a scroll until the next frame.
     fn display_offset(s: &Sess) -> usize {
-        match (&s.cache, &s.engine) {
-            (Some(g), _) => g.display_offset,
-            (None, Some(e)) => e.grid(&Theme::menel()).display_offset,
+        match (&s.engine, &s.cache) {
+            (Some(e), _) => e.grid(&Theme::menel()).display_offset,
+            (None, Some(g)) => g.display_offset,
             _ => 0,
         }
+    }
+
+    /// Lines the session's view is scrolled up (0 = live screen).
+    pub fn session_display_offset(&self, id: SessionId) -> usize {
+        self.sessions.get(&id).map_or(0, Self::display_offset)
     }
 
     /// Left press on cell `(col, row)` of a pane: a double or triple click (`count`) selects the
@@ -741,17 +781,17 @@ impl State {
         self.drag = None;
     }
 
-    /// Text of the selected cells that are on screen; `None` without a selection or when it
-    /// covers no text.
+    /// Text of the selection, scrollback included (independent of the view offset); `None`
+    /// without a selection or when it covers no text.
     pub fn selected_text(&self) -> Option<String> {
         let sel = self.selection?;
-        let grid = self
+        let (start, end) = sel.normalized();
+        let text = self
             .sessions
             .get(&sel.session)?
             .engine
             .as_ref()?
-            .grid(&Theme::menel());
-        let text = selection::selected_text(&grid, &sel);
+            .text_range(start, end);
         (!text.trim().is_empty()).then_some(text)
     }
 
@@ -837,6 +877,13 @@ impl State {
     /// per session and rebuilt only when the engine reports changes.
     pub fn view_model(&mut self, now: Instant) -> ViewModel {
         let wall_ms = now_ms();
+        // Lists may have shrunk since the last frame.
+        self.sidebar_scroll = self
+            .sidebar_scroll
+            .min(self.sessions.len().saturating_sub(1));
+        self.attention_scroll = self
+            .attention_scroll
+            .min(self.attention.len().saturating_sub(1));
         let focused = self.focused;
         let visible = self.visible();
 
@@ -962,6 +1009,8 @@ impl State {
             total,
             banner,
             show_right_panel: self.show_right_panel,
+            sidebar_scroll: self.sidebar_scroll,
+            attention_scroll: self.attention_scroll,
         }
     }
 
@@ -1331,6 +1380,59 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_scroll_clamps_and_reports_changes() {
+        let mut st = with_sessions(5);
+        assert!(!st.scroll_sidebar(1), "already at the top");
+        assert!(st.scroll_sidebar(-2));
+        assert_eq!(st.view_model(Instant::now()).sidebar_scroll, 2);
+        assert!(st.scroll_sidebar(-100));
+        assert_eq!(st.view_model(Instant::now()).sidebar_scroll, 4);
+        assert!(!st.scroll_sidebar(-1), "already at the last row");
+        assert!(st.scroll_sidebar(1));
+        assert_eq!(st.view_model(Instant::now()).sidebar_scroll, 3);
+        assert!(st.scroll_sidebar(100));
+        assert_eq!(st.view_model(Instant::now()).sidebar_scroll, 0);
+    }
+
+    #[test]
+    fn attention_scroll_clamps_and_follows_the_list() {
+        let mut st = with_sessions(3);
+        assert!(!st.scroll_attention(-1), "empty list");
+        for i in 1..=4 {
+            st.apply(HostMsg::Attention(item(i, 1, i * 1000)));
+        }
+        assert!(st.scroll_attention(-100));
+        assert_eq!(st.view_model(Instant::now()).attention_scroll, 3);
+        assert!(!st.scroll_attention(-1));
+        // The list shrinks below the offset.
+        st.apply(HostMsg::AttentionResolved { id: AttentionId(3) });
+        st.apply(HostMsg::AttentionResolved { id: AttentionId(4) });
+        let vm = st.view_model(Instant::now());
+        assert_eq!(vm.attention.len(), 2);
+        assert_eq!(vm.attention_scroll, 1);
+    }
+
+    #[test]
+    fn sidebar_offset_follows_sessions_that_disappear() {
+        let mut st = with_sessions(5);
+        st.scroll_sidebar(-4);
+        st.apply(HostMsg::SessionRemoved { session: sid(5) });
+        st.apply(HostMsg::SessionRemoved { session: sid(4) });
+        assert_eq!(st.view_model(Instant::now()).sidebar_scroll, 2);
+    }
+
+    #[test]
+    fn focusing_a_session_above_the_offset_scrolls_it_into_view() {
+        let mut st = with_sessions(6);
+        st.scroll_sidebar(-4);
+        assert!(st.focus(sid(2)));
+        assert_eq!(st.view_model(Instant::now()).sidebar_scroll, 1);
+        // Focusing one below the offset leaves it alone.
+        assert!(st.focus(sid(6)));
+        assert_eq!(st.view_model(Instant::now()).sidebar_scroll, 1);
+    }
+
+    #[test]
     fn focus_next_wraps_and_toggles_work() {
         let mut st = with_sessions(3);
         st.focus_next(-1);
@@ -1458,6 +1560,31 @@ mod tests {
         assert!(st.selection.is_some());
         st.apply(output(1, 2, "x"));
         assert!(st.selection.is_some());
+    }
+
+    #[test]
+    fn copy_covers_scrollback_and_ignores_the_view_offset() {
+        let mut st = with_sessions(1);
+        st.sync_attachments();
+        let mut text = String::new();
+        for i in 0..60 {
+            text.push_str(&format!("line{i:02}\r\n"));
+        }
+        st.apply(snapshot(1, 1, &text));
+        // 24 rows: the cursor sits on line 23 (blank), "line59" on line 22, "line37" on line 0.
+        st.scroll_session(sid(1), 30);
+        let _ = st.view_model(Instant::now());
+        // From a scrollback line (-3 = "line34") to a screen line (1 = "line38").
+        st.selection = Some(Selection {
+            session: sid(1),
+            anchor: (0, -3),
+            head: (5, 1),
+        });
+        let all = "line34\nline35\nline36\nline37\nline38";
+        assert_eq!(st.selected_text().as_deref(), Some(all));
+        st.scroll_session(sid(1), -30);
+        let _ = st.view_model(Instant::now());
+        assert_eq!(st.selected_text().as_deref(), Some(all));
     }
 
     #[test]

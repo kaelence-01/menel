@@ -17,6 +17,9 @@ mod null;
 pub mod signals;
 
 pub use alacritty::{AlacrittyEngine, CELL_SIZE_PX, DEFAULT_SCROLLBACK};
+/// Upper bound of lines read by [`TerminalEngine::text_range`].
+pub const MAX_TEXT_RANGE_LINES: usize = 100_000;
+
 pub use grid::{CellFlags, CursorShape, CursorView, GridSnapshot, Modes, RenderCell, Rgb, Theme};
 pub use null::NullEngine;
 
@@ -80,6 +83,18 @@ pub trait TerminalEngine {
 
     /// The shown rows (screen, or scrollback when scrolled up) resolved with `theme`.
     fn grid(&self, theme: &Theme) -> GridSnapshot;
+
+    /// Text of the cells from `start` to `end`, both included, as `(column, absolute line)`.
+    ///
+    /// Absolute lines match the UI's selection coordinates: line 0 is the first row of the live
+    /// screen, scrollback lines are negative (`line = row - display_offset` for a shown row).
+    /// The ends may come in any order. Columns are clamped to the screen width. Lines outside the
+    /// scrollback and the screen are skipped. Spacer cells of wide characters are omitted,
+    /// zero-width characters are kept, and trailing spaces of each line are trimmed. Lines are
+    /// joined with `\n`, except a soft-wrapped line (the program's text continued on the next
+    /// row), which is joined to the next one directly and not trimmed. At most
+    /// [`MAX_TEXT_RANGE_LINES`] lines are read from `start`.
+    fn text_range(&self, start: (u16, i64), end: (u16, i64)) -> String;
 
     /// Scrolls the view: positive = up into the scrollback, negative = down. Clamped.
     fn scroll_display(&mut self, delta: i32);

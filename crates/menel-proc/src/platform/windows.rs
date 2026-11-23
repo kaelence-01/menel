@@ -11,7 +11,17 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use crate::{ProcEntry, ProcSample};
 
 use ::windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
-use ::windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, UNICODE_STRING};
+use ::windows::Win32::Foundation::{
+    CloseHandle, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    UNICODE_STRING,
+};
+use ::windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use ::windows::Win32::System::Console::{
+    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    SetStdHandle,
+};
 use ::windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -29,6 +39,52 @@ use ::windows::Win32::System::Threading::{
 };
 
 pub(super) const MECHANISM: &str = "job-objects";
+
+/// True when `h` is a usable standard handle (neither null nor `INVALID_HANDLE_VALUE`).
+fn is_valid_std(h: ::windows::core::Result<HANDLE>) -> bool {
+    matches!(h, Ok(h) if !h.is_invalid() && !h.0.is_null())
+}
+
+/// See [`crate::attach_parent_console`].
+pub(super) fn attach_parent_console() -> bool {
+    // SAFETY: `GetStdHandle` only reads the process's standard-handle table.
+    if is_valid_std(unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }) {
+        return true;
+    }
+    // SAFETY: no pointers are involved; it fails when the parent has no console.
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_err() {
+        return false;
+    }
+    let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+    // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call; the security
+    // attributes and template handle are optional and passed as `None`.
+    let conout = unsafe {
+        CreateFileW(
+            ::windows::core::PCWSTR(name.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    };
+    let Ok(conout) = conout else {
+        return true;
+    };
+    if conout == INVALID_HANDLE_VALUE {
+        return true;
+    }
+    // The handle stays open for the life of the process: it becomes a standard handle.
+    // SAFETY: `conout` is a valid console output handle just opened above.
+    let _ = unsafe { SetStdHandle(STD_OUTPUT_HANDLE, conout) };
+    // SAFETY: as above, read-only query of the standard-handle table.
+    if !is_valid_std(unsafe { GetStdHandle(STD_ERROR_HANDLE) }) {
+        // SAFETY: `conout` is still valid and is shared by both standard handles.
+        let _ = unsafe { SetStdHandle(STD_ERROR_HANDLE, conout) };
+    }
+    true
+}
 
 fn win_err(e: ::windows::core::Error) -> io::Error {
     io::Error::from_raw_os_error(e.code().0 & 0xFFFF)

@@ -36,6 +36,38 @@ pub fn pane_rects(
         .collect()
 }
 
+/// Side panel under the pointer, for wheel routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Panel {
+    /// The session list on the left.
+    Sidebar,
+    /// The attention list: the right panel above its resources section.
+    Attention,
+}
+
+/// Which side panel contains `(x, y)`, if any. `Attention` is the top 60 % of the right panel,
+/// the same limit `right.rs` gives the attention cards; the resources section below is `None`.
+pub fn panel_at(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    show_right_panel: bool,
+    cfg: &ViewConfig,
+) -> Option<Panel> {
+    let reg = geometry::regions(width, height, show_right_panel, cfg);
+    let has = |r: &Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+    if has(&reg.sidebar) {
+        return Some(Panel::Sidebar);
+    }
+    let right = reg.right?;
+    let attention = Rect {
+        h: right.h * 0.6,
+        ..right
+    };
+    has(&attention).then_some(Panel::Attention)
+}
+
 /// Builds the frame and the clickable regions for one redraw.
 pub fn build(
     vm: &ViewModel,
