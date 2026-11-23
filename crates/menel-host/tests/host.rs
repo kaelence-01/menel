@@ -20,6 +20,9 @@ use menel_ipc::msg::{
 use menel_ipc::transport::Connection;
 
 const WAIT: Duration = Duration::from_secs(20);
+/// Deadline for the multi-megabyte floods: a `cmd.exe` loop on a busy CI runner can take longer
+/// than [`WAIT`].
+const FLOOD_WAIT: Duration = Duration::from_secs(120);
 
 fn unique(tag: &str) -> String {
     static N: AtomicU32 = AtomicU32::new(0);
@@ -168,8 +171,13 @@ impl Client {
     }
 
     /// Skips messages until `f` returns a value.
-    fn expect<T>(&self, mut f: impl FnMut(&HostMsg) -> Option<T>) -> T {
-        let deadline = Instant::now() + WAIT;
+    fn expect<T>(&self, f: impl FnMut(&HostMsg) -> Option<T>) -> T {
+        self.expect_within(WAIT, f)
+    }
+
+    /// [`Client::expect`] with its own deadline.
+    fn expect_within<T>(&self, wait: Duration, mut f: impl FnMut(&HostMsg) -> Option<T>) -> T {
+        let deadline = Instant::now() + wait;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let m = self
@@ -207,9 +215,19 @@ impl Client {
 
     /// Collects `Output` chunks of `s` until the accumulated text contains `needle`.
     fn output_until(&self, s: SessionId, needle: &str) -> Vec<(u64, Vec<u8>)> {
+        self.output_until_within(s, needle, WAIT)
+    }
+
+    /// [`Client::output_until`] with its own deadline.
+    fn output_until_within(
+        &self,
+        s: SessionId,
+        needle: &str,
+        wait: Duration,
+    ) -> Vec<(u64, Vec<u8>)> {
         let mut chunks = Vec::new();
         let mut text = Vec::new();
-        self.expect(|m| {
+        self.expect_within(wait, |m| {
             if let HostMsg::Output {
                 session,
                 seq,
@@ -576,7 +594,7 @@ fn slow_client_does_not_stall_others() {
     } else {
         "menel-done-42"
     };
-    let chunks = fast.output_until(info.id, marker);
+    let chunks = fast.output_until_within(info.id, marker, FLOOD_WAIT);
     assert_contiguous(chunks[0].0 - 1, &chunks);
     // The host is still responsive.
     assert_eq!(fast.list().len(), 1);
@@ -654,7 +672,7 @@ fn dropped_slow_client_is_cut_without_any_further_request() {
     } else {
         "menel-done-42"
     };
-    fast.output_until(info.id, marker);
+    fast.output_until_within(info.id, marker, FLOOD_WAIT);
 
     // The host shut the connection down when it dropped `slow`: reading it ends (after the data
     // already buffered) without `slow` sending anything.

@@ -52,6 +52,7 @@ machine (missing `mingw-w64`, and toolchain targets).
 - `crates/menel-proc/` (`lib.rs`, `platform.rs`, `platform/windows.rs`, `Cargo.toml`);
   `Cargo.lock`
 - `Makefile` (`dev-install-check`), `docs/guide/alpha.md`, `docs/roadmap.md`
+- `crates/menel-host/tests/host.rs` (deadline of the flood tests)
 
 ## How to test
 
@@ -76,6 +77,11 @@ By hand on Windows, in `menel.exe`:
   - wave 1 in parallel: core, console, panel scroll;
   - wave 2: the app's copy and mouse work, built on the core API;
   - disjoint files, and none needed a second round.
+- **CI on Windows.** The first PR run failed in `menel-host`
+  `dropped_slow_client_is_cut_without_any_further_request`. That code was not touched here: the
+  `cmd.exe` flood (20,000 lines of ~200 characters) did not finish within the shared 20 s deadline
+  on the runner. Both flood tests now use their own 120 s deadline (`FLOOD_WAIT`); what they
+  check is unchanged.
 - **Moved to the calibration branch:** per-agent CPU and CPU as detector activity. Per-agent CPU
   needs per-process CPU in the guest protocol. Treating CPU as activity could mark an agent as
   working while it waits for a permission, which needs real traces to decide.
