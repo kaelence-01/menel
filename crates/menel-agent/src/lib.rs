@@ -8,12 +8,18 @@
 #![forbid(unsafe_code)]
 
 mod detector;
+pub mod replay;
 mod template;
+pub mod trace;
 
 pub use detector::{Detector, DetectorConfig, DetectorEvent, Proc, Signal};
 pub use template::{
     AgentTemplate, Matcher, TEMPLATES_ENV, builtin_templates, merge_templates, parse_templates,
 };
+
+/// Environment variable `menel-host` sets in every session it spawns: the session id, so agent
+/// hooks can run `menel-cli notify` without `--session`.
+pub const SESSION_ENV: &str = "MENEL_SESSION_ID";
 
 #[cfg(test)]
 mod tests;

@@ -19,6 +19,7 @@ name = "menel_cli"
 path = "src/lib.rs"
 
 [dependencies]
+menel-agent = { path = "../menel-agent" }
 menel-client = { path = "../menel-client" }
 menel-ipc = { path = "../menel-ipc" }
 menel-workspace = { path = "../menel-workspace" }

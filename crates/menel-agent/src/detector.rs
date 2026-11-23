@@ -6,11 +6,12 @@ use menel_ipc::msg::{
     AgentId, AgentInfo, AgentKind, AgentState, AttentionId, AttentionItem, AttentionKind,
     Confidence, SessionId,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::template::{AgentTemplate, builtin_templates};
 
 /// One process of a session's tree, as observed by the host (leader first).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proc {
     /// Process id.
     pub pid: u32,
@@ -25,7 +26,8 @@ pub struct Proc {
 }
 
 /// A typed terminal signal, extracted by the VT parser without altering the byte stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Signal {
     /// BEL (0x07).
     Bell,
@@ -66,7 +68,8 @@ pub enum DetectorEvent {
 }
 
 /// Windows and thresholds, all in milliseconds unless stated.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DetectorConfig {
     /// Output quiet for this long, with a hint since the last activity, means waiting for input.
     pub quiet_window_ms: u64,
