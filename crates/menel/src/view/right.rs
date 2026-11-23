@@ -38,8 +38,20 @@ pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
         );
         y += c.px(28.0);
     } else {
+        let start = vm.attention_scroll.min(vm.attention.len() - 1);
+        if start > 0 {
+            let t = format!("▲ {start} more");
+            c.text(
+                area.x + pad + c.px(2.0),
+                y + c.px(8.0),
+                &t,
+                Style::ui(SILVER, 11.0),
+                Some(inner_w),
+            );
+            y += c.px(20.0);
+        }
         let mut shown = 0;
-        for item in &vm.attention {
+        for item in &vm.attention[start..] {
             if y + card_h > limit && shown > 0 || y + card_h > bottom {
                 break;
             }
@@ -47,9 +59,9 @@ pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
             y += card_h + gap;
             shown += 1;
         }
-        let hidden = vm.attention.len() - shown;
+        let hidden = vm.attention.len() - start - shown;
         if hidden > 0 && y + c.px(16.0) <= bottom {
-            let t = format!("+{hidden} more");
+            let t = format!("▼ {hidden} more");
             c.text(
                 area.x + pad + c.px(2.0),
                 y + c.px(8.0),

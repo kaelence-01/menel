@@ -12,7 +12,7 @@ TARGETS := x86_64-pc-windows-gnu x86_64-unknown-linux-gnu x86_64-apple-darwin
 DEVLOG_VERIFY := .claude/skills/devlog/scripts/verify.sh
 
 .PHONY: help sync start check push pr merge finish push-pr push-pr-merge merge-finish ship prune \
-	fmt fmt-check lint test check-targets portability devlog ci dev-install
+	fmt fmt-check lint test check-targets portability devlog ci dev-install dev-install-check
 
 ##@ Git (develop is the integration branch; main only receives develop)
 
@@ -108,7 +108,16 @@ ci: fmt-check lint test portability check-targets ## Everything CI runs, plus cr
 WIN_TARGET := x86_64-pc-windows-gnu
 GUEST_DIR  := $(HOME)/.local/share/menel/bin
 
-dev-install: ## Build release binaries; install menel.exe, menel-host.exe, menel-cli.exe and the WSL guest
+dev-install-check: ## Check the tools dev-install needs (MinGW-w64, Windows Rust target)
+	@missing=0; \
+	for t in x86_64-w64-mingw32-gcc x86_64-w64-mingw32-dlltool; do \
+		command -v $$t >/dev/null 2>&1 || { echo "missing $$t: sudo apt install mingw-w64"; missing=1; }; \
+	done; \
+	rustup target list --installed 2>/dev/null | grep -qx '$(WIN_TARGET)' || { \
+		echo "missing Rust target $(WIN_TARGET): rustup target add $(WIN_TARGET)"; missing=1; }; \
+	[ $$missing = 0 ] || { echo "see docs/guide/alpha.md (Requirements)"; exit 1; }
+
+dev-install: dev-install-check ## Build release binaries; install menel.exe, menel-host.exe, menel-cli.exe and the WSL guest
 	cargo build --release -p menel-guest
 	cargo build --release -p menel -p menel-host -p menel-cli --target $(WIN_TARGET)
 	install -D -m 755 target/release/menel-guest $(GUEST_DIR)/menel-guest

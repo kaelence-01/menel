@@ -12,7 +12,7 @@ use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
 
 use crate::grid::{GridSnapshot, Modes, Theme};
-use crate::{EngineEvent, TerminalEngine};
+use crate::{EngineEvent, MAX_TEXT_RANGE_LINES, TerminalEngine};
 
 mod render;
 
@@ -237,6 +237,17 @@ impl AlacrittyEngine {
     }
 }
 
+/// Appends the text of `cell` (nothing for a wide-character spacer, zero-width marks included).
+fn push_cell_text(out: &mut String, cell: &Cell) {
+    if is_spacer(cell) {
+        return;
+    }
+    out.push(cell.c);
+    if let Some(zw) = cell.zerowidth() {
+        out.extend(zw);
+    }
+}
+
 fn is_spacer(cell: &Cell) -> bool {
     cell.flags
         .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
@@ -333,14 +344,7 @@ impl TerminalEngine for AlacrittyEngine {
             .map(|row| {
                 let mut line = String::new();
                 for col in 0..usize::from(self.cols) {
-                    let cell = self.cell(row, col);
-                    if is_spacer(cell) {
-                        continue;
-                    }
-                    line.push(cell.c);
-                    if let Some(zw) = cell.zerowidth() {
-                        line.extend(zw);
-                    }
+                    push_cell_text(&mut line, self.cell(row, col));
                 }
                 line.truncate(line.trim_end_matches(' ').len());
                 line
@@ -416,6 +420,51 @@ impl TerminalEngine for AlacrittyEngine {
 
     fn grid(&self, theme: &Theme) -> GridSnapshot {
         render::grid(&self.term, self.cols, self.rows, theme)
+    }
+
+    fn text_range(&self, start: (u16, i64), end: (u16, i64)) -> String {
+        let (first, last) = if (start.1, start.0) <= (end.1, end.0) {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let grid = self.term.grid();
+        let lo = -(grid.history_size() as i64);
+        let hi = i64::from(self.rows) - 1;
+        let max_col = usize::from(self.cols) - 1;
+        let mut out = String::new();
+        let mut wrapped_prev = false;
+        let top = first.1.max(lo);
+        let bottom = last
+            .1
+            .min(hi)
+            .min(first.1.saturating_add(MAX_TEXT_RANGE_LINES as i64 - 1));
+        for line in top..=bottom {
+            let from = if line == first.1 {
+                usize::from(first.0).min(max_col)
+            } else {
+                0
+            };
+            let to = if line == last.1 {
+                usize::from(last.0).min(max_col)
+            } else {
+                max_col
+            };
+            if line != top && !wrapped_prev {
+                out.push('\n');
+            }
+            let row = &grid[Line(line as i32)];
+            let mut text = String::new();
+            for col in from..=to {
+                push_cell_text(&mut text, &row[Column(col)]);
+            }
+            wrapped_prev = row[Column(max_col)].flags.contains(Flags::WRAPLINE) && line < bottom;
+            if !wrapped_prev {
+                text.truncate(text.trim_end_matches(' ').len());
+            }
+            out.push_str(&text);
+        }
+        out
     }
 
     fn scroll_display(&mut self, delta: i32) {

@@ -3,6 +3,19 @@
 This is the build the owner uses every day during the M4 gate (two weeks with 3–4 agents). It
 targets Windows 11 with WSL2 and is installed from a clone of the repository inside WSL.
 
+## Requirements
+
+Inside WSL, once:
+
+```bash
+sudo apt install mingw-w64                       # linker and dlltool for the Windows build
+rustup target add x86_64-pc-windows-gnu          # run inside the repo: the pinned toolchain
+rustup target add x86_64-apple-darwin            # only for `make check-targets` / `make ci`
+```
+
+`make dev-install` checks the first two and says what is missing. Run `rustup` from the
+repository so it applies to the toolchain pinned in `rust-toolchain.toml`.
+
 ## Install or update
 
 From the repository, inside WSL:
@@ -20,6 +33,9 @@ It builds release binaries and installs:
 A running host locks `menel-host.exe`. To update, stop it first with
 `menel-cli.exe shutdown`. That ends every session.
 
+Copying the `.exe` files to Windows goes through `/mnt/c` and an antivirus may scan them as
+they are written: it can take several minutes. Wait for the `installed:` line.
+
 ## Start
 
 - **The app:** run `menel.exe`. Pin it to the taskbar. If no host is running, the app starts one,
@@ -29,7 +45,9 @@ A running host locks `menel-host.exe`. To update, stop it first with
   `<dir>/menel.toml` declares. Sessions that are already running are left alone. From a shell,
   `menel-cli.exe up <dir>` does the same without opening a window.
 - **Checks:** `menel.exe --selftest` renders off screen and prints the GPU adapter.
-  `menel-cli.exe ls` and `menel-cli.exe agents` show what the host sees.
+  `menel-cli.exe ls` and `menel-cli.exe agents` show what the host sees. `menel.exe` is a
+  window application: its text output (`--help`, `--version`, `--selftest`, argument errors)
+  appears in the terminal that started it, after the prompt has already returned.
 
 ## `menel.toml`
 

@@ -146,6 +146,10 @@ pub struct ViewModel {
     pub banner: Option<String>,
     /// Whether the right panel (attention and resources) is shown.
     pub show_right_panel: bool,
+    /// Index of the first session row shown in the sidebar.
+    pub sidebar_scroll: usize,
+    /// Index of the first attention card shown.
+    pub attention_scroll: usize,
 }
 
 /// What a click on a region does.

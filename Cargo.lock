@@ -1074,6 +1074,7 @@ dependencies = [
  "menel-client",
  "menel-core",
  "menel-ipc",
+ "menel-proc",
  "menel-render",
  "menel-workspace",
  "winit",

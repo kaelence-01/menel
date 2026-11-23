@@ -133,6 +133,10 @@ pub struct Modes {
     pub alt_screen: bool,
     /// Any mouse reporting mode (1000/1002/1003) is on.
     pub mouse_reporting: bool,
+    /// Button-event tracking (1002): report motion while a button is held.
+    pub mouse_drag: bool,
+    /// Any-event tracking (1003): report all motion, buttons held or not.
+    pub mouse_motion: bool,
     /// SGR mouse encoding (1006) is on.
     pub sgr_mouse: bool,
     /// Focus in/out reporting (1004) is on.

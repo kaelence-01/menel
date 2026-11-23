@@ -136,6 +136,8 @@ struct App {
     workspace: Option<PathBuf>,
     clicks: ClickTracker,
     held: Option<Held>,
+    /// Last cell reported to a program as pointer motion, to report only changes.
+    last_motion: Option<(SessionId, (u16, u16))>,
     /// Fraction of a wheel notch not reported yet.
     wheel_accum: f32,
     proxy: EventLoopProxy<UserEvent>,
@@ -163,6 +165,7 @@ impl App {
             workspace,
             clicks: ClickTracker::default(),
             held: None,
+            last_motion: None,
             wheel_accum: 0.0,
             proxy,
             window: None,
@@ -518,6 +521,7 @@ impl App {
     }
 
     fn mouse_release(&mut self, btn: MouseBtn) {
+        self.last_motion = None;
         match self.held {
             Some(Held::Select) if btn == MouseBtn::Left => {
                 self.held = None;
@@ -544,6 +548,7 @@ impl App {
     }
 
     fn mouse_press(&mut self, btn: MouseBtn) {
+        self.last_motion = None;
         let Some((id, _, (col, row))) = self.pane_at() else {
             // Chrome: sidebar, buttons, pane headers.
             if btn == MouseBtn::Left {
@@ -588,9 +593,17 @@ impl App {
     }
 
     fn pointer_moved(&mut self) {
-        if self.held != Some(Held::Select) {
-            return;
+        match self.held {
+            Some(Held::Select) => self.drag_selection(),
+            Some(Held::Report(session, btn)) => self.report_motion(session, Some(btn)),
+            None => self.report_hover(),
         }
+    }
+
+    /// Selection drag. Past the top of the pane the view scrolls up, past the bottom it scrolls
+    /// back down (only while scrolled back), `edge_scroll_lines` lines per event. There is no
+    /// timer: the scrolling happens on pointer-move events, so it stops when the mouse stops.
+    fn drag_selection(&mut self) {
         let Some(session) = self.state.drag_session() else {
             return;
         };
@@ -598,10 +611,57 @@ impl App {
             return;
         };
         let (x, y) = self.cursor;
+        let lines = selection::edge_scroll_lines(&rect, self.cfg.cell.1, y);
+        let scrolls = lines > 0 || (lines < 0 && self.state.session_display_offset(session) > 0);
+        if scrolls {
+            self.state.scroll_session(session, lines);
+        }
         let (col, row) = selection::cell_clamped(&rect, self.cfg.cell, x, y);
-        if self.state.selection_drag(col, row) {
+        if self.state.selection_drag(col, row) || scrolls {
             self.redraw();
         }
+    }
+
+    /// Reports motion to `session` (a button held when `btn` is `Some`) when the program asked
+    /// for drag (1002) or motion (1003) reports and the pointer entered another cell.
+    fn report_motion(&mut self, session: SessionId, btn: Option<MouseBtn>) {
+        let modes = self.state.session_modes(session).unwrap_or_default();
+        let wanted = modes.mouse_motion || (btn.is_some() && modes.mouse_drag);
+        if !wanted {
+            return;
+        }
+        let Some((_, rect)) = self.panes().into_iter().find(|(id, _)| *id == session) else {
+            return;
+        };
+        let (x, y) = self.cursor;
+        let cell = selection::cell_clamped(&rect, self.cfg.cell, x, y);
+        if self.last_motion == Some((session, cell)) {
+            return;
+        }
+        self.last_motion = Some((session, cell));
+        if let Some(bytes) =
+            input::encode_mouse(MouseEvent::Motion(btn), self.mods, cell.0, cell.1, modes)
+        {
+            self.send_to(session, bytes);
+        }
+    }
+
+    /// Pointer motion with no button held: reported only to a pane whose program asked for all
+    /// motion (1003), and never while Shift is held (Shift means "select").
+    fn report_hover(&mut self) {
+        let Some((id, _, cell)) = self.pane_at() else {
+            self.last_motion = None;
+            return;
+        };
+        let modes = self.state.session_modes(id).unwrap_or_default();
+        if !modes.mouse_motion || self.mods.shift {
+            self.last_motion = None;
+            return;
+        }
+        if self.last_motion == Some((id, cell)) {
+            return;
+        }
+        self.report_motion(id, None);
     }
 
     /// Whole wheel notches to deliver now (positive = up); keeps the remainder.
@@ -615,8 +675,29 @@ impl App {
         n as i32
     }
 
+    /// Wheel over a side panel: one notch scrolls one row or card.
+    fn wheel_panel(&mut self, delta: MouseScrollDelta) {
+        let (x, y) = self.cursor;
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let Some(panel) = view::panel_at(x, y, w, h, self.state.show_right_panel, &self.cfg) else {
+            return;
+        };
+        let n = self.wheel_notches(delta);
+        if n == 0 {
+            return;
+        }
+        let changed = match panel {
+            view::Panel::Sidebar => self.state.scroll_sidebar(n),
+            view::Panel::Attention => self.state.scroll_attention(n),
+        };
+        if changed {
+            self.redraw();
+        }
+    }
+
     fn wheel(&mut self, delta: MouseScrollDelta) {
-        let Some((id, _, (col, row))) = self.pane_at() else {
+        let Some((id, rect, (col, row))) = self.pane_at() else {
+            self.wheel_panel(delta);
             return;
         };
         let Some(modes) = self.state.session_modes(id) else {
@@ -650,6 +731,12 @@ impl App {
             let lines = lines.round() as i32;
             if lines != 0 {
                 self.state.scroll_session(id, lines);
+                if self.held == Some(Held::Select) && self.state.drag_session() == Some(id) {
+                    // The text under the pointer changed: keep the selection under it.
+                    let (x, y) = self.cursor;
+                    let (c, r) = selection::cell_clamped(&rect, self.cfg.cell, x, y);
+                    self.state.selection_drag(c, r);
+                }
                 self.redraw();
             }
         }
@@ -867,6 +954,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.cursor = (position.x as f32, position.y as f32);
                 self.pointer_moved();
             }
+            WindowEvent::CursorLeft { .. } => self.last_motion = None,
             WindowEvent::MouseInput { state, button, .. } => self.mouse_button(state, button),
             WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             _ => {}

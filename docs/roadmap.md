@@ -79,5 +79,6 @@ and input latency per session. Running them is **optional** and never blocks a m
 - [x] Wave 2: `menel` app (window, focus and grid layouts, keyboard and paste, sidebar, attention queue, resources); `menel-workspace` (`menel.toml`) with `menel-cli up/down/status`; host follow-ups (`SessionRemoved`, guest path in the distro, smaller ring)
 - [x] Wave 3: workspace from the UI (`menel --workspace`), `menel --selftest`, `make dev-install`, mouse selection and mouse reports; Windows smoke run by the owner
 - [x] Calibration tooling: opt-in agent traces in the host, `MENEL_SESSION_ID` in every session, offline replay scored against marks (`menel-cli agents replay|mark`), [calibration guide](guide/calibration.md)
+- [x] Alpha polish: copy with scrollback, selection auto-scroll, mouse drag/motion reports, sidebar and attention scrolling, `menel.exe` console output, `dev-install` requirements check
 - [ ] Calibrate detection with the owner's traces (templates, prompt hints, windows, CPU as activity) and keep them as regression fixtures
 - [ ] Gate: 2 weeks of daily use with 3–4 agents (owner); a workspace restores in one command; detection calibrated with real agents

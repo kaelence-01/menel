@@ -192,8 +192,7 @@ pub enum MouseBtn {
     Right,
 }
 
-/// A mouse event for a program that enabled mouse reporting. Drag (1002) and motion (1003)
-/// reports are not implemented in M4.
+/// A mouse event for a program that enabled mouse reporting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseEvent {
     /// Button pressed.
@@ -204,6 +203,9 @@ pub enum MouseEvent {
     WheelUp,
     /// Wheel rolled towards the user.
     WheelDown,
+    /// The pointer moved to another cell: with a button held (drag, mode 1002) or with none
+    /// (motion, mode 1003).
+    Motion(Option<MouseBtn>),
 }
 
 /// Bytes reporting `ev` at zero-based cell `(col, row)`: SGR (1006) when `modes.sgr_mouse`,
@@ -226,6 +228,8 @@ pub fn encode_mouse(
         MouseEvent::Release(b) => (if modes.sgr_mouse { button(b) } else { 3 }, true),
         MouseEvent::WheelUp => (64, false),
         MouseEvent::WheelDown => (65, false),
+        // Motion adds 32 to the button code; with no button the base is 3.
+        MouseEvent::Motion(b) => (32 + b.map_or(3, button), false),
     };
     let code =
         base + 4 * u32::from(mods.shift) + 8 * u32::from(mods.alt) + 16 * u32::from(mods.ctrl);
@@ -514,6 +518,37 @@ mod tests {
             encode_mouse(MouseEvent::WheelDown, NONE, 0, 223, x10()),
             None
         );
+    }
+
+    #[test]
+    fn sgr_motion_adds_32_and_no_button_is_3() {
+        let m = |b, mods| encode_mouse(MouseEvent::Motion(b), mods, 4, 2, sgr()).unwrap();
+        assert_eq!(m(Some(MouseBtn::Left), NONE), b"[<32;5;3M");
+        assert_eq!(m(Some(MouseBtn::Right), NONE), b"[<34;5;3M");
+        assert_eq!(m(None, NONE), b"[<35;5;3M");
+        assert_eq!(m(Some(MouseBtn::Left), CTRL), b"[<48;5;3M");
+        assert_eq!(m(None, SHIFT), b"[<39;5;3M");
+        assert_eq!(m(None, ALT), b"[<43;5;3M");
+    }
+
+    #[test]
+    fn x10_motion_and_its_limit() {
+        let m = |b, mods, c, r| encode_mouse(MouseEvent::Motion(b), mods, c, r, x10());
+        assert_eq!(
+            m(Some(MouseBtn::Left), NONE, 0, 0).unwrap(),
+            [0x1b, b'[', b'M', 32 + 32, 33, 33]
+        );
+        assert_eq!(
+            m(None, NONE, 9, 4).unwrap(),
+            [0x1b, b'[', b'M', 32 + 35, 42, 37]
+        );
+        assert_eq!(
+            m(Some(MouseBtn::Left), CTRL, 0, 0).unwrap(),
+            [0x1b, b'[', b'M', 32 + 48, 33, 33]
+        );
+        assert!(m(None, NONE, 222, 222).is_some());
+        assert_eq!(m(None, NONE, 223, 0), None);
+        assert_eq!(m(Some(MouseBtn::Left), NONE, 0, 223), None);
     }
 
     #[test]
