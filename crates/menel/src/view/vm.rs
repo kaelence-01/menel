@@ -108,6 +108,8 @@ pub struct PaneView {
     pub status: String,
     /// The screen to draw; `None` while the snapshot is on its way (draw a placeholder).
     pub grid: Option<Arc<GridSnapshot>>,
+    /// What to draw in the middle of the pane while `grid` is `None`.
+    pub note: String,
     /// The pane has keyboard focus.
     pub focused: bool,
 }

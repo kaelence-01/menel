@@ -119,7 +119,6 @@ pub struct State {
     pub banner: Option<(String, Instant)>,
     /// Name of the session this UI just asked for; the next `SessionCreated` with it takes focus.
     pending_focus: Option<String>,
-    next_shell: u32,
     /// Grid ids the renderer should forget.
     forgotten: Vec<u64>,
     /// Current mouse selection, drawn on its pane.
@@ -221,6 +220,26 @@ fn session_status(s: SessionState) -> String {
     }
 }
 
+/// Text drawn in a pane that has no screen yet, from what the UI knows about the session.
+fn pane_note(s: SessionState) -> String {
+    match s {
+        SessionState::Booting | SessionState::Running => "Attaching…".into(),
+        SessionState::Exited(Some(c)) => {
+            format!("Session ended (exit code {c}) · Ctrl+Shift+W removes it")
+        }
+        SessionState::Exited(None) => "Session ended · Ctrl+Shift+W removes it".into(),
+        SessionState::Killed => "Session killed · Ctrl+Shift+W removes it".into(),
+        SessionState::Lost => {
+            "Lost when the host restarted; its screen is gone · Ctrl+Shift+W removes it".into()
+        }
+    }
+}
+
+/// Whether the session's process is still alive (or about to be).
+fn is_active(s: SessionState) -> bool {
+    matches!(s, SessionState::Booting | SessionState::Running)
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -240,7 +259,6 @@ impl State {
             host: HostStatus::Connecting,
             banner: None,
             pending_focus: None,
-            next_shell: 1,
             forgotten: Vec::new(),
             selection: None,
             drag: None,
@@ -633,26 +651,56 @@ impl State {
 
     /// Spec of a new shell session (the user's default shell); the next created session with
     /// that name takes focus.
-    pub fn new_session_spec(&mut self, os: &str, env_shell: Option<&str>) -> SessionSpec {
+    pub fn new_session_spec(
+        &mut self,
+        os: &str,
+        env_shell: Option<&str>,
+        home: Option<&str>,
+    ) -> SessionSpec {
         let shell = menel_workspace::default_shell_for(os, env_shell);
         let (kind, program, args) = menel_workspace::resolve_shell(&shell, os);
-        let name = format!("shell-{}", self.next_shell);
-        self.next_shell += 1;
+        let name = (1u32..)
+            .map(|n| format!("shell-{n}"))
+            .find(|n| self.sessions.values().all(|s| s.info.name != *n))
+            .unwrap_or_default();
         self.pending_focus = Some(name.clone());
+        // A new session starts in the user's home, not wherever the app happens to have been
+        // started from. Launched from a WSL directory, that would be a UNC path, which Windows
+        // cannot use as a working directory: PowerShell falls back to showing
+        // `Microsoft.PowerShell.Core\FileSystem::\\wsl.localhost\…` and every command in it goes
+        // over the WSL bridge. A WSL session keeps `None`, the guest starts in its own home.
+        let cwd = match kind {
+            SessionKind::Native => home.filter(|h| !h.is_empty()).map(str::to_owned),
+            SessionKind::Wsl { .. } => None,
+        };
         SessionSpec {
             name,
             kind,
             program,
             args,
-            cwd: None,
+            cwd,
             env: Vec::new(),
             size: NEW_SESSION_SIZE,
         }
     }
 
-    /// Message that kills the focused session.
-    pub fn kill_focused(&self) -> Option<ClientMsg> {
-        self.focused.map(|session| ClientMsg::Kill { session })
+    /// Whether the focused session is still running, so closing it destroys work and needs the
+    /// confirmation press.
+    pub fn focused_is_active(&self) -> bool {
+        self.focused
+            .and_then(|id| self.sessions.get(&id))
+            .is_some_and(|s| is_active(s.info.state))
+    }
+
+    /// Message that closes the focused session: `Kill` while it runs, `Forget` once it has
+    /// finished, which removes it from the host and from this list.
+    pub fn close_focused(&self) -> Option<ClientMsg> {
+        let session = self.focused?;
+        if self.focused_is_active() {
+            Some(ClientMsg::Kill { session })
+        } else {
+            Some(ClientMsg::Forget { session })
+        }
     }
 
     /// Display name of the focused session.
@@ -682,11 +730,7 @@ impl State {
         let found = self
             .sessions
             .values()
-            .filter(|s| {
-                s.info.name == target
-                    && (!from_list
-                        || matches!(s.info.state, SessionState::Booting | SessionState::Running))
-            })
+            .filter(|s| s.info.name == target && (!from_list || is_active(s.info.state)))
             .map(|s| s.info.id)
             .min();
         if let Some(id) = found {
@@ -930,6 +974,11 @@ impl State {
         let panes = panes
             .into_iter()
             .map(|(id, title, dot, status)| {
+                let note = self
+                    .sessions
+                    .get(&id)
+                    .map(|s| pane_note(s.info.state))
+                    .unwrap_or_default();
                 let grid = self.sessions.get_mut(&id).and_then(|s| {
                     if let Some(e) = s.engine.as_mut()
                         && (e.take_dirty() || s.cache.is_none())
@@ -950,6 +999,7 @@ impl State {
                     dot,
                     status,
                     grid,
+                    note,
                     focused: focused == Some(id),
                 }
             })
@@ -1197,7 +1247,7 @@ mod tests {
         let mut st = with_sessions(1);
         st.apply(HostMsg::SessionCreated(info(2, "other")));
         assert_eq!(st.focused, Some(sid(1)));
-        let spec = st.new_session_spec("linux", Some("/bin/zsh"));
+        let spec = st.new_session_spec("linux", Some("/bin/zsh"), None);
         assert_eq!(spec.name, "shell-1");
         assert_eq!(spec.program, "/bin/zsh");
         assert_eq!(
@@ -1209,7 +1259,7 @@ mod tests {
         );
         st.apply(HostMsg::SessionCreated(info(3, "shell-1")));
         assert_eq!(st.focused, Some(sid(3)));
-        assert_eq!(st.new_session_spec("linux", None).name, "shell-2");
+        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-2");
     }
 
     #[test]
@@ -1443,7 +1493,106 @@ mod tests {
         assert_eq!(st.layout, LayoutMode::Grid);
         st.toggle_right_panel();
         assert!(!st.show_right_panel);
-        assert_eq!(st.kill_focused(), Some(ClientMsg::Kill { session: sid(1) }));
+        assert_eq!(
+            st.close_focused(),
+            Some(ClientMsg::Kill { session: sid(1) })
+        );
+    }
+
+    fn set_state(st: &mut State, id: u64, state: SessionState) {
+        st.apply(HostMsg::SessionState {
+            session: sid(id),
+            state,
+        });
+    }
+
+    #[test]
+    fn pane_note_says_what_happened_to_the_session() {
+        let rm = "Ctrl+Shift+W removes it";
+        let cases = [
+            (SessionState::Booting, "Attaching…".to_string()),
+            (SessionState::Running, "Attaching…".to_string()),
+            (
+                SessionState::Exited(Some(3)),
+                format!("Session ended (exit code 3) · {rm}"),
+            ),
+            (SessionState::Exited(None), format!("Session ended · {rm}")),
+            (SessionState::Killed, format!("Session killed · {rm}")),
+            (
+                SessionState::Lost,
+                format!("Lost when the host restarted; its screen is gone · {rm}"),
+            ),
+        ];
+        for (state, note) in cases {
+            let mut st = with_sessions(1);
+            set_state(&mut st, 1, state);
+            let vm = st.view_model(Instant::now());
+            assert_eq!(vm.panes[0].note, note, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn close_focused_kills_running_and_forgets_finished() {
+        let cases = [
+            (SessionState::Booting, true),
+            (SessionState::Running, true),
+            (SessionState::Exited(Some(0)), false),
+            (SessionState::Exited(None), false),
+            (SessionState::Killed, false),
+            (SessionState::Lost, false),
+        ];
+        for (state, active) in cases {
+            let mut st = with_sessions(1);
+            set_state(&mut st, 1, state);
+            assert_eq!(st.focused_is_active(), active, "{state:?}");
+            let want = if active {
+                ClientMsg::Kill { session: sid(1) }
+            } else {
+                ClientMsg::Forget { session: sid(1) }
+            };
+            assert_eq!(st.close_focused(), Some(want), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn close_focused_is_none_without_focus() {
+        let st = State::new();
+        assert!(!st.focused_is_active());
+        assert_eq!(st.close_focused(), None);
+    }
+
+    #[test]
+    fn new_sessions_take_the_lowest_free_shell_name() {
+        let mut st = State::new();
+        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-1");
+        st.apply(HostMsg::SessionCreated(info(1, "shell-1")));
+        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-2");
+        st.apply(HostMsg::SessionCreated(info(2, "shell-2")));
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-1");
+        assert_eq!(st.pending_focus.as_deref(), Some("shell-1"));
+    }
+
+    #[test]
+    fn workspace_session_names_do_not_block_plain_shell_names() {
+        let mut st = State::new();
+        st.apply(HostMsg::SessionCreated(info(1, "ws/shell-1")));
+        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-1");
+    }
+
+    #[test]
+    fn a_new_native_session_starts_in_the_user_home() {
+        let mut st = State::new();
+        let spec = st.new_session_spec("windows", None, Some(r"C:\Users\dev"));
+        assert_eq!(spec.kind, SessionKind::Native);
+        assert_eq!(spec.cwd.as_deref(), Some(r"C:\Users\dev"));
+        // Without a home there is nothing better than what the app inherited.
+        assert_eq!(st.new_session_spec("windows", None, None).cwd, None);
+        assert_eq!(st.new_session_spec("windows", None, Some("")).cwd, None);
+        // A WSL session starts in the guest's own home, not in a Windows path.
+        let wsl = st.new_session_spec("linux", Some("wsl"), Some(r"C:\Users\dev"));
+        assert!(matches!(wsl.kind, SessionKind::Wsl { .. }));
+        assert_eq!(wsl.cwd, None);
     }
 
     #[test]

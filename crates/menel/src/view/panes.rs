@@ -51,13 +51,19 @@ pub(crate) fn draw(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, font_px: f32)
                 h: o.h - hh,
                 ..o
             };
-            c.text_centred(
-                body.x,
-                body.w,
-                body.y + body.h / 2.0,
-                "Attaching…",
-                Style::ui(SILVER, 12.0),
-            );
+            // A note is either one line, or what happened plus a hint, joined by " · ". On its
+            // own line the hint survives a narrow grid pane, where one long line is ellipsized
+            // exactly where it stops being useful.
+            let (head, hint) = match p.note.split_once(" · ") {
+                Some((a, b)) => (a, Some(b)),
+                None => (p.note.as_str(), None),
+            };
+            let step = c.px(16.0);
+            let cy = body.y + body.h / 2.0 - if hint.is_some() { step / 2.0 } else { 0.0 };
+            c.text_centred(body.x, body.w, cy, head, Style::ui(SILVER, 12.0));
+            if let Some(h) = hint {
+                c.text_centred(body.x, body.w, cy + step, h, Style::ui(SILVER, 11.0));
+            }
         }
     }
     c.outline(o, if p.focused { CYAN } else { NEBULA_2 });
