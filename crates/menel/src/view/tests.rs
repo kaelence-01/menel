@@ -59,6 +59,7 @@ fn pane(id: u64, focused: bool) -> PaneView {
         dot: Dot::Shell,
         status: "running".into(),
         grid: (id != 3).then(grid),
+        note: "Attaching…".into(),
         focused,
     }
 }
@@ -404,4 +405,22 @@ fn panel_at_routes_points_to_panels() {
     assert_eq!(at(W / 2.0, 300.0, true), None);
     assert_eq!(at(W - 100.0, 100.0, false), None);
     assert_eq!(at(100.0, 10.0, true), None);
+}
+
+#[test]
+fn pane_without_a_grid_draws_its_note() {
+    let drawn = |note: &str| {
+        let mut vm = sample();
+        let mut p = pane(3, true);
+        p.note = note.into();
+        vm.panes = vec![p];
+        let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
+        frame.texts.into_iter().map(|t| t.text).collect::<Vec<_>>()
+    };
+    let has = |v: &[String], s: &str| v.iter().any(|t| t == s);
+    assert!(has(&drawn("Attaching…"), "Attaching…"));
+    // A note with a hint goes on two lines, so a narrow pane cannot ellipsize the hint away.
+    let v = drawn("Lost when the host restarted; its screen is gone · Ctrl+Shift+W removes it");
+    assert!(has(&v, "Lost when the host restarted; its screen is gone"));
+    assert!(has(&v, "Ctrl+Shift+W removes it"));
 }

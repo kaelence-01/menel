@@ -161,10 +161,14 @@ dev-install: dev-build ## Build and install menel.exe, menel-host.exe, menel-cli
 		if [ "$$sum" = "$$(cat $(WIN_STAGE)/$$b.installed 2>/dev/null)" ] && [ -s "$$dir/$$b.exe" ]; then \
 			kept=$$((kept + 1)); continue; \
 		fi; \
+		[ -n "$$copied" ] || echo "copying to Windows through /mnt/c, where an antivirus scans every .exe: minutes, not seconds"; \
+		echo "  $$b.exe ($$(( $$(stat -c %s $(WIN_STAGE)/$$b.exe) / 1048576 )) MB) ..."; \
+		t0=$$(date +%s); \
 		cp $(WIN_STAGE)/$$b.exe "$$dir/$$b.exe" 2>/dev/null || { \
 			echo "cannot replace $$dir/$$b.exe: it is running."; \
 			echo "stop it with \"$$dir/menel-cli.exe\" shutdown, or use \`make run\`, which does that for you"; \
 			exit 1; }; \
+		echo "  $$b.exe done in $$(( $$(date +%s) - t0 ))s"; \
 		printf '%s' "$$sum" >$(WIN_STAGE)/$$b.installed; \
 		copied="$$copied $$b.exe"; \
 	done; \
@@ -189,7 +193,7 @@ run: ## Install and open the app; trace=1 also records agent traces (docs/guide/
 		echo "traces (with text tails) -> $$lad\\menel\\traces"; \
 		echo "label a session: \"$$dir/menel-cli.exe\" agents mark waiting --session <id>"; \
 	fi; \
-	setsid "$$dir/menel.exe" >/dev/null 2>&1 & \
+	cd "$$dir" && setsid "$$dir/menel.exe" >/dev/null 2>&1 & \
 	echo "menel is starting"
 
 ##@ Change log

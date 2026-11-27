@@ -380,8 +380,13 @@ impl App {
             Shortcut::KillFocused => {
                 if let Some(id) = self.state.focused {
                     let name = self.state.focused_name().unwrap_or_default();
-                    if self.kill.press(id, Instant::now()) {
-                        let msgs: Vec<_> = self.state.kill_focused().into_iter().collect();
+                    if !self.state.focused_is_active() {
+                        // Nothing can be lost: remove the finished session straight away.
+                        let msgs: Vec<_> = self.state.close_focused().into_iter().collect();
+                        self.send(msgs);
+                        self.banner(format!("Removed {name}"));
+                    } else if self.kill.press(id, Instant::now()) {
+                        let msgs: Vec<_> = self.state.close_focused().into_iter().collect();
                         self.send(msgs);
                         self.banner(format!("Killing {name}"));
                     } else {
@@ -435,9 +440,12 @@ impl App {
 
     fn spawn_session(&mut self) {
         let shell = std::env::var("SHELL").ok();
-        let spec = self
-            .state
-            .new_session_spec(std::env::consts::OS, shell.as_deref());
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .ok();
+        let spec =
+            self.state
+                .new_session_spec(std::env::consts::OS, shell.as_deref(), home.as_deref());
         self.send(vec![ClientMsg::Spawn(spec)]);
     }
 
