@@ -16,31 +16,37 @@ rustup target add x86_64-apple-darwin            # only for `make check-targets`
 `make dev-install` checks the first two and says what is missing. Run `rustup` from the
 repository so it applies to the toolchain pinned in `rust-toolchain.toml`.
 
-## Install or update
+## Install and run
 
-From the repository, inside WSL:
+One command, from the repository inside WSL:
 
 ```bash
-make dev-install
+make run              # build, install and open the app
+make run trace=1      # the same, recording agent traces (docs/guide/calibration.md)
 ```
 
-It builds release binaries and installs:
+`make run` stops the running host (which ends its sessions, the only way to replace a locked
+`menel-host.exe`), installs, and opens the window. `make dev-install` does the same without
+stopping anything and without opening the app; it fails with the shutdown command if the host
+holds a binary.
+
+What gets installed:
 
 - `menel.exe`, `menel-host.exe` and `menel-cli.exe` into `%LOCALAPPDATA%\menel\bin`;
 - `menel-guest` into `~/.local/share/menel/bin/` inside this distro. The host starts it there
   for WSL sessions (ADR-0002).
 
-A running host locks `menel-host.exe`. To update, stop it first with
-`menel-cli.exe shutdown`. That ends every session.
-
-Copying the `.exe` files to Windows goes through `/mnt/c` and an antivirus may scan them as
-they are written: it can take several minutes. Wait for the `installed:` line.
+The copy goes through `/mnt/c`, where an antivirus scans every `.exe` as it is written, so it
+takes minutes. The binaries are stripped of symbols first (a third off the size) and only the
+ones whose bytes changed are copied; the `installed:` line says how many were kept. A panic in
+an installed binary therefore has no function names: debug it with the unstripped build under
+`target/x86_64-pc-windows-gnu/release/`.
 
 ## Start
 
-- **The app:** run `menel.exe`. Pin it to the taskbar. If no host is running, the app starts one,
-  and the host keeps running after the window closes. Closing the window never ends sessions:
-  open the app again and they are still there.
+- **The app:** `make run`, or `menel.exe` from Windows (pin it to the taskbar). If no host is
+  running, the app starts one, and the host keeps running after the window closes. Closing the
+  window never ends sessions: open the app again and they are still there.
 - **A workspace:** `menel.exe --workspace <dir>` opens the app and starts the sessions that
   `<dir>/menel.toml` declares. Sessions that are already running are left alone. From a shell,
   `menel-cli.exe up <dir>` does the same without opening a window.
@@ -48,6 +54,8 @@ they are written: it can take several minutes. Wait for the `installed:` line.
   `menel-cli.exe ls` and `menel-cli.exe agents` show what the host sees. `menel.exe` is a
   window application: its text output (`--help`, `--version`, `--selftest`, argument errors)
   appears in the terminal that started it, after the prompt has already returned.
+- **From PowerShell**, put the binaries on the path first:
+  `$env:Path = "$env:LOCALAPPDATA\menel\bin;$env:Path"`.
 
 ## `menel.toml`
 
