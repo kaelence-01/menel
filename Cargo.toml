@@ -3,7 +3,8 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.0"
+# The release tag is `v` plus this; the release workflow refuses a tag that disagrees.
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false

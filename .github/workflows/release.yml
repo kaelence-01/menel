@@ -1,0 +1,85 @@
+name: Release
+
+# Publishes the GitHub Release for a `vX.Y.Z` tag (ADR-0008). Everything is built on Linux,
+# cross-compiling the Windows binaries with MinGW, which is the same way `make dev-install`
+# builds them locally. The Linux `menel-guest` ships in the same archive as the host: their IPC
+# protocol is version-checked, so they must not drift apart.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and publish
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  WIN_TARGET: x86_64-pc-windows-gnu
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install the MinGW toolchain
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64 zip
+
+      - name: Check the tag against the crate version
+        run: |
+          set -e
+          tag="${{ inputs.tag || github.ref_name }}"
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [ "$tag" != "v$version" ]; then
+            echo "tag $tag does not match the workspace version $version (expected v$version)"
+            exit 1
+          fi
+          echo "TAG=$tag" >>"$GITHUB_ENV"
+          echo "PKG=menel-$tag-windows-x64" >>"$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          cargo build --release -p menel-guest
+          cargo build --release -p menel -p menel-host -p menel-cli --target "$WIN_TARGET"
+
+      - name: Pack
+        run: |
+          set -e
+          out="dist/$PKG"
+          mkdir -p "$out"
+          for b in menel menel-host menel-cli; do
+            cp "target/$WIN_TARGET/release/$b.exe" "$out/"
+            x86_64-w64-mingw32-strip "$out/$b.exe"
+          done
+          cp target/release/menel-guest "$out/"
+          strip "$out/menel-guest"
+          cp docs/guide/install.md "$out/README.md"
+          (cd "$out" && sha256sum menel.exe menel-host.exe menel-cli.exe menel-guest README.md >SHA256SUMS)
+          (cd dist && zip -qr "$PKG.zip" "$PKG")
+          ls -l "dist/$PKG.zip"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          notes="docs/devlog/releases/$TAG.md"
+          if [ -f "$notes" ]; then
+            gh release create "$TAG" --title "$TAG" --notes-file "$notes" "dist/$PKG.zip"
+          else
+            echo "no devlog release card at $notes; using generated notes"
+            gh release create "$TAG" --title "$TAG" --generate-notes "dist/$PKG.zip"
+          fi
