@@ -12,7 +12,7 @@ TARGETS := x86_64-pc-windows-gnu x86_64-unknown-linux-gnu x86_64-apple-darwin
 DEVLOG_VERIFY := .claude/skills/devlog/scripts/verify.sh
 
 .PHONY: help sync start check push pr merge finish push-pr push-pr-merge merge-finish ship prune \
-	fmt fmt-check lint test check-targets portability devlog ci dev-install dev-install-check
+	fmt fmt-check lint test check-targets portability devlog ci dev-install dev-install-check dev-build run
 
 ##@ Git (develop is the integration branch; main only receives develop)
 
@@ -107,31 +107,90 @@ ci: fmt-check lint test portability check-targets ## Everything CI runs, plus cr
 
 WIN_TARGET := x86_64-pc-windows-gnu
 GUEST_DIR  := $(HOME)/.local/share/menel/bin
+WIN_BINS   := menel menel-host menel-cli
+WIN_CACHE  := target/.localappdata
+WIN_STAGE  := target/win-install
+WIN_STRIP  := x86_64-w64-mingw32-strip
+
+# Shell snippet: sets `lad` to the Windows %LOCALAPPDATA% and `dir` to its menel\bin as a WSL
+# path. Asking cmd.exe takes seconds on a loaded machine, so the answer is cached under target/.
+define win_bin_dir
+lad=$$(cat $(WIN_CACHE) 2>/dev/null); \
+[ -n "$$lad" ] && [ -d "$$(wslpath "$$lad" 2>/dev/null)" ] || { \
+	lad=$$(cmd.exe /d /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r'); \
+	[ -n "$$lad" ] || { echo "cannot find %LOCALAPPDATA% (is this WSL with Windows interop?)"; exit 1; }; \
+	mkdir -p target && printf '%s' "$$lad" >$(WIN_CACHE); \
+}; \
+dir="$$(wslpath "$$lad")/menel/bin"
+endef
 
 dev-install-check: ## Check the tools dev-install needs (MinGW-w64, Windows Rust target)
 	@missing=0; \
-	for t in x86_64-w64-mingw32-gcc x86_64-w64-mingw32-dlltool; do \
+	for t in x86_64-w64-mingw32-gcc x86_64-w64-mingw32-dlltool $(WIN_STRIP); do \
 		command -v $$t >/dev/null 2>&1 || { echo "missing $$t: sudo apt install mingw-w64"; missing=1; }; \
 	done; \
 	rustup target list --installed 2>/dev/null | grep -qx '$(WIN_TARGET)' || { \
 		echo "missing Rust target $(WIN_TARGET): rustup target add $(WIN_TARGET)"; missing=1; }; \
 	[ $$missing = 0 ] || { echo "see docs/guide/alpha.md (Requirements)"; exit 1; }
 
-dev-install: dev-install-check ## Build release binaries; install menel.exe, menel-host.exe, menel-cli.exe and the WSL guest
+# Copying through /mnt/c is the slow part of the loop (an antivirus scans every .exe), so the
+# binaries are stripped into $(WIN_STAGE) first (a third off the size) and only the ones whose
+# bytes changed are copied. "Changed" is decided from a checksum of the *build output* against
+# the one recorded when it was installed: comparing the installed files themselves would read
+# every byte back over /mnt/c, which is as slow as writing them, and `strip` is not
+# deterministic (two runs over the same input differ), so its output cannot be compared either.
+# Stripping here instead of in a cargo profile keeps one build tree,
+# shared with the bench scripts; a panic in an installed binary has no function names, so debug
+# it with the unstripped one under target/$(WIN_TARGET)/release/.
+dev-build: dev-install-check ## Build the binaries and strip the Windows ones, without installing
 	cargo build --release -p menel-guest
 	cargo build --release -p menel -p menel-host -p menel-cli --target $(WIN_TARGET)
+	@set -e; mkdir -p $(WIN_STAGE); \
+	for b in $(WIN_BINS); do \
+		cp target/$(WIN_TARGET)/release/$$b.exe $(WIN_STAGE)/$$b.exe; \
+		$(WIN_STRIP) $(WIN_STAGE)/$$b.exe; \
+	done
+
+dev-install: dev-build ## Build and install menel.exe, menel-host.exe, menel-cli.exe and the WSL guest
 	install -D -m 755 target/release/menel-guest $(GUEST_DIR)/menel-guest
 	@set -e; \
-	lad=$$(cmd.exe /d /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r'); \
-	[ -n "$$lad" ] || { echo "cannot find %LOCALAPPDATA% (is this WSL with Windows interop?)"; exit 1; }; \
-	dir="$$(wslpath "$$lad")/menel/bin"; mkdir -p "$$dir"; \
-	for b in menel menel-host menel-cli; do \
-		cp target/$(WIN_TARGET)/release/$$b.exe "$$dir/$$b.exe" 2>/dev/null || { \
-			echo "cannot replace $$dir/$$b.exe: it is running. Stop it first: \"$$dir/menel-cli.exe\" shutdown"; exit 1; }; \
+	$(win_bin_dir); mkdir -p "$$dir"; \
+	copied=""; kept=0; \
+	for b in $(WIN_BINS); do \
+		sum=$$(sha256sum target/$(WIN_TARGET)/release/$$b.exe | cut -d' ' -f1); \
+		if [ "$$sum" = "$$(cat $(WIN_STAGE)/$$b.installed 2>/dev/null)" ] && [ -s "$$dir/$$b.exe" ]; then \
+			kept=$$((kept + 1)); continue; \
+		fi; \
+		cp $(WIN_STAGE)/$$b.exe "$$dir/$$b.exe" 2>/dev/null || { \
+			echo "cannot replace $$dir/$$b.exe: it is running."; \
+			echo "stop it with \"$$dir/menel-cli.exe\" shutdown, or use \`make run\`, which does that for you"; \
+			exit 1; }; \
+		printf '%s' "$$sum" >$(WIN_STAGE)/$$b.installed; \
+		copied="$$copied $$b.exe"; \
 	done; \
 	echo "installed: guest -> $(GUEST_DIR)/menel-guest"; \
-	echo "           Windows -> $$lad\\menel\\bin (menel.exe, menel-host.exe, menel-cli.exe)"; \
-	echo "start: \"$$dir/menel.exe\"   restore a workspace: \"$$dir/menel-cli.exe\" up <dir>"
+	echo "           Windows -> $$lad\\menel\\bin: copied$${copied:- nothing}, $$kept unchanged"; \
+	echo "start: make run   restore a workspace: \"$$dir/menel-cli.exe\" up <dir>"
+
+run: ## Install and open the app; trace=1 also records agent traces (docs/guide/calibration.md)
+	@$(MAKE) --no-print-directory dev-build
+	@set -e; \
+	$(win_bin_dir); \
+	if [ -x "$$dir/menel-cli.exe" ] && "$$dir/menel-cli.exe" shutdown >/dev/null 2>&1; then \
+		echo "stopped the running host; its sessions ended"; \
+	fi
+	@$(MAKE) --no-print-directory dev-install
+	@set -e; \
+	$(win_bin_dir); \
+	if [ -n "$(trace)" ]; then \
+		mkdir -p "$$(wslpath "$$lad")/menel/traces"; \
+		export MENEL_AGENT_TRACE="$$lad\\menel\\traces" MENEL_AGENT_TRACE_TEXT=1; \
+		export WSLENV="$${WSLENV:+$$WSLENV:}MENEL_AGENT_TRACE:MENEL_AGENT_TRACE_TEXT"; \
+		echo "traces (with text tails) -> $$lad\\menel\\traces"; \
+		echo "label a session: \"$$dir/menel-cli.exe\" agents mark waiting --session <id>"; \
+	fi; \
+	setsid "$$dir/menel.exe" >/dev/null 2>&1 & \
+	echo "menel is starting"
 
 ##@ Change log
 

@@ -28,13 +28,22 @@ times per second.
 
 ## 1. Start a traced host
 
-Tracing is read from the environment of `menel-host` when it starts. The host keeps running in
-the background, so set the variables in a PowerShell window and start the host from there:
+From the repository inside WSL:
+
+```bash
+make run trace=1
+```
+
+That stops the running host (ending its sessions), installs the current build and opens the app
+with `MENEL_AGENT_TRACE` set to `%LOCALAPPDATA%\menel\traces` and `MENEL_AGENT_TRACE_TEXT=1`
+(visible-text tails, needed to find prompt hints). The host the app starts inherits both.
+
+By hand instead, from a PowerShell window you keep open:
 
 ```powershell
 menel-cli.exe shutdown                     # ends every session of the running host
 $env:MENEL_AGENT_TRACE = "$env:LOCALAPPDATA\menel\traces"
-$env:MENEL_AGENT_TRACE_TEXT = "1"          # optional: visible-text tails, needed to find prompt hints
+$env:MENEL_AGENT_TRACE_TEXT = "1"
 menel-cli.exe start-host
 menel.exe                                  # the app connects to the traced host
 ```
@@ -42,10 +51,10 @@ menel.exe                                  # the app connects to the traced host
 The host prints `writing agent traces to …` on start and writes one file per session,
 `s<session>-<ms>.jsonl`. A session's file starts at its first process-tree observation, about a
 second after it starts. To stop tracing, run `menel-cli.exe shutdown` and start the host without
-the variables.
+the variables (`make run` does exactly that).
 
-Keep this PowerShell window open: it is where you type the marks, and `menel-cli` needs
-`MENEL_AGENT_TRACE` to know where marks go.
+The marks of section 2 need `MENEL_AGENT_TRACE` in **their own** shell, so they know where to
+write. In a PowerShell window, set it as above before the first mark.
 
 ## 2. Label what is really happening
 
