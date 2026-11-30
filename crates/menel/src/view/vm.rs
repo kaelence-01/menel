@@ -152,6 +152,30 @@ pub struct ViewModel {
     pub sidebar_scroll: usize,
     /// Index of the first attention card shown.
     pub attention_scroll: usize,
+    /// The command palette, drawn over everything else while it is open.
+    pub palette: Option<PaletteView>,
+}
+
+/// The command palette overlay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaletteView {
+    /// Label before the input: `"Commands"`, or `"Folder"` while asking for a path.
+    pub prompt: String,
+    pub query: String,
+    /// Shown greyed in the input while `query` is empty.
+    pub placeholder: String,
+    /// The items that match `query`, in order. `Hit::PaletteItem` indexes this list.
+    pub items: Vec<PaletteItem>,
+    /// Highlighted item; `None` when `items` is empty.
+    pub selected: Option<usize>,
+}
+
+/// One line of the palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteItem {
+    pub label: String,
+    /// Right-aligned and greyed: the shortcut (`"Ctrl+Shift+T"`) or a detail. May be empty.
+    pub hint: String,
 }
 
 /// What a click on a region does.
@@ -171,6 +195,10 @@ pub enum Hit {
     AttentionOpen(AttentionId),
     /// Acknowledge the item without opening it.
     AttentionDismiss(AttentionId),
+    /// Run the palette item at this index of `PaletteView::items`.
+    PaletteItem(usize),
+    /// A click outside the palette box: close the palette.
+    PaletteDismiss,
 }
 
 /// A clickable area of the last frame.

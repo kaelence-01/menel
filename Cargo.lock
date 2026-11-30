@@ -1077,6 +1077,8 @@ dependencies = [
  "menel-proc",
  "menel-render",
  "menel-workspace",
+ "serde",
+ "toml",
  "winit",
 ]
 

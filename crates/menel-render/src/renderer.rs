@@ -101,6 +101,13 @@ impl Renderer {
         self.engine.measure(text, size, role, bold)
     }
 
+    /// Sets the monospace family by name (ASCII case-insensitive); `None` restores the built-in
+    /// preference. Returns `false` when `family` is not installed, in which case the built-in
+    /// preference is used. Cell sizes and shaped text are dropped, so re-query `cell_size`.
+    pub fn set_mono_family(&mut self, family: Option<&str>) -> bool {
+        self.engine.set_mono_family(family)
+    }
+
     /// Draws a frame and presents it. A lost or outdated surface is reconfigured and the frame
     /// skipped (`Ok`); a timeout or occluded window also skips quietly.
     pub fn render(&mut self, frame: &Frame) -> Result<(), RenderError> {

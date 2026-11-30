@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -135,6 +136,36 @@ impl Default for State {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Native working directory as typed: `~` is the user's home and a relative path is relative to
+/// it, when the home is known. Strings, not `Path`, so Windows paths behave the same on any host.
+fn native_cwd(cwd: &str, home: Option<&str>) -> String {
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
+        return cwd.to_owned();
+    };
+    let join = |rest: &str| {
+        let sep = if home.contains('\\') { '\\' } else { '/' };
+        format!("{}{sep}{rest}", home.trim_end_matches(['/', '\\']))
+    };
+    if cwd == "~" {
+        return home.to_owned();
+    }
+    if let Some(rest) = cwd.strip_prefix("~/").or_else(|| cwd.strip_prefix("~\\")) {
+        return join(rest);
+    }
+    if is_relative_path(cwd) {
+        join(cwd)
+    } else {
+        cwd.to_owned()
+    }
+}
+
+/// A folder that is relative: not absolute, not `~`, not a Windows drive or UNC path.
+fn is_relative_path(cwd: &str) -> bool {
+    let b = cwd.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    !(cwd.starts_with(['/', '~', '\\']) || drive)
 }
 
 /// New offset after moving `delta` items towards the top, clamped to `0 ..= len - 1`, and whether
@@ -649,29 +680,49 @@ impl State {
             .map(|i| i.id)
     }
 
-    /// Spec of a new shell session (the user's default shell); the next created session with
-    /// that name takes focus.
+    /// Spec of a new session running `shell` (a `menel.toml` shell value); the next created
+    /// session with that name takes focus. `name` is wanted: a taken one gets `-2`, `-3`, ...
+    /// `cwd` is as typed by the user; `home` is the user's home on this machine.
     pub fn new_session_spec(
         &mut self,
         os: &str,
-        env_shell: Option<&str>,
+        shell: &str,
+        cwd: Option<&str>,
+        name: Option<&str>,
         home: Option<&str>,
     ) -> SessionSpec {
-        let shell = menel_workspace::default_shell_for(os, env_shell);
-        let (kind, program, args) = menel_workspace::resolve_shell(&shell, os);
-        let name = (1u32..)
-            .map(|n| format!("shell-{n}"))
-            .find(|n| self.sessions.values().all(|s| s.info.name != *n))
-            .unwrap_or_default();
+        let (kind, program, args) = menel_workspace::resolve_shell(shell, os);
+        let free = |n: &String| self.sessions.values().all(|s| s.info.name != *n);
+        let name = match name {
+            Some(n) => std::iter::once(n.to_owned())
+                .chain((2u32..).map(|i| format!("{n}-{i}")))
+                .find(free)
+                .unwrap_or_default(),
+            None => (1u32..)
+                .map(|n| format!("shell-{n}"))
+                .find(free)
+                .unwrap_or_default(),
+        };
         self.pending_focus = Some(name.clone());
-        // A new session starts in the user's home, not wherever the app happens to have been
-        // started from. Launched from a WSL directory, that would be a UNC path, which Windows
-        // cannot use as a working directory: PowerShell falls back to showing
-        // `Microsoft.PowerShell.Core\FileSystem::\\wsl.localhost\…` and every command in it goes
-        // over the WSL bridge. A WSL session keeps `None`, the guest starts in its own home.
-        let cwd = match kind {
-            SessionKind::Native => home.filter(|h| !h.is_empty()).map(str::to_owned),
-            SessionKind::Wsl { .. } => None,
+        let cwd = cwd.map(str::trim).filter(|c| !c.is_empty());
+        let cwd = match (&kind, cwd) {
+            // A new session starts in the user's home, not wherever the app happens to have been
+            // started from. Launched from a WSL directory, that would be a UNC path, which
+            // Windows cannot use as a working directory: PowerShell falls back to showing
+            // `Microsoft.PowerShell.Core\FileSystem::\\wsl.localhost\…` and every command in it
+            // goes over the WSL bridge. A WSL session keeps `None`, the guest starts in its own
+            // home.
+            (SessionKind::Native, None) => home.filter(|h| !h.is_empty()).map(str::to_owned),
+            (SessionKind::Wsl { .. }, None) => None,
+            (SessionKind::Native, Some(c)) => Some(native_cwd(c, home)),
+            (SessionKind::Wsl { .. }, Some(c)) => {
+                let c = if is_relative_path(c) {
+                    format!("~/{c}")
+                } else {
+                    c.to_owned()
+                };
+                menel_workspace::resolve_cwd(Path::new("/"), Some(&c), &kind)
+            }
         };
         SessionSpec {
             name,
@@ -1061,6 +1112,8 @@ impl State {
             show_right_panel: self.show_right_panel,
             sidebar_scroll: self.sidebar_scroll,
             attention_scroll: self.attention_scroll,
+            // The palette belongs to the app, which fills this in before drawing.
+            palette: None,
         }
     }
 
@@ -1247,7 +1300,7 @@ mod tests {
         let mut st = with_sessions(1);
         st.apply(HostMsg::SessionCreated(info(2, "other")));
         assert_eq!(st.focused, Some(sid(1)));
-        let spec = st.new_session_spec("linux", Some("/bin/zsh"), None);
+        let spec = st.new_session_spec("linux", "/bin/zsh", None, None, None);
         assert_eq!(spec.name, "shell-1");
         assert_eq!(spec.program, "/bin/zsh");
         assert_eq!(
@@ -1259,7 +1312,10 @@ mod tests {
         );
         st.apply(HostMsg::SessionCreated(info(3, "shell-1")));
         assert_eq!(st.focused, Some(sid(3)));
-        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-2");
+        assert_eq!(
+            st.new_session_spec("linux", "sh", None, None, None).name,
+            "shell-2"
+        );
     }
 
     #[test]
@@ -1564,12 +1620,21 @@ mod tests {
     #[test]
     fn new_sessions_take_the_lowest_free_shell_name() {
         let mut st = State::new();
-        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-1");
+        assert_eq!(
+            st.new_session_spec("linux", "sh", None, None, None).name,
+            "shell-1"
+        );
         st.apply(HostMsg::SessionCreated(info(1, "shell-1")));
-        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-2");
+        assert_eq!(
+            st.new_session_spec("linux", "sh", None, None, None).name,
+            "shell-2"
+        );
         st.apply(HostMsg::SessionCreated(info(2, "shell-2")));
         st.apply(HostMsg::SessionRemoved { session: sid(1) });
-        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-1");
+        assert_eq!(
+            st.new_session_spec("linux", "sh", None, None, None).name,
+            "shell-1"
+        );
         assert_eq!(st.pending_focus.as_deref(), Some("shell-1"));
     }
 
@@ -1577,22 +1642,87 @@ mod tests {
     fn workspace_session_names_do_not_block_plain_shell_names() {
         let mut st = State::new();
         st.apply(HostMsg::SessionCreated(info(1, "ws/shell-1")));
-        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-1");
+        assert_eq!(
+            st.new_session_spec("linux", "sh", None, None, None).name,
+            "shell-1"
+        );
     }
 
     #[test]
     fn a_new_native_session_starts_in_the_user_home() {
         let mut st = State::new();
-        let spec = st.new_session_spec("windows", None, Some(r"C:\Users\dev"));
+        let spec = st.new_session_spec("windows", "powershell", None, None, Some(r"C:\Users\dev"));
         assert_eq!(spec.kind, SessionKind::Native);
         assert_eq!(spec.cwd.as_deref(), Some(r"C:\Users\dev"));
         // Without a home there is nothing better than what the app inherited.
-        assert_eq!(st.new_session_spec("windows", None, None).cwd, None);
-        assert_eq!(st.new_session_spec("windows", None, Some("")).cwd, None);
+        assert_eq!(
+            st.new_session_spec("windows", "powershell", None, None, None)
+                .cwd,
+            None
+        );
+        assert_eq!(
+            st.new_session_spec("windows", "powershell", None, None, Some(""))
+                .cwd,
+            None
+        );
         // A WSL session starts in the guest's own home, not in a Windows path.
-        let wsl = st.new_session_spec("linux", Some("wsl"), Some(r"C:\Users\dev"));
+        let wsl = st.new_session_spec("linux", "wsl", None, None, Some(r"C:\Users\dev"));
         assert!(matches!(wsl.kind, SessionKind::Wsl { .. }));
         assert_eq!(wsl.cwd, None);
+        // A blank folder is the same as none.
+        let blank = st.new_session_spec("windows", "powershell", Some("  "), None, Some("C:\\h"));
+        assert_eq!(blank.cwd.as_deref(), Some("C:\\h"));
+    }
+
+    #[test]
+    fn a_wanted_name_gets_a_numeric_suffix_when_taken() {
+        let mut st = State::new();
+        let name = |st: &mut State| {
+            st.new_session_spec("linux", "sh", None, Some("api"), None)
+                .name
+        };
+        assert_eq!(name(&mut st), "api");
+        st.apply(HostMsg::SessionCreated(info(1, "api")));
+        assert_eq!(name(&mut st), "api-2");
+        st.apply(HostMsg::SessionCreated(info(2, "api-2")));
+        assert_eq!(name(&mut st), "api-3");
+        assert_eq!(st.pending_focus.as_deref(), Some("api-3"));
+    }
+
+    #[test]
+    fn native_folders_expand_the_home_and_join_relative_paths() {
+        let mut st = State::new();
+        let home = Some(r"C:\Users\dev");
+        let mut cwd = |c: &str| {
+            st.new_session_spec("windows", "powershell", Some(c), None, home)
+                .cwd
+        };
+        assert_eq!(cwd("~").as_deref(), Some(r"C:\Users\dev"));
+        assert_eq!(cwd("~/code").as_deref(), Some(r"C:\Users\dev\code"));
+        assert_eq!(cwd(r"~\code").as_deref(), Some(r"C:\Users\dev\code"));
+        assert_eq!(cwd(r"code\api").as_deref(), Some(r"C:\Users\dev\code\api"));
+        assert_eq!(cwd(r"D:\work").as_deref(), Some(r"D:\work"));
+        let unix = st.new_session_spec("linux", "sh", Some("~/x"), None, Some("/home/u"));
+        assert_eq!(unix.cwd.as_deref(), Some("/home/u/x"));
+        // Without a home the folder is used as typed.
+        let bare = st.new_session_spec("linux", "sh", Some("~/x"), None, None);
+        assert_eq!(bare.cwd.as_deref(), Some("~/x"));
+    }
+
+    #[test]
+    fn wsl_folders_convert_windows_paths_and_anchor_relative_ones_at_home() {
+        let mut st = State::new();
+        let mut cwd = |c: &str| {
+            st.new_session_spec("windows", "wsl", Some(c), None, Some(r"C:\Users\dev"))
+                .cwd
+        };
+        assert_eq!(
+            cwd(r"C:\Users\dev\code").as_deref(),
+            Some("/mnt/c/Users/dev/code")
+        );
+        assert_eq!(cwd("code/api").as_deref(), Some("~/code/api"));
+        assert_eq!(cwd("~/code").as_deref(), Some("~/code"));
+        assert_eq!(cwd("/srv/app").as_deref(), Some("/srv/app"));
     }
 
     #[test]

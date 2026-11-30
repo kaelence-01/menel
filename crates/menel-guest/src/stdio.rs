@@ -175,6 +175,21 @@ fn report(events: &Events, message: String) {
     let _ = events.send(GuestEvent::Error { message });
 }
 
+/// Expands a leading `~` against the guest's home. The host passes `~/x` through unchanged
+/// because only this side knows the Linux home; `~user/x` is deliberately not expanded.
+fn expand_home(cwd: &str, home: Option<&str>) -> String {
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
+        return cwd.to_owned();
+    };
+    if cwd == "~" {
+        return home.to_owned();
+    }
+    match cwd.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", home.trim_end_matches('/')),
+        None => cwd.to_owned(),
+    }
+}
+
 fn spawn(
     id: u64,
     argv: Vec<String>,
@@ -201,7 +216,7 @@ fn spawn(
     let cmd = PtyCommand {
         program: program.clone(),
         args: args.to_vec(),
-        cwd: cwd.map(PathBuf::from),
+        cwd: cwd.map(|c| PathBuf::from(expand_home(&c, std::env::var("HOME").ok().as_deref()))),
         env,
     };
     let (pty, output): (SharedPty, _) = match spawn_native(&cmd, size) {
@@ -342,4 +357,33 @@ fn shutdown(sessions: &Sessions) -> bool {
         thread::sleep(Duration::from_millis(20));
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_home;
+
+    #[test]
+    fn expands_tilde_alone_and_with_rest() {
+        assert_eq!(expand_home("~", Some("/home/u")), "/home/u");
+        assert_eq!(expand_home("~/src/app", Some("/home/u")), "/home/u/src/app");
+    }
+
+    #[test]
+    fn no_double_slash_when_home_ends_with_slash() {
+        assert_eq!(expand_home("~/x", Some("/home/u/")), "/home/u/x");
+    }
+
+    #[test]
+    fn leaves_other_paths_unchanged() {
+        for p in ["~user/x", "/abs", "rel", "a/~/b", ""] {
+            assert_eq!(expand_home(p, Some("/home/u")), p);
+        }
+    }
+
+    #[test]
+    fn missing_or_empty_home_leaves_cwd_unchanged() {
+        assert_eq!(expand_home("~/x", None), "~/x");
+        assert_eq!(expand_home("~", Some("")), "~");
+    }
 }
