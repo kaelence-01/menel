@@ -1,0 +1,1767 @@
+//! Application state: sessions, agents, attention, focus, layout and the per-session terminal
+//! engines of the visible sessions. Pure logic (no windowing, no renderer): host messages go in
+//! through [`State::apply`], messages for the host come out as `Vec<ClientMsg>`.
+//!
+//! Only visible sessions are attached (ADR-0004 §6): the others are neither received nor drawn.
+
+use std::collections::BTreeMap;
+use std::ops::Bound;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use menel_core::{AlacrittyEngine, EngineEvent, Modes, Rgb, TerminalEngine, Theme};
+use menel_ipc::msg::{
+    AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, ClientMsg, HostMsg, MetricsScope,
+    SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+};
+use menel_render::GridSnapshot;
+
+use crate::selection::{self, Selection};
+use crate::view::vm::{
+    AttentionRow, Dot, HostStatus, LayoutMode, PaneView, ResourceRow, SessionRow, ViewModel,
+};
+
+/// How long a banner stays on the status line.
+const BANNER_TTL: Duration = Duration::from_secs(5);
+/// Panes shown at most in grid layout.
+const GRID_MAX: usize = 4;
+/// Size requested for new sessions; the layout resizes them right after.
+const NEW_SESSION_SIZE: Size = Size {
+    cols: 120,
+    rows: 32,
+};
+/// CPU samples closer than this are not used to compute a percentage.
+const MIN_CPU_WINDOW: Duration = Duration::from_millis(50);
+
+/// A left press waiting to become a selection once the pointer moves to another cell.
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    session: SessionId,
+    anchor: (u16, i64),
+}
+
+/// Workspace given with `--workspace`.
+#[derive(Debug, Clone)]
+struct WorkspaceInfo {
+    name: String,
+    /// Host name of the session that takes the focus, until it does.
+    focus_on: Option<String>,
+}
+
+/// One session as the UI knows it.
+pub struct Sess {
+    /// Identity and state from the host.
+    pub info: SessionInfo,
+    /// Local copy of the screen; present only while the session is visible and synchronised.
+    pub engine: Option<AlacrittyEngine>,
+    /// Last output sequence number fed to the engine.
+    pub last_seq: Option<u64>,
+    /// `Attach` was sent and no `Detach` since.
+    pub attached: bool,
+    /// Terminal size last requested by the layout (or the host's, before any layout).
+    pub size: Size,
+    /// Size the layout asked for, if any.
+    desired: Option<Size>,
+    /// Window title set by the program.
+    pub title: Option<String>,
+    /// CPU usage, percent of one core.
+    pub cpu_pct: Option<f32>,
+    /// Resident memory.
+    pub rss: Option<u64>,
+    /// Previous CPU sample: accumulated milliseconds and when it arrived.
+    last_cpu: Option<(u64, Instant)>,
+    /// Last grid built from the engine; rebuilt only when the engine reports changes.
+    cache: Option<Arc<GridSnapshot>>,
+}
+
+impl Sess {
+    fn new(info: SessionInfo) -> Self {
+        let size = info.size;
+        Self {
+            info,
+            engine: None,
+            last_seq: None,
+            attached: false,
+            size,
+            desired: None,
+            title: None,
+            cpu_pct: None,
+            rss: None,
+            last_cpu: None,
+            cache: None,
+        }
+    }
+
+    fn drop_engine(&mut self) {
+        self.engine = None;
+        self.last_seq = None;
+        self.cache = None;
+    }
+}
+
+/// Everything the UI knows.
+pub struct State {
+    /// Sessions by id.
+    pub sessions: BTreeMap<SessionId, Sess>,
+    /// Detected agents.
+    pub agents: BTreeMap<AgentId, AgentInfo>,
+    /// Open attention items.
+    pub attention: BTreeMap<AttentionId, AttentionItem>,
+    /// Session with keyboard focus.
+    pub focused: Option<SessionId>,
+    /// Centre layout.
+    pub layout: LayoutMode,
+    /// Whether the right panel is shown.
+    pub show_right_panel: bool,
+    /// Connection to the host.
+    pub host: HostStatus,
+    /// Transient status message and when it was set.
+    pub banner: Option<(String, Instant)>,
+    /// Name of the session this UI just asked for; the next `SessionCreated` with it takes focus.
+    pending_focus: Option<String>,
+    /// Grid ids the renderer should forget.
+    forgotten: Vec<u64>,
+    /// Current mouse selection, drawn on its pane.
+    pub selection: Option<Selection>,
+    drag: Option<Drag>,
+    workspace: Option<WorkspaceInfo>,
+    /// Index of the first session row shown in the sidebar.
+    sidebar_scroll: usize,
+    /// Index of the first attention card shown.
+    attention_scroll: usize,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// New offset after moving `delta` items towards the top, clamped to `0 ..= len - 1`, and whether
+/// it differs from `cur`.
+fn scrolled(cur: usize, delta: i32, len: usize) -> (usize, bool) {
+    let max = len.saturating_sub(1) as i64;
+    let new = (cur as i64 - i64::from(delta)).clamp(0, max) as usize;
+    (new, new != cur)
+}
+
+/// Copy of `grid` with the background of the selected cells set to the selection colour.
+fn highlight(grid: &GridSnapshot, sel: &Selection) -> GridSnapshot {
+    let mut out = grid.clone();
+    let bg: Rgb = Theme::menel().selection;
+    let cols = usize::from(grid.cols);
+    for row in 0..grid.rows {
+        let line = selection::line_of_row(row, grid.display_offset);
+        if let Some((a, b)) = sel.span(line, grid.cols) {
+            let start = usize::from(row) * cols;
+            for c in &mut out.cells[start + usize::from(a)..start + usize::from(b)] {
+                c.bg = bg;
+            }
+        }
+    }
+    out
+}
+
+/// Splits a host session name into workspace and name at the first `/`.
+fn split_name(name: &str) -> (&str, &str) {
+    name.split_once('/').unwrap_or(("", name))
+}
+
+/// Formats an age in milliseconds as `12s`, `3m` or `1h`.
+pub fn age_label(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else {
+        format!("{}h", s / 3600)
+    }
+}
+
+fn state_label(a: AgentState) -> &'static str {
+    match a {
+        AgentState::Starting => "starting",
+        AgentState::Working => "working",
+        AgentState::WaitingForInput => "waiting",
+        AgentState::Idle => "idle",
+        AgentState::Done => "done",
+        AgentState::Failed => "failed",
+    }
+}
+
+fn agent_dot(a: AgentState) -> Dot {
+    match a {
+        AgentState::Starting => Dot::Starting,
+        AgentState::Working => Dot::Working,
+        AgentState::WaitingForInput => Dot::Waiting,
+        AgentState::Idle => Dot::Idle,
+        AgentState::Done => Dot::Done,
+        AgentState::Failed => Dot::Failed,
+    }
+}
+
+fn kind_label(k: &SessionKind) -> String {
+    match k {
+        SessionKind::Native => "native".into(),
+        SessionKind::Wsl { distro } if distro.is_empty() => "wsl".into(),
+        SessionKind::Wsl { distro } => format!("wsl:{distro}"),
+    }
+}
+
+fn session_status(s: SessionState) -> String {
+    match s {
+        SessionState::Booting => "starting".into(),
+        SessionState::Running => "running".into(),
+        SessionState::Exited(Some(c)) => format!("exited ({c})"),
+        SessionState::Exited(None) => "exited".into(),
+        SessionState::Killed => "killed".into(),
+        SessionState::Lost => "lost".into(),
+    }
+}
+
+/// Text drawn in a pane that has no screen yet, from what the UI knows about the session.
+fn pane_note(s: SessionState) -> String {
+    match s {
+        SessionState::Booting | SessionState::Running => "Attaching…".into(),
+        SessionState::Exited(Some(c)) => {
+            format!("Session ended (exit code {c}) · Ctrl+Shift+W removes it")
+        }
+        SessionState::Exited(None) => "Session ended · Ctrl+Shift+W removes it".into(),
+        SessionState::Killed => "Session killed · Ctrl+Shift+W removes it".into(),
+        SessionState::Lost => {
+            "Lost when the host restarted; its screen is gone · Ctrl+Shift+W removes it".into()
+        }
+    }
+}
+
+/// Whether the session's process is still alive (or about to be).
+fn is_active(s: SessionState) -> bool {
+    matches!(s, SessionState::Booting | SessionState::Running)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl State {
+    /// Empty state, connecting to the host.
+    pub fn new() -> Self {
+        Self {
+            sessions: BTreeMap::new(),
+            agents: BTreeMap::new(),
+            attention: BTreeMap::new(),
+            focused: None,
+            layout: LayoutMode::Focus,
+            show_right_panel: true,
+            host: HostStatus::Connecting,
+            banner: None,
+            pending_focus: None,
+            forgotten: Vec::new(),
+            selection: None,
+            drag: None,
+            workspace: None,
+            sidebar_scroll: 0,
+            attention_scroll: 0,
+        }
+    }
+
+    // ----- host messages -------------------------------------------------------------------
+
+    /// Applies one host message; returns what to send back to the host. The app uses
+    /// [`State::apply_at`] with the receive instant; this form is for callers without one.
+    #[allow(dead_code)]
+    pub fn apply(&mut self, msg: HostMsg) -> Vec<ClientMsg> {
+        self.apply_at(msg, Instant::now())
+    }
+
+    /// Like [`State::apply`] with the instant the message was received (used for CPU%).
+    pub fn apply_at(&mut self, msg: HostMsg, at: Instant) -> Vec<ClientMsg> {
+        let mut out = Vec::new();
+        match msg {
+            HostMsg::Hello { .. } => {}
+            HostMsg::Sessions(list) => {
+                let mut old = std::mem::take(&mut self.sessions);
+                for info in list {
+                    let id = info.id;
+                    let sess = match old.remove(&id) {
+                        Some(mut s) => {
+                            s.info = info;
+                            s
+                        }
+                        None => Sess::new(info),
+                    };
+                    self.sessions.insert(id, sess);
+                }
+                self.forgotten.extend(old.keys().map(|id| id.0));
+                self.fix_focus();
+                self.focus_workspace_session(true);
+            }
+            HostMsg::SessionCreated(info) => {
+                let id = info.id;
+                let name = info.name.clone();
+                match self.sessions.get_mut(&id) {
+                    Some(s) => s.info = info,
+                    None => {
+                        self.sessions.insert(id, Sess::new(info));
+                    }
+                }
+                if self.pending_focus.as_deref() == Some(name.as_str()) {
+                    self.pending_focus = None;
+                    self.focused = Some(id);
+                } else if self.focused.is_none() {
+                    self.focused = Some(id);
+                }
+                self.focus_workspace_session(false);
+            }
+            HostMsg::SessionState { session, state } => {
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    s.info.state = state;
+                }
+            }
+            HostMsg::SessionRemoved { session } => self.remove_session(session),
+            HostMsg::Snapshot {
+                session,
+                seq,
+                size,
+                vt,
+            } => {
+                if let Some(s) = self.sessions.get_mut(&session).filter(|s| s.attached) {
+                    let mut engine = AlacrittyEngine::new(size.cols, size.rows);
+                    engine.feed(&vt);
+                    Self::drain_events(s, &mut engine);
+                    s.size = size;
+                    if let Some(d) = s.desired.filter(|d| *d != size) {
+                        engine.resize(d.cols, d.rows);
+                        s.size = d;
+                    }
+                    s.engine = Some(engine);
+                    s.last_seq = Some(seq);
+                    s.cache = None;
+                    if self.selection.is_some_and(|sel| sel.session == session) {
+                        self.selection = None;
+                    }
+                }
+            }
+            HostMsg::Output {
+                session,
+                seq,
+                bytes,
+            } => {
+                if let Some(s) = self.sessions.get_mut(&session).filter(|s| s.attached) {
+                    match s.last_seq {
+                        // Waiting for a snapshot: live output before it is useless.
+                        None => {}
+                        Some(p) if seq <= p => {}
+                        Some(p) if seq != p + 1 => {
+                            s.drop_engine();
+                            out.push(ClientMsg::Attach {
+                                session,
+                                from_seq: None,
+                            });
+                        }
+                        Some(_) => {
+                            if let Some(mut engine) = s.engine.take() {
+                                engine.feed(&bytes);
+                                Self::drain_events(s, &mut engine);
+                                s.engine = Some(engine);
+                                s.last_seq = Some(seq);
+                                // Simplification: new output invalidates a selection made on the
+                                // live screen (scrolled views keep theirs).
+                                if self.selection.is_some_and(|sel| sel.session == session)
+                                    && Self::display_offset(s) == 0
+                                {
+                                    self.selection = None;
+                                    self.drag = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            HostMsg::Metrics(m) => {
+                if let MetricsScope::Session(id) = m.scope
+                    && let Some(s) = self.sessions.get_mut(&id)
+                {
+                    s.rss = Some(m.rss_bytes);
+                    match s.last_cpu {
+                        Some((prev_ms, prev_at)) => {
+                            let dt = at.saturating_duration_since(prev_at);
+                            if dt >= MIN_CPU_WINDOW {
+                                let used = m.cpu_ms.saturating_sub(prev_ms) as f32;
+                                s.cpu_pct = Some(used / dt.as_millis() as f32 * 100.0);
+                                s.last_cpu = Some((m.cpu_ms, at));
+                            }
+                        }
+                        None => s.last_cpu = Some((m.cpu_ms, at)),
+                    }
+                }
+            }
+            HostMsg::Agents(list) => {
+                self.agents = list.into_iter().map(|a| (a.id, a)).collect();
+            }
+            HostMsg::AgentDetected(a) => {
+                self.agents.insert(a.id, a);
+            }
+            HostMsg::AgentState {
+                agent,
+                state,
+                confidence,
+            } => {
+                if let Some(a) = self.agents.get_mut(&agent) {
+                    a.state = state;
+                    a.confidence = confidence;
+                }
+            }
+            HostMsg::AgentGone { agent } => {
+                self.agents.remove(&agent);
+            }
+            HostMsg::Attention(item) => {
+                self.attention.insert(item.id, item);
+            }
+            HostMsg::AttentionResolved { id } => {
+                self.attention.remove(&id);
+            }
+            HostMsg::Error { message, .. } => self.set_banner(message, at),
+        }
+        out
+    }
+
+    /// Keeps the window title; drops the other engine events (the host answers queries).
+    fn drain_events(s: &mut Sess, engine: &mut AlacrittyEngine) {
+        for ev in engine.drain_events() {
+            match ev {
+                EngineEvent::Title(t) => s.title = Some(t),
+                EngineEvent::ResetTitle => s.title = None,
+                EngineEvent::Bell | EngineEvent::Reply(_) => {}
+            }
+        }
+    }
+
+    fn remove_session(&mut self, id: SessionId) {
+        if self.sessions.remove(&id).is_none() {
+            return;
+        }
+        self.forgotten.push(id.0);
+        self.agents.retain(|_, a| a.session != id);
+        self.attention.retain(|_, i| i.session != id);
+        if self.focused == Some(id) {
+            self.focused = self
+                .sessions
+                .range((Bound::Excluded(id), Bound::Unbounded))
+                .next()
+                .map(|(k, _)| *k);
+        }
+        self.fix_focus();
+    }
+
+    /// Makes sure the focus points to an existing session when there is one.
+    fn fix_focus(&mut self) {
+        if self.focused.is_none_or(|f| !self.sessions.contains_key(&f)) {
+            self.focused = self.sessions.keys().next().copied();
+        }
+    }
+
+    /// The connection to the host dropped: engines stay for display but nothing is attached.
+    pub fn on_disconnected(&mut self, reason: String) {
+        self.host = HostStatus::Disconnected(reason);
+        for s in self.sessions.values_mut() {
+            s.attached = false;
+            s.last_seq = None;
+        }
+    }
+
+    /// Takes the grid ids the renderer must forget (sessions removed or no longer visible).
+    pub fn take_forgotten(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.forgotten)
+    }
+
+    /// Shows `text` on the status line.
+    pub fn set_banner(&mut self, text: String, at: Instant) {
+        self.banner = Some((text, at));
+    }
+
+    // ----- visibility and attachment ---------------------------------------------------------
+
+    /// Session ids in sidebar order: by workspace, then id.
+    pub fn ordered_ids(&self) -> Vec<SessionId> {
+        let mut v: Vec<_> = self
+            .sessions
+            .values()
+            .map(|s| (split_name(&s.info.name).0.to_string(), s.info.id))
+            .collect();
+        v.sort();
+        v.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Sessions shown in the centre, in pane order. Focus: the focused one. Grid: the focused
+    /// session and the ones after it by id, up to four (the last four when fewer follow).
+    pub fn visible(&self) -> Vec<SessionId> {
+        let Some(f) = self.focused.filter(|f| self.sessions.contains_key(f)) else {
+            return Vec::new();
+        };
+        match self.layout {
+            LayoutMode::Focus => vec![f],
+            LayoutMode::Grid => {
+                let ids: Vec<_> = self.sessions.keys().copied().collect();
+                let i = ids.iter().position(|id| *id == f).unwrap_or(0);
+                let start = i.min(ids.len().saturating_sub(GRID_MAX));
+                ids[start..].iter().copied().take(GRID_MAX).collect()
+            }
+        }
+    }
+
+    /// Attaches visible sessions that are not attached and detaches the ones that left the view.
+    pub fn sync_attachments(&mut self) -> Vec<ClientMsg> {
+        let visible = self.visible();
+        let mut out = Vec::new();
+        for id in &visible {
+            if let Some(s) = self.sessions.get_mut(id)
+                && !s.attached
+            {
+                s.attached = true;
+                out.push(ClientMsg::Attach {
+                    session: *id,
+                    from_seq: None,
+                });
+            }
+        }
+        for (id, s) in &mut self.sessions {
+            if s.attached && !visible.contains(id) {
+                s.attached = false;
+                s.drop_engine();
+                self.forgotten.push(id.0);
+                out.push(ClientMsg::Detach { session: *id });
+            }
+        }
+        out
+    }
+
+    /// Applies the pane sizes of the layout (`sizes` in [`State::visible`] order). Visible
+    /// sessions whose size changed are resized locally and on the host.
+    pub fn resize_visible(&mut self, sizes: &[(SessionId, Size)]) -> Vec<ClientMsg> {
+        let visible = self.visible();
+        let mut out = Vec::new();
+        for (id, size) in sizes {
+            if !visible.contains(id) {
+                continue;
+            }
+            let Some(s) = self.sessions.get_mut(id) else {
+                continue;
+            };
+            s.desired = Some(*size);
+            if s.size != *size {
+                s.size = *size;
+                if let Some(e) = s.engine.as_mut() {
+                    e.resize(size.cols, size.rows);
+                }
+                out.push(ClientMsg::Resize {
+                    session: *id,
+                    size: *size,
+                });
+            }
+        }
+        out
+    }
+
+    // ----- actions ---------------------------------------------------------------------------
+
+    /// Focuses a session; returns whether the focus changed.
+    pub fn focus(&mut self, id: SessionId) -> bool {
+        if !self.sessions.contains_key(&id) || self.focused == Some(id) {
+            return false;
+        }
+        self.focused = Some(id);
+        self.selection = None;
+        self.drag = None;
+        // Only the "above the window" case can be handled here: the state does not know how many
+        // rows fit, so a session below the visible rows is not scrolled into view.
+        if let Some(i) = self.ordered_ids().iter().position(|s| *s == id) {
+            self.sidebar_scroll = self.sidebar_scroll.min(i);
+        }
+        true
+    }
+
+    /// Scrolls the sidebar; positive `delta` goes towards the top. Returns whether it moved.
+    pub fn scroll_sidebar(&mut self, delta: i32) -> bool {
+        let (new, changed) = scrolled(self.sidebar_scroll, delta, self.sessions.len());
+        self.sidebar_scroll = new;
+        changed
+    }
+
+    /// Scrolls the attention list; positive `delta` goes towards the top. Returns whether it
+    /// moved.
+    pub fn scroll_attention(&mut self, delta: i32) -> bool {
+        let (new, changed) = scrolled(self.attention_scroll, delta, self.attention.len());
+        self.attention_scroll = new;
+        changed
+    }
+
+    /// Moves the focus `delta` sessions along the sidebar order, wrapping around.
+    pub fn focus_next(&mut self, delta: i32) -> bool {
+        let ids = self.ordered_ids();
+        if ids.is_empty() {
+            return false;
+        }
+        let cur = self
+            .focused
+            .and_then(|f| ids.iter().position(|id| *id == f))
+            .unwrap_or(0) as i64;
+        let n = ids.len() as i64;
+        let next = (cur + i64::from(delta)).rem_euclid(n) as usize;
+        self.focus(ids[next])
+    }
+
+    /// Switches between focus and grid layouts.
+    pub fn toggle_layout(&mut self) {
+        self.layout = match self.layout {
+            LayoutMode::Focus => LayoutMode::Grid,
+            LayoutMode::Grid => LayoutMode::Focus,
+        };
+    }
+
+    /// Shows or hides the right panel.
+    pub fn toggle_right_panel(&mut self) {
+        self.show_right_panel = !self.show_right_panel;
+    }
+
+    /// Message that acknowledges an attention item.
+    pub fn ack(&self, id: AttentionId) -> ClientMsg {
+        ClientMsg::AckAttention { id }
+    }
+
+    /// Focuses the session of an attention item and acknowledges it.
+    pub fn open_attention(&mut self, id: AttentionId) -> Vec<ClientMsg> {
+        if let Some(item) = self.attention.get(&id) {
+            let session = item.session;
+            self.focus(session);
+        }
+        vec![self.ack(id)]
+    }
+
+    /// The oldest open attention item.
+    pub fn oldest_attention(&self) -> Option<AttentionId> {
+        self.attention
+            .values()
+            .min_by_key(|i| (i.ts_ms, i.id))
+            .map(|i| i.id)
+    }
+
+    /// Spec of a new shell session (the user's default shell); the next created session with
+    /// that name takes focus.
+    pub fn new_session_spec(
+        &mut self,
+        os: &str,
+        env_shell: Option<&str>,
+        home: Option<&str>,
+    ) -> SessionSpec {
+        let shell = menel_workspace::default_shell_for(os, env_shell);
+        let (kind, program, args) = menel_workspace::resolve_shell(&shell, os);
+        let name = (1u32..)
+            .map(|n| format!("shell-{n}"))
+            .find(|n| self.sessions.values().all(|s| s.info.name != *n))
+            .unwrap_or_default();
+        self.pending_focus = Some(name.clone());
+        // A new session starts in the user's home, not wherever the app happens to have been
+        // started from. Launched from a WSL directory, that would be a UNC path, which Windows
+        // cannot use as a working directory: PowerShell falls back to showing
+        // `Microsoft.PowerShell.Core\FileSystem::\\wsl.localhost\…` and every command in it goes
+        // over the WSL bridge. A WSL session keeps `None`, the guest starts in its own home.
+        let cwd = match kind {
+            SessionKind::Native => home.filter(|h| !h.is_empty()).map(str::to_owned),
+            SessionKind::Wsl { .. } => None,
+        };
+        SessionSpec {
+            name,
+            kind,
+            program,
+            args,
+            cwd,
+            env: Vec::new(),
+            size: NEW_SESSION_SIZE,
+        }
+    }
+
+    /// Whether the focused session is still running, so closing it destroys work and needs the
+    /// confirmation press.
+    pub fn focused_is_active(&self) -> bool {
+        self.focused
+            .and_then(|id| self.sessions.get(&id))
+            .is_some_and(|s| is_active(s.info.state))
+    }
+
+    /// Message that closes the focused session: `Kill` while it runs, `Forget` once it has
+    /// finished, which removes it from the host and from this list.
+    pub fn close_focused(&self) -> Option<ClientMsg> {
+        let session = self.focused?;
+        if self.focused_is_active() {
+            Some(ClientMsg::Kill { session })
+        } else {
+            Some(ClientMsg::Forget { session })
+        }
+    }
+
+    /// Display name of the focused session.
+    pub fn focused_name(&self) -> Option<String> {
+        let s = self.sessions.get(&self.focused?)?;
+        Some(s.info.name.clone())
+    }
+
+    // ----- workspace ---------------------------------------------------------------------------
+
+    /// Records the workspace given with `--workspace`: its name becomes the header title and
+    /// the session named `first` (host name) takes the focus once it exists.
+    pub fn set_workspace(&mut self, name: String, first: Option<String>) {
+        self.workspace = Some(WorkspaceInfo {
+            name,
+            focus_on: first,
+        });
+        self.focus_workspace_session(true);
+    }
+
+    /// Focuses the workspace's first session when it is there. From a full session list only a
+    /// live session counts (a finished one is about to be spawned again).
+    fn focus_workspace_session(&mut self, from_list: bool) {
+        let Some(target) = self.workspace.as_ref().and_then(|w| w.focus_on.clone()) else {
+            return;
+        };
+        let found = self
+            .sessions
+            .values()
+            .filter(|s| s.info.name == target && (!from_list || is_active(s.info.state)))
+            .map(|s| s.info.id)
+            .min();
+        if let Some(id) = found {
+            if let Some(w) = self.workspace.as_mut() {
+                w.focus_on = None;
+            }
+            self.focus(id);
+        }
+    }
+
+    // ----- selection -------------------------------------------------------------------------
+
+    /// Lines the session's view is scrolled up. Read from the engine when there is one: the cached
+    /// grid lags behind a scroll until the next frame.
+    fn display_offset(s: &Sess) -> usize {
+        match (&s.engine, &s.cache) {
+            (Some(e), _) => e.grid(&Theme::menel()).display_offset,
+            (None, Some(g)) => g.display_offset,
+            _ => 0,
+        }
+    }
+
+    /// Lines the session's view is scrolled up (0 = live screen).
+    pub fn session_display_offset(&self, id: SessionId) -> usize {
+        self.sessions.get(&id).map_or(0, Self::display_offset)
+    }
+
+    /// Left press on cell `(col, row)` of a pane: a double or triple click (`count`) selects the
+    /// word or the line at once; a single press clears the selection and waits for a drag.
+    pub fn selection_press(&mut self, id: SessionId, col: u16, row: u16, count: u8) {
+        self.selection = None;
+        self.drag = None;
+        let Some(sess) = self.sessions.get(&id) else {
+            return;
+        };
+        let Some(engine) = sess.engine.as_ref() else {
+            return;
+        };
+        let grid = engine.grid(&Theme::menel());
+        if row >= grid.rows || col >= grid.cols {
+            return;
+        }
+        self.selection = match count {
+            2 => Some(selection::word_selection(id, &grid, col, row)),
+            3 => Some(selection::line_selection(id, &grid, row)),
+            _ => {
+                self.drag = Some(Drag {
+                    session: id,
+                    anchor: (col, selection::line_of_row(row, grid.display_offset)),
+                });
+                None
+            }
+        };
+    }
+
+    /// The pointer moved with the left button held: extends the selection to `(col, row)`.
+    /// Returns whether the selection changed.
+    pub fn selection_drag(&mut self, col: u16, row: u16) -> bool {
+        let Some(d) = self.drag else {
+            return false;
+        };
+        let Some(sess) = self.sessions.get(&d.session) else {
+            return false;
+        };
+        let head = (col, selection::line_of_row(row, Self::display_offset(sess)));
+        if head == d.anchor && self.selection.is_none() {
+            return false;
+        }
+        let next = Selection {
+            session: d.session,
+            anchor: d.anchor,
+            head,
+        };
+        let changed = self.selection != Some(next);
+        self.selection = Some(next);
+        changed
+    }
+
+    /// The left button was released.
+    pub fn selection_release(&mut self) {
+        self.drag = None;
+    }
+
+    /// Session of the drag in progress, if any.
+    pub fn drag_session(&self) -> Option<SessionId> {
+        self.drag.map(|d| d.session)
+    }
+
+    /// Drops the selection (typing, focus change).
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+        self.drag = None;
+    }
+
+    /// Text of the selection, scrollback included (independent of the view offset); `None`
+    /// without a selection or when it covers no text.
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        let (start, end) = sel.normalized();
+        let text = self
+            .sessions
+            .get(&sel.session)?
+            .engine
+            .as_ref()?
+            .text_range(start, end);
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    /// Input modes of any session's engine.
+    pub fn session_modes(&self, id: SessionId) -> Option<Modes> {
+        self.sessions.get(&id)?.engine.as_ref().map(|e| e.modes())
+    }
+
+    /// Scrolls a session's local view: positive = up into the scrollback.
+    pub fn scroll_session(&mut self, id: SessionId, delta: i32) {
+        if let Some(e) = self.sessions.get_mut(&id).and_then(|s| s.engine.as_mut()) {
+            e.scroll_display(delta);
+        }
+    }
+
+    // ----- focused engine helpers ------------------------------------------------------------
+
+    /// Input modes of the focused session's engine.
+    pub fn focused_modes(&self) -> Option<Modes> {
+        let s = self.sessions.get(&self.focused?)?;
+        s.engine.as_ref().map(|e| e.modes())
+    }
+
+    /// Scrolls the focused session's local view: positive = up into the scrollback.
+    pub fn scroll_focused(&mut self, delta: i32) {
+        if let Some(e) = self.focused_engine() {
+            e.scroll_display(delta);
+        }
+    }
+
+    /// Returns the focused session's view to the live screen.
+    pub fn scroll_focused_to_bottom(&mut self) {
+        if let Some(e) = self.focused_engine() {
+            e.scroll_to_bottom();
+        }
+    }
+
+    /// Rows of the focused session's screen, for half-page scrolling.
+    pub fn focused_rows(&self) -> Option<u16> {
+        let s = self.sessions.get(&self.focused?)?;
+        s.engine.as_ref().map(|e| e.size().1)
+    }
+
+    fn focused_engine(&mut self) -> Option<&mut AlacrittyEngine> {
+        let id = self.focused?;
+        self.sessions.get_mut(&id)?.engine.as_mut()
+    }
+
+    /// Visible text of the focused session, one line per row, trailing spaces and empty
+    /// trailing rows removed.
+    pub fn focused_text(&self) -> Option<String> {
+        let s = self.sessions.get(&self.focused?)?;
+        let grid = s.engine.as_ref()?.grid(&Theme::menel());
+        let mut text = (0..grid.rows)
+            .map(|r| grid.row_text(r))
+            .collect::<Vec<_>>()
+            .join("\n");
+        text.truncate(text.trim_end().len());
+        Some(text)
+    }
+
+    // ----- view model ------------------------------------------------------------------------
+
+    /// Dot and agent summary of a session: its root agent's, else the session's own state.
+    fn dot_and_agent(&self, s: &Sess) -> (Dot, Option<String>) {
+        let root = self
+            .agents
+            .values()
+            .find(|a| a.session == s.info.id && a.parent.is_none());
+        match root {
+            Some(a) => (
+                agent_dot(a.state),
+                Some(format!("{} · {}", a.kind.0, state_label(a.state))),
+            ),
+            None => match s.info.state {
+                SessionState::Booting | SessionState::Running => (Dot::Shell, None),
+                _ => (Dot::Ended, None),
+            },
+        }
+    }
+
+    /// Builds the view model for one frame. Takes `&mut self` because grid snapshots are cached
+    /// per session and rebuilt only when the engine reports changes.
+    pub fn view_model(&mut self, now: Instant) -> ViewModel {
+        let wall_ms = now_ms();
+        // Lists may have shrunk since the last frame.
+        self.sidebar_scroll = self
+            .sidebar_scroll
+            .min(self.sessions.len().saturating_sub(1));
+        self.attention_scroll = self
+            .attention_scroll
+            .min(self.attention.len().saturating_sub(1));
+        let focused = self.focused;
+        let visible = self.visible();
+
+        let sessions = self
+            .ordered_ids()
+            .into_iter()
+            .filter_map(|id| self.sessions.get(&id))
+            .map(|s| {
+                let (group, name) = split_name(&s.info.name);
+                let (dot, agent) = self.dot_and_agent(s);
+                SessionRow {
+                    id: s.info.id,
+                    group: group.to_string(),
+                    name: name.to_string(),
+                    kind_label: kind_label(&s.info.kind),
+                    dot,
+                    agent,
+                    cpu_pct: s.cpu_pct,
+                    rss_bytes: s.rss,
+                    focused: focused == Some(s.info.id),
+                    visible: visible.contains(&s.info.id),
+                    attention: self
+                        .attention
+                        .values()
+                        .filter(|i| i.session == s.info.id)
+                        .count() as u32,
+                }
+            })
+            .collect();
+
+        let mut panes = Vec::new();
+        for id in &visible {
+            let Some(s) = self.sessions.get(id) else {
+                continue;
+            };
+            let (dot, agent) = self.dot_and_agent(s);
+            let title = s
+                .title
+                .clone()
+                .unwrap_or_else(|| split_name(&s.info.name).1.to_string());
+            let status = agent.unwrap_or_else(|| session_status(s.info.state));
+            panes.push((*id, title, dot, status));
+        }
+        let panes = panes
+            .into_iter()
+            .map(|(id, title, dot, status)| {
+                let note = self
+                    .sessions
+                    .get(&id)
+                    .map(|s| pane_note(s.info.state))
+                    .unwrap_or_default();
+                let grid = self.sessions.get_mut(&id).and_then(|s| {
+                    if let Some(e) = s.engine.as_mut()
+                        && (e.take_dirty() || s.cache.is_none())
+                    {
+                        s.cache = Some(Arc::new(e.grid(&Theme::menel())));
+                    }
+                    s.cache.clone()
+                });
+                let grid = match (grid, self.selection) {
+                    (Some(g), Some(sel)) if sel.session == id => {
+                        Some(Arc::new(highlight(&g, &sel)))
+                    }
+                    (g, _) => g,
+                };
+                PaneView {
+                    session: id,
+                    title,
+                    dot,
+                    status,
+                    grid,
+                    note,
+                    focused: focused == Some(id),
+                }
+            })
+            .collect();
+
+        let mut items: Vec<_> = self.attention.values().collect();
+        items.sort_by_key(|i| (i.ts_ms, i.id));
+        let attention = items
+            .into_iter()
+            .map(|i| AttentionRow {
+                id: i.id,
+                session: i.session,
+                kind: i.kind,
+                title: self.sessions.get(&i.session).map_or_else(
+                    || format!("session {}", i.session.0),
+                    |s| s.info.name.clone(),
+                ),
+                text: i.text.clone(),
+                age: age_label(wall_ms.saturating_sub(i.ts_ms)),
+            })
+            .collect();
+
+        let mut resources: Vec<ResourceRow> = self
+            .sessions
+            .values()
+            .filter(|s| s.cpu_pct.is_some() || s.rss.is_some())
+            .map(|s| ResourceRow {
+                label: s.info.name.clone(),
+                cpu_pct: s.cpu_pct.unwrap_or(0.0),
+                rss_bytes: s.rss.unwrap_or(0),
+            })
+            .collect();
+        resources.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
+        let total = ResourceRow {
+            label: "Total".into(),
+            cpu_pct: resources.iter().map(|r| r.cpu_pct).sum(),
+            rss_bytes: resources.iter().map(|r| r.rss_bytes).sum(),
+        };
+
+        let banner = self
+            .banner
+            .as_ref()
+            .filter(|(_, at)| now.saturating_duration_since(*at) < BANNER_TTL)
+            .map(|(t, _)| t.clone());
+
+        ViewModel {
+            title: self
+                .workspace
+                .as_ref()
+                .map_or_else(|| "MENEL".into(), |w| w.name.clone()),
+            host: self.host.clone(),
+            layout: self.layout,
+            sessions,
+            panes,
+            attention,
+            resources,
+            total,
+            banner,
+            show_right_panel: self.show_right_panel,
+            sidebar_scroll: self.sidebar_scroll,
+            attention_scroll: self.attention_scroll,
+        }
+    }
+
+    /// Whether something on screen changes with time alone (banner, attention ages).
+    pub fn needs_tick(&self, now: Instant) -> bool {
+        !self.attention.is_empty()
+            || self
+                .banner
+                .as_ref()
+                .is_some_and(|(_, at)| now.saturating_duration_since(*at) < BANNER_TTL)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use menel_ipc::msg::{AgentKind, AttentionKind, Confidence, ErrorCode, Metrics};
+
+    fn info(id: u64, name: &str) -> SessionInfo {
+        SessionInfo {
+            id: SessionId(id),
+            name: name.into(),
+            kind: SessionKind::Native,
+            state: SessionState::Running,
+            size: Size { cols: 80, rows: 24 },
+            created_ms: id,
+            pid: None,
+            last_seq: 0,
+        }
+    }
+
+    fn sid(n: u64) -> SessionId {
+        SessionId(n)
+    }
+
+    fn with_sessions(n: u64) -> State {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(
+            (1..=n).map(|i| info(i, &format!("s{i}"))).collect(),
+        ));
+        st
+    }
+
+    fn snapshot(session: u64, seq: u64, text: &str) -> HostMsg {
+        HostMsg::Snapshot {
+            session: sid(session),
+            seq,
+            size: Size { cols: 80, rows: 24 },
+            vt: text.as_bytes().to_vec(),
+        }
+    }
+
+    fn output(session: u64, seq: u64, text: &str) -> HostMsg {
+        HostMsg::Output {
+            session: sid(session),
+            seq,
+            bytes: text.as_bytes().to_vec(),
+        }
+    }
+
+    fn row0(st: &State, id: u64) -> String {
+        let e = st.sessions[&sid(id)].engine.as_ref().expect("engine");
+        e.grid(&Theme::menel()).row_text(0)
+    }
+
+    #[test]
+    fn sessions_focus_and_attach_the_focused() {
+        let mut st = with_sessions(3);
+        assert_eq!(st.focused, Some(sid(1)));
+        assert_eq!(
+            st.sync_attachments(),
+            vec![ClientMsg::Attach {
+                session: sid(1),
+                from_seq: None
+            }]
+        );
+        // Nothing new to do the second time.
+        assert!(st.sync_attachments().is_empty());
+    }
+
+    #[test]
+    fn snapshot_then_contiguous_output_reaches_the_grid() {
+        let mut st = with_sessions(1);
+        st.sync_attachments();
+        assert!(st.apply(snapshot(1, 5, "hello")).is_empty());
+        assert!(st.apply(output(1, 6, " world")).is_empty());
+        assert_eq!(row0(&st, 1), "hello world");
+        assert_eq!(st.sessions[&sid(1)].last_seq, Some(6));
+    }
+
+    #[test]
+    fn output_gap_requests_a_new_snapshot() {
+        let mut st = with_sessions(1);
+        st.sync_attachments();
+        st.apply(snapshot(1, 5, "hi"));
+        let out = st.apply(output(1, 8, "x"));
+        assert_eq!(
+            out,
+            vec![ClientMsg::Attach {
+                session: sid(1),
+                from_seq: None
+            }]
+        );
+        assert!(st.sessions[&sid(1)].engine.is_none());
+        // Output while waiting for the snapshot is ignored, not another gap.
+        assert!(st.apply(output(1, 9, "y")).is_empty());
+        st.apply(snapshot(1, 9, "fresh"));
+        assert_eq!(row0(&st, 1), "fresh");
+    }
+
+    #[test]
+    fn duplicate_output_is_ignored() {
+        let mut st = with_sessions(1);
+        st.sync_attachments();
+        st.apply(snapshot(1, 5, "ab"));
+        st.apply(output(1, 6, "cd"));
+        assert!(st.apply(output(1, 6, "cd")).is_empty());
+        assert!(st.apply(output(1, 5, "zz")).is_empty());
+        assert_eq!(row0(&st, 1), "abcd");
+    }
+
+    #[test]
+    fn title_events_update_the_title() {
+        let mut st = with_sessions(1);
+        st.sync_attachments();
+        st.apply(snapshot(1, 1, "\x1b]2;my title\x07"));
+        assert_eq!(st.sessions[&sid(1)].title.as_deref(), Some("my title"));
+    }
+
+    #[test]
+    fn grid_layout_shows_four_including_the_focused() {
+        let mut st = with_sessions(5);
+        st.layout = LayoutMode::Grid;
+        assert_eq!(st.visible(), vec![sid(1), sid(2), sid(3), sid(4)]);
+        st.focus(sid(5));
+        let v = st.visible();
+        assert_eq!(v.len(), 4);
+        assert!(v.contains(&sid(5)));
+        st.focus(sid(2));
+        assert_eq!(st.visible(), vec![sid(2), sid(3), sid(4), sid(5)]);
+        // Three sessions: all of them.
+        let mut st = with_sessions(3);
+        st.layout = LayoutMode::Grid;
+        assert_eq!(st.visible().len(), 3);
+    }
+
+    #[test]
+    fn changing_focus_detaches_the_old_and_attaches_the_new() {
+        let mut st = with_sessions(2);
+        st.sync_attachments();
+        st.apply(snapshot(1, 1, "a"));
+        assert!(st.focus(sid(2)));
+        let out = st.sync_attachments();
+        assert_eq!(
+            out,
+            vec![
+                ClientMsg::Attach {
+                    session: sid(2),
+                    from_seq: None
+                },
+                ClientMsg::Detach { session: sid(1) },
+            ]
+        );
+        let s1 = &st.sessions[&sid(1)];
+        assert!(s1.engine.is_none() && s1.last_seq.is_none() && !s1.attached);
+        assert_eq!(st.take_forgotten(), vec![1]);
+    }
+
+    #[test]
+    fn removing_the_focused_session_moves_the_focus() {
+        let mut st = with_sessions(3);
+        st.focus(sid(2));
+        st.apply(HostMsg::SessionRemoved { session: sid(2) });
+        assert_eq!(st.focused, Some(sid(3)));
+        st.apply(HostMsg::SessionRemoved { session: sid(3) });
+        assert_eq!(st.focused, Some(sid(1)));
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        assert_eq!(st.focused, None);
+        assert!(st.visible().is_empty());
+    }
+
+    #[test]
+    fn created_session_takes_focus_only_when_asked_for() {
+        let mut st = with_sessions(1);
+        st.apply(HostMsg::SessionCreated(info(2, "other")));
+        assert_eq!(st.focused, Some(sid(1)));
+        let spec = st.new_session_spec("linux", Some("/bin/zsh"), None);
+        assert_eq!(spec.name, "shell-1");
+        assert_eq!(spec.program, "/bin/zsh");
+        assert_eq!(
+            spec.size,
+            Size {
+                cols: 120,
+                rows: 32
+            }
+        );
+        st.apply(HostMsg::SessionCreated(info(3, "shell-1")));
+        assert_eq!(st.focused, Some(sid(3)));
+        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-2");
+    }
+
+    #[test]
+    fn resize_visible_resizes_engine_and_host_once() {
+        let mut st = with_sessions(2);
+        st.sync_attachments();
+        st.apply(snapshot(1, 1, "a"));
+        let big = Size {
+            cols: 100,
+            rows: 30,
+        };
+        let out = st.resize_visible(&[(sid(1), big), (sid(2), big)]);
+        assert_eq!(
+            out,
+            vec![ClientMsg::Resize {
+                session: sid(1),
+                size: big
+            }]
+        );
+        let e = st.sessions[&sid(1)].engine.as_ref().unwrap();
+        assert_eq!(e.size(), (100, 30));
+        assert!(st.resize_visible(&[(sid(1), big)]).is_empty());
+    }
+
+    #[test]
+    fn snapshot_is_resized_to_the_layout_size() {
+        let mut st = with_sessions(1);
+        st.sync_attachments();
+        let want = Size { cols: 90, rows: 20 };
+        st.resize_visible(&[(sid(1), want)]);
+        st.apply(snapshot(1, 1, "a"));
+        let e = st.sessions[&sid(1)].engine.as_ref().unwrap();
+        assert_eq!(e.size(), (90, 20));
+    }
+
+    #[test]
+    fn cpu_percent_from_two_samples() {
+        let mut st = with_sessions(1);
+        let t0 = Instant::now();
+        let m = |cpu_ms| {
+            HostMsg::Metrics(Metrics {
+                scope: MetricsScope::Session(sid(1)),
+                cpu_ms,
+                rss_bytes: 4096,
+                io_read_bytes: None,
+                io_write_bytes: None,
+                procs: 1,
+            })
+        };
+        st.apply_at(m(1000), t0);
+        assert_eq!(st.sessions[&sid(1)].cpu_pct, None);
+        st.apply_at(m(1500), t0 + Duration::from_secs(1));
+        let pct = st.sessions[&sid(1)].cpu_pct.unwrap();
+        assert!((pct - 50.0).abs() < 0.01, "{pct}");
+        assert_eq!(st.sessions[&sid(1)].rss, Some(4096));
+    }
+
+    fn agent(id: u64, session: u64, state: AgentState) -> AgentInfo {
+        AgentInfo {
+            id: AgentId(id),
+            session: sid(session),
+            kind: AgentKind("claude".into()),
+            pid: 1,
+            parent: None,
+            state,
+            confidence: Confidence::High,
+        }
+    }
+
+    fn item(id: u64, session: u64, ts_ms: u64) -> AttentionItem {
+        AttentionItem {
+            id: AttentionId(id),
+            kind: AttentionKind::WaitingForInput,
+            session: sid(session),
+            agent: None,
+            text: "needs you".into(),
+            ts_ms,
+        }
+    }
+
+    #[test]
+    fn view_model_rows_dots_and_attention_order() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            info(1, "ws/api"),
+            info(2, "plain"),
+            info(3, "ws/web"),
+        ]));
+        st.apply(HostMsg::Agents(vec![agent(1, 1, AgentState::Idle)]));
+        st.apply(HostMsg::AgentState {
+            agent: AgentId(1),
+            state: AgentState::WaitingForInput,
+            confidence: Confidence::High,
+        });
+        st.apply(HostMsg::Attention(item(7, 3, 2000)));
+        st.apply(HostMsg::Attention(item(8, 1, 1000)));
+        st.sync_attachments();
+        let vm = st.view_model(Instant::now());
+
+        let rows: Vec<_> = vm
+            .sessions
+            .iter()
+            .map(|r| (r.group.as_str(), r.name.as_str(), r.id.0))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![("", "plain", 2), ("ws", "api", 1), ("ws", "web", 3)]
+        );
+        let api = vm.sessions.iter().find(|r| r.id == sid(1)).unwrap();
+        assert_eq!(api.dot, Dot::Waiting);
+        assert_eq!(api.agent.as_deref(), Some("claude · waiting"));
+        assert!(api.focused && api.visible);
+        assert_eq!(api.attention, 1);
+        let plain = vm.sessions.iter().find(|r| r.id == sid(2)).unwrap();
+        assert_eq!(plain.dot, Dot::Shell);
+        assert!(plain.agent.is_none());
+
+        let order: Vec<_> = vm.attention.iter().map(|a| a.id.0).collect();
+        assert_eq!(order, vec![8, 7]);
+        assert_eq!(vm.panes.len(), 1);
+        assert_eq!(vm.panes[0].session, sid(1));
+        assert_eq!(vm.panes[0].title, "api");
+        assert_eq!(vm.panes[0].status, "claude · waiting");
+        assert!(vm.panes[0].grid.is_none());
+        assert_eq!(st.oldest_attention(), Some(AttentionId(8)));
+    }
+
+    #[test]
+    fn ended_sessions_get_the_ended_dot_and_status() {
+        let mut st = with_sessions(1);
+        st.apply(HostMsg::SessionState {
+            session: sid(1),
+            state: SessionState::Exited(Some(2)),
+        });
+        let vm = st.view_model(Instant::now());
+        assert_eq!(vm.sessions[0].dot, Dot::Ended);
+        assert_eq!(vm.panes[0].status, "exited (2)");
+    }
+
+    #[test]
+    fn grid_arc_is_cached_until_the_engine_changes() {
+        let mut st = with_sessions(1);
+        st.sync_attachments();
+        st.apply(snapshot(1, 1, "a"));
+        let now = Instant::now();
+        let g1 = st.view_model(now).panes[0].grid.clone().unwrap();
+        let g2 = st.view_model(now).panes[0].grid.clone().unwrap();
+        assert!(Arc::ptr_eq(&g1, &g2));
+        st.apply(output(1, 2, "b"));
+        let g3 = st.view_model(now).panes[0].grid.clone().unwrap();
+        assert!(!Arc::ptr_eq(&g1, &g3));
+        assert_eq!(g3.row_text(0), "ab");
+    }
+
+    #[test]
+    fn errors_show_a_banner_that_expires() {
+        let mut st = State::new();
+        let t0 = Instant::now();
+        st.apply_at(
+            HostMsg::Error {
+                code: ErrorCode::BadRequest,
+                message: "nope".into(),
+            },
+            t0,
+        );
+        assert_eq!(st.view_model(t0).banner.as_deref(), Some("nope"));
+        assert_eq!(st.view_model(t0 + Duration::from_secs(6)).banner, None);
+    }
+
+    #[test]
+    fn sidebar_scroll_clamps_and_reports_changes() {
+        let mut st = with_sessions(5);
+        assert!(!st.scroll_sidebar(1), "already at the top");
+        assert!(st.scroll_sidebar(-2));
+        assert_eq!(st.view_model(Instant::now()).sidebar_scroll, 2);
+        assert!(st.scroll_sidebar(-100));
+        assert_eq!(st.view_model(Instant::now()).sidebar_scroll, 4);
+        assert!(!st.scroll_sidebar(-1), "already at the last row");
+        assert!(st.scroll_sidebar(1));
+        assert_eq!(st.view_model(Instant::now()).sidebar_scroll, 3);
+        assert!(st.scroll_sidebar(100));
+        assert_eq!(st.view_model(Instant::now()).sidebar_scroll, 0);
+    }
+
+    #[test]
+    fn attention_scroll_clamps_and_follows_the_list() {
+        let mut st = with_sessions(3);
+        assert!(!st.scroll_attention(-1), "empty list");
+        for i in 1..=4 {
+            st.apply(HostMsg::Attention(item(i, 1, i * 1000)));
+        }
+        assert!(st.scroll_attention(-100));
+        assert_eq!(st.view_model(Instant::now()).attention_scroll, 3);
+        assert!(!st.scroll_attention(-1));
+        // The list shrinks below the offset.
+        st.apply(HostMsg::AttentionResolved { id: AttentionId(3) });
+        st.apply(HostMsg::AttentionResolved { id: AttentionId(4) });
+        let vm = st.view_model(Instant::now());
+        assert_eq!(vm.attention.len(), 2);
+        assert_eq!(vm.attention_scroll, 1);
+    }
+
+    #[test]
+    fn sidebar_offset_follows_sessions_that_disappear() {
+        let mut st = with_sessions(5);
+        st.scroll_sidebar(-4);
+        st.apply(HostMsg::SessionRemoved { session: sid(5) });
+        st.apply(HostMsg::SessionRemoved { session: sid(4) });
+        assert_eq!(st.view_model(Instant::now()).sidebar_scroll, 2);
+    }
+
+    #[test]
+    fn focusing_a_session_above_the_offset_scrolls_it_into_view() {
+        let mut st = with_sessions(6);
+        st.scroll_sidebar(-4);
+        assert!(st.focus(sid(2)));
+        assert_eq!(st.view_model(Instant::now()).sidebar_scroll, 1);
+        // Focusing one below the offset leaves it alone.
+        assert!(st.focus(sid(6)));
+        assert_eq!(st.view_model(Instant::now()).sidebar_scroll, 1);
+    }
+
+    #[test]
+    fn focus_next_wraps_and_toggles_work() {
+        let mut st = with_sessions(3);
+        st.focus_next(-1);
+        assert_eq!(st.focused, Some(sid(3)));
+        st.focus_next(1);
+        assert_eq!(st.focused, Some(sid(1)));
+        st.toggle_layout();
+        assert_eq!(st.layout, LayoutMode::Grid);
+        st.toggle_right_panel();
+        assert!(!st.show_right_panel);
+        assert_eq!(
+            st.close_focused(),
+            Some(ClientMsg::Kill { session: sid(1) })
+        );
+    }
+
+    fn set_state(st: &mut State, id: u64, state: SessionState) {
+        st.apply(HostMsg::SessionState {
+            session: sid(id),
+            state,
+        });
+    }
+
+    #[test]
+    fn pane_note_says_what_happened_to_the_session() {
+        let rm = "Ctrl+Shift+W removes it";
+        let cases = [
+            (SessionState::Booting, "Attaching…".to_string()),
+            (SessionState::Running, "Attaching…".to_string()),
+            (
+                SessionState::Exited(Some(3)),
+                format!("Session ended (exit code 3) · {rm}"),
+            ),
+            (SessionState::Exited(None), format!("Session ended · {rm}")),
+            (SessionState::Killed, format!("Session killed · {rm}")),
+            (
+                SessionState::Lost,
+                format!("Lost when the host restarted; its screen is gone · {rm}"),
+            ),
+        ];
+        for (state, note) in cases {
+            let mut st = with_sessions(1);
+            set_state(&mut st, 1, state);
+            let vm = st.view_model(Instant::now());
+            assert_eq!(vm.panes[0].note, note, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn close_focused_kills_running_and_forgets_finished() {
+        let cases = [
+            (SessionState::Booting, true),
+            (SessionState::Running, true),
+            (SessionState::Exited(Some(0)), false),
+            (SessionState::Exited(None), false),
+            (SessionState::Killed, false),
+            (SessionState::Lost, false),
+        ];
+        for (state, active) in cases {
+            let mut st = with_sessions(1);
+            set_state(&mut st, 1, state);
+            assert_eq!(st.focused_is_active(), active, "{state:?}");
+            let want = if active {
+                ClientMsg::Kill { session: sid(1) }
+            } else {
+                ClientMsg::Forget { session: sid(1) }
+            };
+            assert_eq!(st.close_focused(), Some(want), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn close_focused_is_none_without_focus() {
+        let st = State::new();
+        assert!(!st.focused_is_active());
+        assert_eq!(st.close_focused(), None);
+    }
+
+    #[test]
+    fn new_sessions_take_the_lowest_free_shell_name() {
+        let mut st = State::new();
+        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-1");
+        st.apply(HostMsg::SessionCreated(info(1, "shell-1")));
+        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-2");
+        st.apply(HostMsg::SessionCreated(info(2, "shell-2")));
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-1");
+        assert_eq!(st.pending_focus.as_deref(), Some("shell-1"));
+    }
+
+    #[test]
+    fn workspace_session_names_do_not_block_plain_shell_names() {
+        let mut st = State::new();
+        st.apply(HostMsg::SessionCreated(info(1, "ws/shell-1")));
+        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-1");
+    }
+
+    #[test]
+    fn a_new_native_session_starts_in_the_user_home() {
+        let mut st = State::new();
+        let spec = st.new_session_spec("windows", None, Some(r"C:\Users\dev"));
+        assert_eq!(spec.kind, SessionKind::Native);
+        assert_eq!(spec.cwd.as_deref(), Some(r"C:\Users\dev"));
+        // Without a home there is nothing better than what the app inherited.
+        assert_eq!(st.new_session_spec("windows", None, None).cwd, None);
+        assert_eq!(st.new_session_spec("windows", None, Some("")).cwd, None);
+        // A WSL session starts in the guest's own home, not in a Windows path.
+        let wsl = st.new_session_spec("linux", Some("wsl"), Some(r"C:\Users\dev"));
+        assert!(matches!(wsl.kind, SessionKind::Wsl { .. }));
+        assert_eq!(wsl.cwd, None);
+    }
+
+    #[test]
+    fn open_attention_focuses_and_acks() {
+        let mut st = with_sessions(2);
+        st.apply(HostMsg::Attention(item(4, 2, 10)));
+        let out = st.open_attention(AttentionId(4));
+        assert_eq!(st.focused, Some(sid(2)));
+        assert_eq!(out, vec![ClientMsg::AckAttention { id: AttentionId(4) }]);
+    }
+
+    #[test]
+    fn focused_text_and_age_labels() {
+        let mut st = with_sessions(1);
+        st.sync_attachments();
+        st.apply(snapshot(1, 1, "one\r\ntwo"));
+        assert_eq!(st.focused_text().as_deref(), Some("one\ntwo"));
+        assert_eq!(age_label(12_000), "12s");
+        assert_eq!(age_label(180_000), "3m");
+        assert_eq!(age_label(3_700_000), "1h");
+    }
+
+    #[test]
+    fn disconnect_clears_attachment_flags() {
+        let mut st = with_sessions(1);
+        st.sync_attachments();
+        st.on_disconnected("gone".into());
+        assert!(!st.sessions[&sid(1)].attached);
+        assert_eq!(
+            st.sync_attachments(),
+            vec![ClientMsg::Attach {
+                session: sid(1),
+                from_seq: None
+            }]
+        );
+    }
+    fn selected_state() -> State {
+        let mut st = with_sessions(1);
+        st.sync_attachments();
+        st.apply(snapshot(1, 1, "hello world"));
+        st
+    }
+
+    #[test]
+    fn selection_changes_cell_backgrounds_in_the_pane_snapshot() {
+        let mut st = selected_state();
+        let now = Instant::now();
+        let plain = st.view_model(now).panes[0].grid.clone().unwrap();
+        st.selection_press(sid(1), 6, 0, 1);
+        assert!(st.selection.is_none(), "a plain press selects nothing yet");
+        assert!(!st.selection_drag(6, 0), "no movement, no selection");
+        assert!(st.selection_drag(10, 0));
+        st.selection_release();
+        let g = st.view_model(now).panes[0].grid.clone().unwrap();
+        let sel_bg = Theme::menel().selection;
+        assert_eq!(g.cells[5].bg, plain.cells[5].bg);
+        for c in 6..=10 {
+            assert_eq!(g.cells[c].bg, sel_bg, "col {c}");
+            assert_eq!(g.cells[c].ch, plain.cells[c].ch);
+        }
+        assert_eq!(g.cells[11].bg, plain.cells[11].bg);
+        assert_eq!(st.selected_text().as_deref(), Some("world"));
+        // The cached grid itself is untouched.
+        st.clear_selection();
+        let again = st.view_model(now).panes[0].grid.clone().unwrap();
+        assert_eq!(again.cells[6].bg, plain.cells[6].bg);
+    }
+
+    #[test]
+    fn double_and_triple_click_select_word_and_line() {
+        let mut st = selected_state();
+        st.selection_press(sid(1), 2, 0, 2);
+        assert_eq!(st.selected_text().as_deref(), Some("hello"));
+        st.selection_press(sid(1), 2, 0, 3);
+        assert_eq!(st.selected_text().as_deref(), Some("hello world"));
+        // A plain press clears it.
+        st.selection_press(sid(1), 2, 0, 1);
+        assert_eq!(st.selected_text(), None);
+    }
+
+    #[test]
+    fn output_focus_change_and_typing_clear_the_selection() {
+        let mut st = selected_state();
+        st.selection_press(sid(1), 0, 0, 2);
+        assert!(st.selection.is_some());
+        st.apply(output(1, 2, "!"));
+        assert!(st.selection.is_none());
+
+        let mut st = with_sessions(2);
+        st.sync_attachments();
+        st.apply(snapshot(1, 1, "abc"));
+        st.selection_press(sid(1), 0, 0, 3);
+        assert!(st.focus(sid(2)));
+        assert!(st.selection.is_none());
+
+        let mut st = selected_state();
+        st.selection_press(sid(1), 0, 0, 3);
+        st.clear_selection();
+        assert!(st.selection.is_none());
+    }
+
+    #[test]
+    fn output_keeps_a_selection_made_while_scrolled() {
+        let mut st = with_sessions(1);
+        st.sync_attachments();
+        let mut text = String::new();
+        for i in 0..60 {
+            text.push_str(&format!("line{i}\r\n"));
+        }
+        st.apply(snapshot(1, 1, &text));
+        st.scroll_session(sid(1), 5);
+        let _ = st.view_model(Instant::now());
+        st.selection_press(sid(1), 0, 0, 3);
+        assert!(st.selection.is_some());
+        st.apply(output(1, 2, "x"));
+        assert!(st.selection.is_some());
+    }
+
+    #[test]
+    fn copy_covers_scrollback_and_ignores_the_view_offset() {
+        let mut st = with_sessions(1);
+        st.sync_attachments();
+        let mut text = String::new();
+        for i in 0..60 {
+            text.push_str(&format!("line{i:02}\r\n"));
+        }
+        st.apply(snapshot(1, 1, &text));
+        // 24 rows: the cursor sits on line 23 (blank), "line59" on line 22, "line37" on line 0.
+        st.scroll_session(sid(1), 30);
+        let _ = st.view_model(Instant::now());
+        // From a scrollback line (-3 = "line34") to a screen line (1 = "line38").
+        st.selection = Some(Selection {
+            session: sid(1),
+            anchor: (0, -3),
+            head: (5, 1),
+        });
+        let all = "line34\nline35\nline36\nline37\nline38";
+        assert_eq!(st.selected_text().as_deref(), Some(all));
+        st.scroll_session(sid(1), -30);
+        let _ = st.view_model(Instant::now());
+        assert_eq!(st.selected_text().as_deref(), Some(all));
+    }
+
+    #[test]
+    fn workspace_sets_the_title_and_focuses_its_first_session() {
+        let mut st = State::new();
+        st.set_workspace("demo".into(), Some("demo/api".into()));
+        assert_eq!(st.view_model(Instant::now()).title, "demo");
+        st.apply(HostMsg::Sessions(vec![
+            info(1, "other"),
+            info(2, "demo/web"),
+        ]));
+        assert_eq!(st.focused, Some(sid(1)));
+        // The spawned first session arrives and takes the focus once.
+        st.apply(HostMsg::SessionCreated(info(3, "demo/api")));
+        assert_eq!(st.focused, Some(sid(3)));
+        st.focus(sid(1));
+        st.apply(HostMsg::SessionCreated(info(4, "demo/api")));
+        assert_eq!(st.focused, Some(sid(1)));
+    }
+
+    #[test]
+    fn workspace_focuses_an_existing_live_session() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            info(1, "other"),
+            info(2, "demo/api"),
+        ]));
+        st.set_workspace("demo".into(), Some("demo/api".into()));
+        assert_eq!(st.focused, Some(sid(2)));
+    }
+}

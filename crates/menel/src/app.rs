@@ -1,0 +1,971 @@
+//! Window, host connection and event loop.
+//!
+//! The winit loop runs on the main thread and never waits for I/O: a connector thread starts or
+//! reaches the host and hands the connected [`Client`] over as a [`UserEvent`]; the client's
+//! reader thread wakes the loop for every host message. Closing the window leaves the sessions
+//! running in the host.
+//!
+//! Nothing is ever sent to a session except the user's keys, paste, focus reports and clicks or
+//! wheel over a program that enabled mouse reporting (ADR-0005 §5). The only automatic action is
+//! the `Spawn` of the missing sessions of `--workspace`.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use menel_client::{Client, HostLaunch, Recv, ensure_host};
+use menel_ipc::msg::{ClientMsg, HostMsg, SessionId, SessionInfo, Size};
+use menel_render::{Rect, Renderer};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
+use winit::window::{Window, WindowId};
+
+use crate::input::{self, Key, Mods, MouseBtn, MouseEvent};
+use crate::keys::{self, KillConfirm, Shortcut};
+use crate::selection::{self, ClickTracker};
+use crate::state::State;
+use crate::view;
+use crate::view::vm::{Hit, HitRegion, ViewConfig};
+use crate::workspace;
+
+/// Client name announced to the host. It does not start with `tty:`: the host answers terminal
+/// queries on behalf of this UI.
+const CLIENT_NAME: &str = "ui:menel";
+/// Terminal font size in logical pixels.
+const TERM_FONT_LOGICAL: f32 = 14.0;
+/// How long the connector waits for the host to start.
+const HOST_START_TIMEOUT: Duration = Duration::from_secs(8);
+/// Pause before reconnecting.
+const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+/// Lines scrolled per wheel step.
+const WHEEL_LINES: f32 = 3.0;
+
+/// Events sent to the loop from other threads.
+enum UserEvent {
+    /// The reader thread queued host messages (or the connection closed).
+    Host,
+    /// The connector reached the host.
+    Connected(Client),
+    /// The connector could not reach the host; it retries by itself.
+    ConnectFailed(String),
+}
+
+/// Runs the application; returns the process exit code.
+pub fn run(host: String, workspace: Option<PathBuf>) -> ExitCode {
+    let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("menel: cannot create the event loop: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = App::new(host, workspace, event_loop.create_proxy());
+    if let Err(e) = event_loop.run_app(&mut app) {
+        eprintln!("menel: event loop error: {e}");
+        return ExitCode::FAILURE;
+    }
+    if app.failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Starts (or reaches) the host and delivers a client; retries on request after a loss.
+fn spawn_connector(host: String, proxy: EventLoopProxy<UserEvent>, retry: Receiver<()>) {
+    thread::spawn(move || {
+        loop {
+            match connect(&host, &proxy) {
+                Ok(client) => {
+                    if proxy.send_event(UserEvent::Connected(client)).is_err() {
+                        return;
+                    }
+                    // Connected: wait until the UI reports the connection lost.
+                    if retry.recv().is_err() {
+                        return;
+                    }
+                    thread::sleep(RECONNECT_DELAY);
+                }
+                Err(msg) => {
+                    if proxy.send_event(UserEvent::ConnectFailed(msg)).is_err() {
+                        return;
+                    }
+                    thread::sleep(RECONNECT_DELAY);
+                }
+            }
+        }
+    });
+}
+
+/// `ensure_host` leaves the host ready; the definitive client then wakes the loop on messages.
+fn connect(host: &str, proxy: &EventLoopProxy<UserEvent>) -> Result<Client, String> {
+    let launch = HostLaunch::default_for(host).map_err(|e| e.to_string())?;
+    let (probe, _started) =
+        ensure_host(host, CLIENT_NAME, &launch, HOST_START_TIMEOUT).map_err(|e| e.to_string())?;
+    drop(probe);
+    let p = proxy.clone();
+    Client::connect_notify(
+        host,
+        CLIENT_NAME,
+        Box::new(move || {
+            let _ = p.send_event(UserEvent::Host);
+        }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// What the pressed mouse button is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// A drag selection with the left button.
+    Select,
+    /// The button was reported to a program; the release goes to the same session.
+    Report(SessionId, MouseBtn),
+}
+
+struct App {
+    host: String,
+    /// `--workspace` still to start (taken once, with the first session list).
+    workspace: Option<PathBuf>,
+    clicks: ClickTracker,
+    held: Option<Held>,
+    /// Last cell reported to a program as pointer motion, to report only changes.
+    last_motion: Option<(SessionId, (u16, u16))>,
+    /// Fraction of a wheel notch not reported yet.
+    wheel_accum: f32,
+    proxy: EventLoopProxy<UserEvent>,
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+    state: State,
+    client: Option<Client>,
+    retry_tx: Option<Sender<()>>,
+    hits: Vec<HitRegion>,
+    mods: Mods,
+    cursor: (f32, f32),
+    clipboard: Option<arboard::Clipboard>,
+    kill: KillConfirm,
+    cfg: ViewConfig,
+    /// Surface size in physical pixels.
+    size: (u32, u32),
+    /// Startup or fatal render failure: exit with an error code.
+    failed: bool,
+}
+
+impl App {
+    fn new(host: String, workspace: Option<PathBuf>, proxy: EventLoopProxy<UserEvent>) -> Self {
+        Self {
+            host,
+            workspace,
+            clicks: ClickTracker::default(),
+            held: None,
+            last_motion: None,
+            wheel_accum: 0.0,
+            proxy,
+            window: None,
+            renderer: None,
+            state: State::new(),
+            client: None,
+            retry_tx: None,
+            hits: Vec::new(),
+            mods: Mods::default(),
+            cursor: (0.0, 0.0),
+            clipboard: None,
+            kill: KillConfirm::default(),
+            cfg: ViewConfig {
+                scale: 1.0,
+                term_font_px: TERM_FONT_LOGICAL,
+                cell: (8.0, 16.0),
+            },
+            size: (1, 1),
+            failed: false,
+        }
+    }
+
+    fn redraw(&self) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    /// Writes messages to the host; a lost connection is reported by the reader thread.
+    fn send(&mut self, msgs: Vec<ClientMsg>) {
+        if let Some(c) = self.client.as_mut() {
+            for m in msgs {
+                let _ = c.send(m);
+            }
+        }
+    }
+
+    fn banner(&mut self, text: String) {
+        self.state.set_banner(text, Instant::now());
+    }
+
+    // ----- layout and state changes ----------------------------------------------------------
+
+    /// Recomputes the view configuration and the terminal size of each visible pane.
+    fn relayout(&mut self) {
+        let (Some(window), Some(renderer)) = (self.window.as_ref(), self.renderer.as_mut()) else {
+            return;
+        };
+        let scale = window.scale_factor() as f32;
+        let font = TERM_FONT_LOGICAL * scale;
+        let cell = renderer.cell_size(font);
+        self.cfg = ViewConfig {
+            scale,
+            term_font_px: font,
+            cell,
+        };
+        let visible = self.state.visible();
+        let rects = view::pane_rects(
+            self.size.0 as f32,
+            self.size.1 as f32,
+            self.state.layout,
+            visible.len(),
+            self.state.show_right_panel,
+            &self.cfg,
+        );
+        let sizes: Vec<(SessionId, Size)> = visible
+            .iter()
+            .zip(rects)
+            .map(|(id, r)| {
+                let cols = ((r.w / cell.0).floor() as u16).max(2);
+                let rows = ((r.h / cell.1).floor() as u16).max(1);
+                (*id, Size { cols, rows })
+            })
+            .collect();
+        let msgs = self.state.resize_visible(&sizes);
+        self.send(msgs);
+    }
+
+    /// After anything that can change focus, layout or the session list: attach/detach, resize,
+    /// release renderer caches, redraw.
+    fn after_change(&mut self, mut msgs: Vec<ClientMsg>) {
+        msgs.extend(self.state.sync_attachments());
+        self.send(msgs);
+        self.relayout();
+        if let Some(r) = self.renderer.as_mut() {
+            for id in self.state.take_forgotten() {
+                r.forget_grid(id);
+            }
+        }
+        self.redraw();
+    }
+
+    fn drain_host(&mut self) {
+        let mut out = Vec::new();
+        let mut closed = false;
+        let mut got_list = false;
+        if let Some(c) = &self.client {
+            while let Some(r) = c.try_recv() {
+                match r {
+                    Recv::Msg((at, m)) => {
+                        got_list |= matches!(m, HostMsg::Sessions(_));
+                        out.extend(self.state.apply_at(m, at));
+                    }
+                    Recv::Closed => {
+                        closed = true;
+                        break;
+                    }
+                    Recv::Timeout => {}
+                }
+            }
+        }
+        if closed {
+            self.client = None;
+            self.state
+                .on_disconnected("connection to the host was lost".into());
+            if let Some(tx) = &self.retry_tx {
+                let _ = tx.send(());
+            }
+        }
+        if got_list {
+            out.extend(self.start_workspace());
+        }
+        self.after_change(out);
+    }
+
+    /// Loads `--workspace` (once) and returns the `Spawn` of its sessions that are not running.
+    fn start_workspace(&mut self) -> Vec<ClientMsg> {
+        let Some(path) = self.workspace.take() else {
+            return Vec::new();
+        };
+        let existing: Vec<SessionInfo> = self
+            .state
+            .sessions
+            .values()
+            .map(|s| s.info.clone())
+            .collect();
+        let shell = std::env::var("SHELL").ok();
+        match workspace::prepare(&path, &existing, std::env::consts::OS, shell.as_deref()) {
+            Ok(l) => {
+                self.state.set_workspace(l.name, l.first);
+                if !l.warnings.is_empty() {
+                    self.banner(format!("menel.toml: {}", l.warnings.join("; ")));
+                }
+                l.specs.into_iter().map(ClientMsg::Spawn).collect()
+            }
+            Err(e) => {
+                self.banner(e);
+                Vec::new()
+            }
+        }
+    }
+
+    // ----- input -----------------------------------------------------------------------------
+
+    /// Sends user input to the focused session and returns its view to the live screen.
+    fn send_input(&mut self, bytes: Vec<u8>) {
+        let Some(session) = self.state.focused else {
+            return;
+        };
+        self.state.clear_selection();
+        self.state.scroll_focused_to_bottom();
+        self.send(vec![ClientMsg::Input { session, bytes }]);
+        self.redraw();
+    }
+
+    fn type_key(&mut self, key: Key) {
+        let modes = self.state.focused_modes().unwrap_or_default();
+        if let Some(bytes) = input::encode(&key, self.mods, modes) {
+            self.send_input(bytes);
+        }
+    }
+
+    fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
+        if self.clipboard.is_none() {
+            match arboard::Clipboard::new() {
+                Ok(c) => self.clipboard = Some(c),
+                Err(e) => self.banner(format!("clipboard unavailable: {e}")),
+            }
+        }
+        self.clipboard.as_mut()
+    }
+
+    fn copy_text(&mut self, text: String) {
+        let lines = text.lines().count();
+        if let Some(cb) = self.clipboard() {
+            match cb.set_text(text) {
+                Ok(()) => self.banner(format!("Copied {lines} lines")),
+                Err(e) => self.banner(format!("copy failed: {e}")),
+            }
+        }
+        self.redraw();
+    }
+
+    fn paste(&mut self) {
+        let text = self.clipboard().map(|cb| cb.get_text());
+        match text {
+            Some(Ok(t)) if !t.is_empty() => {
+                let modes = self.state.focused_modes().unwrap_or_default();
+                self.send_input(input::encode_paste(&t, modes));
+            }
+            Some(Err(e)) => {
+                self.banner(format!("paste failed: {e}"));
+                self.redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn run_shortcut(&mut self, sc: Shortcut) {
+        match sc {
+            Shortcut::NewSession => self.spawn_session(),
+            Shortcut::KillFocused => {
+                if let Some(id) = self.state.focused {
+                    let name = self.state.focused_name().unwrap_or_default();
+                    if !self.state.focused_is_active() {
+                        // Nothing can be lost: remove the finished session straight away.
+                        let msgs: Vec<_> = self.state.close_focused().into_iter().collect();
+                        self.send(msgs);
+                        self.banner(format!("Removed {name}"));
+                    } else if self.kill.press(id, Instant::now()) {
+                        let msgs: Vec<_> = self.state.close_focused().into_iter().collect();
+                        self.send(msgs);
+                        self.banner(format!("Killing {name}"));
+                    } else {
+                        self.banner(format!("Press Ctrl+Shift+W again to kill {name}"));
+                    }
+                    self.redraw();
+                }
+            }
+            Shortcut::ToggleLayout => {
+                self.state.toggle_layout();
+                self.after_change(Vec::new());
+            }
+            Shortcut::ToggleRightPanel => {
+                self.state.toggle_right_panel();
+                self.after_change(Vec::new());
+            }
+            Shortcut::OpenAttention => {
+                if let Some(id) = self.state.oldest_attention() {
+                    let msgs = self.state.open_attention(id);
+                    self.after_change(msgs);
+                }
+            }
+            Shortcut::Copy => {
+                // The selection if there is one, else the visible screen.
+                if let Some(text) = self
+                    .state
+                    .selected_text()
+                    .or_else(|| self.state.focused_text())
+                {
+                    self.copy_text(text);
+                }
+            }
+            Shortcut::Paste => self.paste(),
+            Shortcut::ScrollUp | Shortcut::ScrollDown => {
+                let half = i32::from(self.state.focused_rows().unwrap_or(24) / 2).max(1);
+                self.state.scroll_focused(if sc == Shortcut::ScrollUp {
+                    half
+                } else {
+                    -half
+                });
+                self.redraw();
+            }
+            Shortcut::NextSession | Shortcut::PrevSession => {
+                let d = if sc == Shortcut::NextSession { 1 } else { -1 };
+                if self.state.focus_next(d) {
+                    self.after_change(Vec::new());
+                }
+            }
+        }
+    }
+
+    fn spawn_session(&mut self) {
+        let shell = std::env::var("SHELL").ok();
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .ok();
+        let spec =
+            self.state
+                .new_session_spec(std::env::consts::OS, shell.as_deref(), home.as_deref());
+        self.send(vec![ClientMsg::Spawn(spec)]);
+    }
+
+    fn click(&mut self) {
+        let (x, y) = self.cursor;
+        let Some(hit) = self
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.rect.contains(x, y))
+            .map(|h| h.hit)
+        else {
+            return;
+        };
+        match hit {
+            Hit::Session(id) | Hit::Pane(id) => {
+                if self.state.focus(id) {
+                    self.after_change(Vec::new());
+                }
+            }
+            Hit::NewSession => self.spawn_session(),
+            Hit::ToggleLayout => {
+                self.state.toggle_layout();
+                self.after_change(Vec::new());
+            }
+            Hit::ToggleRightPanel => {
+                self.state.toggle_right_panel();
+                self.after_change(Vec::new());
+            }
+            Hit::AttentionOpen(id) => {
+                let msgs = self.state.open_attention(id);
+                self.after_change(msgs);
+            }
+            Hit::AttentionDismiss(id) => {
+                let msg = self.state.ack(id);
+                self.send(vec![msg]);
+            }
+        }
+    }
+
+    // ----- mouse -----------------------------------------------------------------------------
+
+    /// Visible sessions with their content rects, from the current layout.
+    fn panes(&self) -> Vec<(SessionId, Rect)> {
+        let visible = self.state.visible();
+        let rects = view::pane_rects(
+            self.size.0 as f32,
+            self.size.1 as f32,
+            self.state.layout,
+            visible.len(),
+            self.state.show_right_panel,
+            &self.cfg,
+        );
+        visible.into_iter().zip(rects).collect()
+    }
+
+    /// The pane content under the cursor: session, rect and cell.
+    fn pane_at(&self) -> Option<(SessionId, Rect, (u16, u16))> {
+        let (x, y) = self.cursor;
+        self.panes().into_iter().find_map(|(id, r)| {
+            selection::cell_at(&r, self.cfg.cell, x, y).map(|cell| (id, r, cell))
+        })
+    }
+
+    fn send_to(&mut self, session: SessionId, bytes: Vec<u8>) {
+        self.send(vec![ClientMsg::Input { session, bytes }]);
+    }
+
+    fn mouse_button(&mut self, st: ElementState, button: MouseButton) {
+        let btn = match button {
+            MouseButton::Left => MouseBtn::Left,
+            MouseButton::Right => MouseBtn::Right,
+            MouseButton::Middle => MouseBtn::Middle,
+            _ => return,
+        };
+        if st == ElementState::Released {
+            self.mouse_release(btn);
+        } else {
+            self.mouse_press(btn);
+        }
+    }
+
+    fn mouse_release(&mut self, btn: MouseBtn) {
+        self.last_motion = None;
+        match self.held {
+            Some(Held::Select) if btn == MouseBtn::Left => {
+                self.held = None;
+                self.state.selection_release();
+            }
+            Some(Held::Report(session, b)) if b == btn => {
+                self.held = None;
+                let Some((_, rect)) = self.panes().into_iter().find(|(id, _)| *id == session)
+                else {
+                    return;
+                };
+                let (x, y) = self.cursor;
+                let (col, row) = selection::cell_clamped(&rect, self.cfg.cell, x, y);
+                let modes = self.state.session_modes(session).unwrap_or_default();
+                if modes.mouse_reporting
+                    && let Some(bytes) =
+                        input::encode_mouse(MouseEvent::Release(btn), self.mods, col, row, modes)
+                {
+                    self.send_to(session, bytes);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_press(&mut self, btn: MouseBtn) {
+        self.last_motion = None;
+        let Some((id, _, (col, row))) = self.pane_at() else {
+            // Chrome: sidebar, buttons, pane headers.
+            if btn == MouseBtn::Left {
+                self.click();
+            }
+            return;
+        };
+        let modes = self.state.session_modes(id).unwrap_or_default();
+        if self.state.focus(id) {
+            self.after_change(Vec::new());
+        }
+        // Shift always selects, whatever the program asked for.
+        if modes.mouse_reporting && !self.mods.shift {
+            if let Some(bytes) =
+                input::encode_mouse(MouseEvent::Press(btn), self.mods, col, row, modes)
+            {
+                self.send_to(id, bytes);
+            }
+            self.held = Some(Held::Report(id, btn));
+            return;
+        }
+        match btn {
+            MouseBtn::Left => {
+                let count = self.clicks.register(Instant::now(), id, (col, row));
+                self.state.selection_press(id, col, row, count);
+                self.held = (count == 1).then_some(Held::Select);
+                self.redraw();
+            }
+            MouseBtn::Right => {
+                if self.state.selection.is_some() {
+                    if let Some(text) = self.state.selected_text() {
+                        self.copy_text(text);
+                    }
+                    self.state.clear_selection();
+                    self.redraw();
+                } else {
+                    self.paste();
+                }
+            }
+            MouseBtn::Middle => {}
+        }
+    }
+
+    fn pointer_moved(&mut self) {
+        match self.held {
+            Some(Held::Select) => self.drag_selection(),
+            Some(Held::Report(session, btn)) => self.report_motion(session, Some(btn)),
+            None => self.report_hover(),
+        }
+    }
+
+    /// Selection drag. Past the top of the pane the view scrolls up, past the bottom it scrolls
+    /// back down (only while scrolled back), `edge_scroll_lines` lines per event. There is no
+    /// timer: the scrolling happens on pointer-move events, so it stops when the mouse stops.
+    fn drag_selection(&mut self) {
+        let Some(session) = self.state.drag_session() else {
+            return;
+        };
+        let Some((_, rect)) = self.panes().into_iter().find(|(id, _)| *id == session) else {
+            return;
+        };
+        let (x, y) = self.cursor;
+        let lines = selection::edge_scroll_lines(&rect, self.cfg.cell.1, y);
+        let scrolls = lines > 0 || (lines < 0 && self.state.session_display_offset(session) > 0);
+        if scrolls {
+            self.state.scroll_session(session, lines);
+        }
+        let (col, row) = selection::cell_clamped(&rect, self.cfg.cell, x, y);
+        if self.state.selection_drag(col, row) || scrolls {
+            self.redraw();
+        }
+    }
+
+    /// Reports motion to `session` (a button held when `btn` is `Some`) when the program asked
+    /// for drag (1002) or motion (1003) reports and the pointer entered another cell.
+    fn report_motion(&mut self, session: SessionId, btn: Option<MouseBtn>) {
+        let modes = self.state.session_modes(session).unwrap_or_default();
+        let wanted = modes.mouse_motion || (btn.is_some() && modes.mouse_drag);
+        if !wanted {
+            return;
+        }
+        let Some((_, rect)) = self.panes().into_iter().find(|(id, _)| *id == session) else {
+            return;
+        };
+        let (x, y) = self.cursor;
+        let cell = selection::cell_clamped(&rect, self.cfg.cell, x, y);
+        if self.last_motion == Some((session, cell)) {
+            return;
+        }
+        self.last_motion = Some((session, cell));
+        if let Some(bytes) =
+            input::encode_mouse(MouseEvent::Motion(btn), self.mods, cell.0, cell.1, modes)
+        {
+            self.send_to(session, bytes);
+        }
+    }
+
+    /// Pointer motion with no button held: reported only to a pane whose program asked for all
+    /// motion (1003), and never while Shift is held (Shift means "select").
+    fn report_hover(&mut self) {
+        let Some((id, _, cell)) = self.pane_at() else {
+            self.last_motion = None;
+            return;
+        };
+        let modes = self.state.session_modes(id).unwrap_or_default();
+        if !modes.mouse_motion || self.mods.shift {
+            self.last_motion = None;
+            return;
+        }
+        if self.last_motion == Some((id, cell)) {
+            return;
+        }
+        self.report_motion(id, None);
+    }
+
+    /// Whole wheel notches to deliver now (positive = up); keeps the remainder.
+    fn wheel_notches(&mut self, delta: MouseScrollDelta) -> i32 {
+        self.wheel_accum += match delta {
+            MouseScrollDelta::LineDelta(_, y) => y,
+            MouseScrollDelta::PixelDelta(p) => p.y as f32 / (self.cfg.cell.1 * WHEEL_LINES),
+        };
+        let n = self.wheel_accum.trunc();
+        self.wheel_accum -= n;
+        n as i32
+    }
+
+    /// Wheel over a side panel: one notch scrolls one row or card.
+    fn wheel_panel(&mut self, delta: MouseScrollDelta) {
+        let (x, y) = self.cursor;
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let Some(panel) = view::panel_at(x, y, w, h, self.state.show_right_panel, &self.cfg) else {
+            return;
+        };
+        let n = self.wheel_notches(delta);
+        if n == 0 {
+            return;
+        }
+        let changed = match panel {
+            view::Panel::Sidebar => self.state.scroll_sidebar(n),
+            view::Panel::Attention => self.state.scroll_attention(n),
+        };
+        if changed {
+            self.redraw();
+        }
+    }
+
+    fn wheel(&mut self, delta: MouseScrollDelta) {
+        let Some((id, rect, (col, row))) = self.pane_at() else {
+            self.wheel_panel(delta);
+            return;
+        };
+        let Some(modes) = self.state.session_modes(id) else {
+            return;
+        };
+        if modes.mouse_reporting && !self.mods.shift {
+            // The program owns the wheel.
+            let n = self.wheel_notches(delta);
+            if n == 0 {
+                return;
+            }
+            let ev = if n > 0 {
+                MouseEvent::WheelUp
+            } else {
+                MouseEvent::WheelDown
+            };
+            if let Some(one) = input::encode_mouse(ev, self.mods, col, row, modes) {
+                self.send_to(id, one.repeat(n.unsigned_abs() as usize));
+            }
+        } else if modes.alt_screen {
+            let n = self.wheel_notches(delta);
+            if n != 0 {
+                let bytes = input::wheel_arrows(n > 0, n.unsigned_abs(), modes);
+                self.send_to(id, bytes);
+            }
+        } else {
+            let lines = match delta {
+                MouseScrollDelta::LineDelta(_, y) => y * WHEEL_LINES,
+                MouseScrollDelta::PixelDelta(p) => p.y as f32 / self.cfg.cell.1,
+            };
+            let lines = lines.round() as i32;
+            if lines != 0 {
+                self.state.scroll_session(id, lines);
+                if self.held == Some(Held::Select) && self.state.drag_session() == Some(id) {
+                    // The text under the pointer changed: keep the selection under it.
+                    let (x, y) = self.cursor;
+                    let (c, r) = selection::cell_clamped(&rect, self.cfg.cell, x, y);
+                    self.state.selection_drag(c, r);
+                }
+                self.redraw();
+            }
+        }
+    }
+
+    fn draw(&mut self) {
+        let now = Instant::now();
+        let vm = self.state.view_model(now);
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let (frame, hits) = view::build(&vm, w, h, &self.cfg, &mut |t, s, r, b| {
+            renderer.measure(t, s, r, b)
+        });
+        self.hits = hits;
+        if let Err(e) = renderer.render(&frame) {
+            self.banner(format!("render error: {e}"));
+        }
+    }
+}
+
+/// Maps a winit key event to a terminal key. Ctrl and Alt use the logical key so the result does
+/// not depend on control characters in `text`; otherwise `text` carries layout and compose
+/// results.
+fn map_key(event: &winit::event::KeyEvent, mods: Mods) -> Option<Key> {
+    let text = event
+        .text
+        .as_ref()
+        .map(|t| t.to_string())
+        .filter(|t| !t.is_empty() && t.chars().all(|c| !c.is_control()));
+    Some(match &event.logical_key {
+        WKey::Named(n) => match n {
+            NamedKey::Enter => Key::Enter,
+            NamedKey::Backspace => Key::Backspace,
+            NamedKey::Tab => Key::Tab,
+            NamedKey::Escape => Key::Escape,
+            NamedKey::ArrowUp => Key::Up,
+            NamedKey::ArrowDown => Key::Down,
+            NamedKey::ArrowLeft => Key::Left,
+            NamedKey::ArrowRight => Key::Right,
+            NamedKey::Home => Key::Home,
+            NamedKey::End => Key::End,
+            NamedKey::PageUp => Key::PageUp,
+            NamedKey::PageDown => Key::PageDown,
+            NamedKey::Insert => Key::Insert,
+            NamedKey::Delete => Key::Delete,
+            NamedKey::Space => Key::Char(" ".into()),
+            NamedKey::F1 => Key::F(1),
+            NamedKey::F2 => Key::F(2),
+            NamedKey::F3 => Key::F(3),
+            NamedKey::F4 => Key::F(4),
+            NamedKey::F5 => Key::F(5),
+            NamedKey::F6 => Key::F(6),
+            NamedKey::F7 => Key::F(7),
+            NamedKey::F8 => Key::F(8),
+            NamedKey::F9 => Key::F(9),
+            NamedKey::F10 => Key::F(10),
+            NamedKey::F11 => Key::F(11),
+            NamedKey::F12 => Key::F(12),
+            _ if !mods.ctrl && !mods.alt => Key::Char(text?),
+            _ => return None,
+        },
+        WKey::Character(s) => {
+            if mods.ctrl || mods.alt {
+                Key::Char(s.to_string())
+            } else {
+                Key::Char(text.unwrap_or_else(|| s.to_string()))
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn mods_from(m: ModifiersState) -> Mods {
+    Mods {
+        ctrl: m.control_key(),
+        alt: m.alt_key(),
+        shift: m.shift_key(),
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("MENEL")
+            .with_inner_size(LogicalSize::new(1440.0, 900.0))
+            .with_min_inner_size(LogicalSize::new(900.0, 560.0));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                eprintln!("menel: cannot create the window: {e}");
+                self.failed = true;
+                event_loop.exit();
+                return;
+            }
+        };
+        window.set_ime_allowed(true);
+        let size = window.inner_size();
+        let renderer = match Renderer::new(window.clone(), size.width, size.height) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("menel: cannot start the renderer: {e}");
+                self.failed = true;
+                event_loop.exit();
+                return;
+            }
+        };
+        self.size = (size.width.max(1), size.height.max(1));
+        self.window = Some(window);
+        self.renderer = Some(renderer);
+        self.relayout();
+
+        let (tx, rx) = channel();
+        self.retry_tx = Some(tx);
+        spawn_connector(self.host.clone(), self.proxy.clone(), rx);
+        self.redraw();
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Host => self.drain_host(),
+            UserEvent::Connected(mut client) => {
+                self.state.host = crate::view::vm::HostStatus::Connected;
+                // The host also pushes its state after `Hello`; this makes the first list certain.
+                let _ = client.send(ClientMsg::List);
+                self.client = Some(client);
+                self.after_change(Vec::new());
+            }
+            UserEvent::ConnectFailed(msg) => {
+                if self.client.is_none() {
+                    self.state.host = crate::view::vm::HostStatus::Disconnected(msg);
+                    self.redraw();
+                }
+            }
+        }
+    }
+
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            self.redraw();
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        event_loop.set_control_flow(if self.state.needs_tick(now) {
+            ControlFlow::WaitUntil(now + Duration::from_secs(1))
+        } else {
+            ControlFlow::Wait
+        });
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            // Sessions keep running in the host: no Kill, no Shutdown.
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                self.size = (size.width.max(1), size.height.max(1));
+                if let Some(r) = self.renderer.as_mut() {
+                    r.resize(size.width, size.height);
+                }
+                self.relayout();
+                self.redraw();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(w) = &self.window {
+                    let s = w.inner_size();
+                    self.size = (s.width.max(1), s.height.max(1));
+                    if let Some(r) = self.renderer.as_mut() {
+                        r.resize(s.width, s.height);
+                    }
+                }
+                self.relayout();
+                self.redraw();
+            }
+            WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::ModifiersChanged(m) => self.mods = mods_from(m.state()),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                let Some(key) = map_key(&event, self.mods) else {
+                    return;
+                };
+                if let Some(sc) = keys::shortcut(&key, self.mods) {
+                    self.run_shortcut(sc);
+                } else {
+                    self.type_key(key);
+                }
+            }
+            WindowEvent::Ime(Ime::Commit(s)) => {
+                let modes = self.state.focused_modes().unwrap_or_default();
+                if let Some(bytes) = input::encode(&Key::Char(s), Mods::default(), modes) {
+                    self.send_input(bytes);
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                if self
+                    .state
+                    .focused_modes()
+                    .is_some_and(|m| m.focus_reporting)
+                    && let Some(session) = self.state.focused
+                {
+                    self.send(vec![ClientMsg::Input {
+                        session,
+                        bytes: input::focus_report(focused).to_vec(),
+                    }]);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x as f32, position.y as f32);
+                self.pointer_moved();
+            }
+            WindowEvent::CursorLeft { .. } => self.last_motion = None,
+            WindowEvent::MouseInput { state, button, .. } => self.mouse_button(state, button),
+            WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
+            _ => {}
+        }
+    }
+}

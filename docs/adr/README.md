@@ -5,13 +5,15 @@ it. Accepted ADRs are not rewritten; a later ADR supersedes them.
 
 | ADR | Title | Status | Milestone |
 | --- | --- | --- | --- |
-| [0000](0000-license.md) | License | Proposed | M0 |
+| [0000](0000-license.md) | License: Apache-2.0 | Accepted | M0 |
 | [0001](0001-rust.md) | Core language: Rust | Accepted | M0 (confirmed by the M2 spike) |
-| 0002 | WSL2 session transport: ConPTY vs `menel-guest` | Pending | End of M2 |
+| [0002](0002-wsl-transport.md) | WSL2 transport: `menel-guest` first, ConPTY fallback | Accepted | M2 (channel confirmed in M3) |
 | [0003](0003-vt-parser.md) | VT parser: reuse `alacritty_terminal` | Accepted | M0 (confirmed by M3 snapshots) |
-| 0004 | Window, UI and renderer: `winit` + `wgpu` vs GPUI | Pending | Start of M4 |
-| [0005](0005-agent-session.md) | Definition of "agent session" | Draft (v0) | v0 in M0, v1 in M2 |
+| [0004](0004-ui-renderer.md) | Window, UI and renderer: `winit` + `wgpu` + `glyphon` | Accepted | M4 |
+| [0005](0005-agent-session.md) | Session and agent model | Proposed (v1) | v1 in M2, final with M3 calibration |
 | [0006](0006-cross-platform.md) | Cross-platform: portable by design, Windows first | Accepted | M0 |
+| [0007](0007-local-ipc-security.md) | Local IPC security: same user, no network listeners | Accepted | M3 |
+| [0008](0008-distribution-and-updates.md) | Distribution and updates: tagged releases, MENEL updates itself | Proposed | M4 (installer revisited in M6) |
 
 ## Template
 

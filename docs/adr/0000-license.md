@@ -1,6 +1,6 @@
 # ADR-0000 — License
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-22)
 - **Date:** 2026-11-21
 
 ## Context
@@ -8,9 +8,10 @@
 MENEL is open source and may later grow into a commercial product. Its main dependencies
 (`alacritty_terminal`, `wgpu`, `winit`) are Apache-2.0 and/or MIT licensed.
 
-## Decision (proposed)
+## Decision
 
-License MENEL under **Apache-2.0**.
+License MENEL under **Apache-2.0**. The full text is in `LICENSE`; every crate inherits
+`license = "Apache-2.0"` from `[workspace.package]`.
 
 ## Consequences
 

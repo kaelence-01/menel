@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Create MENEL's GitHub milestones (M0–M7) and labels. Safe to run more than once:
+# Create MENEL's GitHub milestones (M0–M8) and labels. Safe to run more than once:
 # existing milestones are skipped and existing labels are updated.
 #
 #   scripts/github-bootstrap.sh [owner/repo]
@@ -13,13 +13,14 @@ echo "Repository: $repo"
 
 milestones=(
   "M0 — Foundations|Workspace, CI on three OSes, base ADRs and benchmark methodology."
-  "M1 — Baseline|Measure current terminals with menel-bench; apply the invalidation criterion and set MVP thresholds."
-  "M2 — Transport spikes|ConPTY spike and menel-guest WSL2 path; ADR-0002 and ADR-0005 v1."
-  "M3 — Headless core|menel-core, menel-host and the session protocol without UI."
-  "M4 — Internal alpha|Minimal UI with MENEL identity; ADR-0004; daily use."
-  "M5 — Public beta (MVP)|Installer, documentation and public repository."
-  "M6 — Native Linux|Full support on any Linux distribution (X11 and Wayland)."
-  "M7 — macOS|Full support on macOS."
+  "M1 — Measurement tools|menel-bench, menel-sample, menel-latency, scenario harness and inventory. Running the baseline is optional."
+  "M2 — Transport spikes|ConPTY spike and menel-guest WSL2 path; ADR-0002 and ADR-0005 v1 (session and agent model)."
+  "M3 — Headless core and session host|menel-core, persistent menel-host, session protocol, per-session metrics, agent detection v0."
+  "M4 — Internal alpha|UI with MENEL identity, sessions/agents panel, menel.toml workspaces; ADR-0004; daily use."
+  "M5 — Multi-agent workflows|Parallel agents with per-agent worktrees, attention queue, agent templates, resource budgets and priorities."
+  "M6 — Public beta (MVP)|Installer, documentation and public repository."
+  "M7 — Native Linux|Full support on any Linux distribution (X11 and Wayland)."
+  "M8 — macOS|Full support on macOS."
 )
 
 existing=$(gh api "repos/$repo/milestones?state=all&per_page=100" --jq '.[].title')

@@ -1,0 +1,551 @@
+//! Protocol messages between the session host and its clients, plus sequence helpers.
+//!
+//! All types are serialised with postcard inside the frames of [`crate::codec`]. Enum variant
+//! order is part of the wire format: append new variants at the end and bump
+//! [`PROTOCOL_VERSION`] on any incompatible change.
+
+use serde::{Deserialize, Serialize};
+
+pub mod guest;
+
+/// Version of the client/host protocol announced in the `Hello` messages.
+pub const PROTOCOL_VERSION: u16 = 1;
+
+/// Identifier of a terminal session, unique within a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SessionId(pub u64);
+
+/// Identifier of a detected agent, unique within a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AgentId(pub u64);
+
+/// Identifier of an item in the attention queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AttentionId(pub u64);
+
+/// Terminal size in character cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    /// Columns.
+    pub cols: u16,
+    /// Rows.
+    pub rows: u16,
+}
+
+/// Where a session's process runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionKind {
+    /// A process of the host's own operating system.
+    Native,
+    /// A process inside a WSL distribution, reached through `menel-guest`.
+    Wsl {
+        /// Name of the WSL distribution.
+        distro: String,
+    },
+}
+
+/// Everything needed to start a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSpec {
+    /// Display name.
+    pub name: String,
+    /// Where to run it.
+    pub kind: SessionKind,
+    /// Program to execute.
+    pub program: String,
+    /// Arguments after the program.
+    pub args: Vec<String>,
+    /// Working directory; `None` means the host's default.
+    pub cwd: Option<String>,
+    /// Extra environment variables.
+    pub env: Vec<(String, String)>,
+    /// Initial terminal size.
+    pub size: Size,
+}
+
+/// Lifecycle state of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionState {
+    /// Being started.
+    Booting,
+    /// Running.
+    Running,
+    /// The process exited with this code, if the platform reported one.
+    Exited(Option<i32>),
+    /// Killed on request.
+    Killed,
+    /// The host lost track of the process (for example the WSL guest vanished).
+    Lost,
+}
+
+/// Snapshot of a session's identity and state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    /// Session id.
+    pub id: SessionId,
+    /// Display name.
+    pub name: String,
+    /// Where it runs.
+    pub kind: SessionKind,
+    /// Current state.
+    pub state: SessionState,
+    /// Current terminal size.
+    pub size: Size,
+    /// Creation time, milliseconds since the Unix epoch.
+    pub created_ms: u64,
+    /// Process id of the session's root process, if known.
+    pub pid: Option<u32>,
+    /// Sequence number of the last output chunk produced.
+    pub last_seq: u64,
+}
+
+/// Kind of agent, named after its detection template (for example `"claude"`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AgentKind(pub String);
+
+/// State of an agent as inferred by the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentState {
+    /// Process detected, not yet doing work.
+    Starting,
+    /// Actively working.
+    Working,
+    /// Blocked until the user answers.
+    WaitingForInput,
+    /// Alive but idle.
+    Idle,
+    /// Finished successfully.
+    Done,
+    /// Finished with an error.
+    Failed,
+}
+
+/// How sure the host is about an inferred agent state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Confidence {
+    /// Strong signal.
+    High,
+    /// Plausible signal.
+    Medium,
+    /// Heuristic guess.
+    Low,
+}
+
+/// Identity and state of a detected agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    /// Agent id.
+    pub id: AgentId,
+    /// Session the agent runs in.
+    pub session: SessionId,
+    /// Agent kind.
+    pub kind: AgentKind,
+    /// Process id of the agent.
+    pub pid: u32,
+    /// Parent agent for sub-agents.
+    pub parent: Option<AgentId>,
+    /// Current state.
+    pub state: AgentState,
+    /// Confidence in `state`.
+    pub confidence: Confidence,
+}
+
+/// What a [`Metrics`] sample covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MetricsScope {
+    /// All processes of a session.
+    Session(SessionId),
+    /// The process subtree of an agent.
+    Agent(AgentId),
+    /// The host process itself.
+    Host,
+}
+
+/// Resource usage sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Metrics {
+    /// What was measured.
+    pub scope: MetricsScope,
+    /// Accumulated CPU time in milliseconds.
+    pub cpu_ms: u64,
+    /// Resident memory in bytes.
+    pub rss_bytes: u64,
+    /// Bytes read, if the platform exposes it.
+    pub io_read_bytes: Option<u64>,
+    /// Bytes written, if the platform exposes it.
+    pub io_write_bytes: Option<u64>,
+    /// Number of processes.
+    pub procs: u32,
+}
+
+/// Reason an item entered the attention queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttentionKind {
+    /// An agent waits for the user.
+    WaitingForInput,
+    /// An agent finished.
+    Done,
+    /// An agent failed.
+    Failed,
+    /// Resource budget nearly exhausted.
+    BudgetNear,
+    /// Resource budget exceeded.
+    BudgetOver,
+    /// A session's process exited.
+    SessionExited,
+}
+
+/// One entry of the attention queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionItem {
+    /// Item id.
+    pub id: AttentionId,
+    /// Why it was raised.
+    pub kind: AttentionKind,
+    /// Session concerned.
+    pub session: SessionId,
+    /// Agent concerned, if any.
+    pub agent: Option<AgentId>,
+    /// Human-readable text.
+    pub text: String,
+    /// Time raised, milliseconds since the Unix epoch.
+    pub ts_ms: u64,
+}
+
+/// Message from a client to the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientMsg {
+    /// First message on a connection.
+    Hello {
+        /// Protocol version of the client.
+        version: u16,
+        /// Client name, for logs.
+        client: String,
+    },
+    /// Ask for the session list.
+    List,
+    /// Start a session.
+    Spawn(SessionSpec),
+    /// Send bytes to a session's terminal.
+    Input {
+        /// Target session.
+        session: SessionId,
+        /// Raw bytes.
+        bytes: Vec<u8>,
+    },
+    /// Resize a session's terminal.
+    Resize {
+        /// Target session.
+        session: SessionId,
+        /// New size.
+        size: Size,
+    },
+    /// Kill a session.
+    Kill {
+        /// Target session.
+        session: SessionId,
+    },
+    /// Start receiving a session's output.
+    Attach {
+        /// Target session.
+        session: SessionId,
+        /// Resume after this sequence number; `None` asks for a fresh snapshot.
+        from_seq: Option<u64>,
+    },
+    /// Stop receiving a session's output.
+    Detach {
+        /// Target session.
+        session: SessionId,
+    },
+    /// Mark an attention item as handled.
+    AckAttention {
+        /// Item to resolve.
+        id: AttentionId,
+    },
+    /// Raise a user-visible notification, optionally tied to a session.
+    Notify {
+        /// Related session.
+        session: Option<SessionId>,
+        /// Notification text.
+        text: String,
+    },
+    /// Ask the host to exit.
+    Shutdown,
+    /// Remove a finished session (exited, killed or lost) from the host entirely: metadata,
+    /// output ring and engine. Refused with `BadRequest` while the session is running.
+    /// Appended after `Shutdown` to keep the wire encoding of the earlier variants.
+    Forget {
+        /// Finished session to forget.
+        session: SessionId,
+    },
+}
+
+/// Error category in [`HostMsg::Error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ErrorCode {
+    /// Client and host protocol versions are incompatible.
+    VersionMismatch,
+    /// The session id does not exist.
+    UnknownSession,
+    /// The process could not be started.
+    SpawnFailed,
+    /// Malformed or unexpected request.
+    BadRequest,
+    /// Host-side failure.
+    Internal,
+}
+
+/// Message from the host to a client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostMsg {
+    /// Answer to the client's `Hello`.
+    Hello {
+        /// Protocol version of the host.
+        version: u16,
+        /// Process id of the host.
+        host_pid: u32,
+    },
+    /// Answer to `List`.
+    Sessions(Vec<SessionInfo>),
+    /// Currently detected agents.
+    Agents(Vec<AgentInfo>),
+    /// A session was created.
+    SessionCreated(SessionInfo),
+    /// A session changed state.
+    SessionState {
+        /// Session concerned.
+        session: SessionId,
+        /// New state.
+        state: SessionState,
+    },
+    /// Screen redraw sent on `Attach`.
+    Snapshot {
+        /// Session concerned.
+        session: SessionId,
+        /// Sequence number of the last chunk the snapshot includes.
+        seq: u64,
+        /// Terminal size the snapshot was rendered for.
+        size: Size,
+        /// VT byte stream that redraws the screen.
+        vt: Vec<u8>,
+    },
+    /// A chunk of session output.
+    Output {
+        /// Session concerned.
+        session: SessionId,
+        /// Per-session chunk counter, strictly increasing by one.
+        seq: u64,
+        /// Raw bytes.
+        bytes: Vec<u8>,
+    },
+    /// Resource usage sample.
+    Metrics(Metrics),
+    /// A new agent was detected.
+    AgentDetected(AgentInfo),
+    /// An agent changed state.
+    AgentState {
+        /// Agent concerned.
+        agent: AgentId,
+        /// New state.
+        state: AgentState,
+        /// Confidence in the new state.
+        confidence: Confidence,
+    },
+    /// An agent's process is gone.
+    AgentGone {
+        /// Agent concerned.
+        agent: AgentId,
+    },
+    /// A new attention item.
+    Attention(AttentionItem),
+    /// An attention item was resolved.
+    AttentionResolved {
+        /// Item resolved.
+        id: AttentionId,
+    },
+    /// A request failed.
+    Error {
+        /// Error category.
+        code: ErrorCode,
+        /// Human-readable detail.
+        message: String,
+    },
+    /// A session was removed from the host (`Forget`); clients drop it.
+    SessionRemoved {
+        /// Session removed.
+        session: SessionId,
+    },
+}
+
+/// Returns true if `next` directly follows `prev` in the output sequence.
+pub fn is_contiguous(prev: u64, next: u64) -> bool {
+    prev.checked_add(1) == Some(next)
+}
+
+/// Verdict of [`SeqTracker::observe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeqCheck {
+    /// First observation or exactly `prev + 1`.
+    Ok,
+    /// `missing` chunks were skipped; the consumer must resynchronise.
+    Gap {
+        /// Number of skipped chunks.
+        missing: u64,
+    },
+    /// The chunk was already seen (same or older sequence number); ignore it.
+    Duplicate,
+}
+
+/// Tracks the sequence numbers of one output stream and reports gaps and duplicates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeqTracker {
+    last: Option<u64>,
+}
+
+impl SeqTracker {
+    /// Creates a tracker that accepts any first sequence number.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a tracker that expects `last + 1` next (for example after a snapshot).
+    pub fn starting_after(last: u64) -> Self {
+        Self { last: Some(last) }
+    }
+
+    /// Last accepted sequence number, if any.
+    pub fn last(&self) -> Option<u64> {
+        self.last
+    }
+
+    /// Records `seq` and classifies it. A gap still advances the tracker, a duplicate does not.
+    pub fn observe(&mut self, seq: u64) -> SeqCheck {
+        match self.last {
+            None => {
+                self.last = Some(seq);
+                SeqCheck::Ok
+            }
+            Some(prev) if is_contiguous(prev, seq) => {
+                self.last = Some(seq);
+                SeqCheck::Ok
+            }
+            Some(prev) if seq <= prev => SeqCheck::Duplicate,
+            Some(prev) => {
+                self.last = Some(seq);
+                SeqCheck::Gap {
+                    missing: seq - prev - 1,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contiguous_sequences() {
+        assert!(is_contiguous(0, 1));
+        assert!(is_contiguous(41, 42));
+    }
+
+    #[test]
+    fn detects_gaps_duplicates_and_overflow() {
+        assert!(!is_contiguous(1, 3));
+        assert!(!is_contiguous(5, 5));
+        assert!(!is_contiguous(5, 4));
+        assert!(!is_contiguous(u64::MAX, 0));
+    }
+
+    #[test]
+    fn tracker_classifies() {
+        let mut t = SeqTracker::new();
+        assert_eq!(t.observe(10), SeqCheck::Ok);
+        assert_eq!(t.observe(11), SeqCheck::Ok);
+        assert_eq!(t.observe(11), SeqCheck::Duplicate);
+        assert_eq!(t.observe(9), SeqCheck::Duplicate);
+        assert_eq!(t.observe(14), SeqCheck::Gap { missing: 2 });
+        assert_eq!(t.last(), Some(14));
+        assert_eq!(t.observe(15), SeqCheck::Ok);
+        let mut t = SeqTracker::starting_after(5);
+        assert_eq!(t.observe(7), SeqCheck::Gap { missing: 1 });
+    }
+
+    #[test]
+    fn messages_round_trip() {
+        let spec = SessionSpec {
+            name: "dev".into(),
+            kind: SessionKind::Wsl {
+                distro: "Debian".into(),
+            },
+            program: "bash".into(),
+            args: vec!["-l".into()],
+            cwd: Some("/home".into()),
+            env: vec![("A".into(), "b".into())],
+            size: Size {
+                cols: 120,
+                rows: 30,
+            },
+        };
+        let msgs = vec![
+            ClientMsg::Hello {
+                version: PROTOCOL_VERSION,
+                client: "cli".into(),
+            },
+            ClientMsg::Spawn(spec),
+            ClientMsg::Attach {
+                session: SessionId(1),
+                from_seq: Some(4),
+            },
+            ClientMsg::Notify {
+                session: None,
+                text: "hi".into(),
+            },
+            ClientMsg::Forget {
+                session: SessionId(3),
+            },
+        ];
+        for m in msgs {
+            let bytes = postcard::to_stdvec(&m).unwrap();
+            assert_eq!(postcard::from_bytes::<ClientMsg>(&bytes).unwrap(), m);
+        }
+        let h = HostMsg::Attention(AttentionItem {
+            id: AttentionId(2),
+            kind: AttentionKind::Done,
+            session: SessionId(1),
+            agent: Some(AgentId(9)),
+            text: "done".into(),
+            ts_ms: 1,
+        });
+        let bytes = postcard::to_stdvec(&h).unwrap();
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), h);
+    }
+
+    #[test]
+    fn existing_variants_keep_their_wire_index() {
+        // postcard encodes the variant index first: new variants may only be appended.
+        let idx = |m: &ClientMsg| postcard::to_stdvec(m).unwrap()[0];
+        assert_eq!(idx(&ClientMsg::List), 1);
+        assert_eq!(idx(&ClientMsg::Shutdown), 10);
+        assert_eq!(
+            idx(&ClientMsg::Forget {
+                session: SessionId(1)
+            }),
+            11
+        );
+    }
+
+    #[test]
+    fn session_removed_is_the_last_host_variant() {
+        let m = HostMsg::SessionRemoved {
+            session: SessionId(3),
+        };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(
+            bytes[0], 14,
+            "SessionRemoved must stay appended after Error"
+        );
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+    }
+}

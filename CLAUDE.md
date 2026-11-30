@@ -2,6 +2,13 @@
 
 Guide for agents working on MENEL. Code, comments and repository docs are in English.
 
+## Product direction
+
+MENEL is an agent-native terminal: workspaces, parallel agents, agent status and per-session
+resource control on an efficient core. Read [docs/product/vision.md](docs/product/vision.md) before
+designing features. Resource benchmarks (`bench/`) are an optional track and never block a
+milestone.
+
 ## Architecture rules
 
 - **Portable by design, Windows first** ([ADR-006](docs/adr/0006-cross-platform.md)). OS-specific
@@ -21,8 +28,31 @@ tests, portability check and cross-target checks (Windows, Linux, macOS).
 
 ## Branches
 
-Work on `feature/*`, `fix/*`, `docs/*` or `chore/*` branches and merge into `main` through a PR.
-Never commit work directly on `main`. Agents never push, tag or run `gh` commands that write.
+```
+main ── develop ── feature/<topic>   (PR → develop, never to main)
+```
+
+- All work starts from an up-to-date `develop` on `feature/*`, `fix/*`, `docs/*` or `chore/*`
+  (`make start name=<topic> type=…`) and reaches `develop` through a PR with a merge commit.
+- Never commit work directly on `main` or `develop`.
+- **The project owner makes every commit, push and merge** (`make ship`). Agents leave the
+  changes and the devlog entry ready in the working tree and never run `git commit`, `git push`,
+  `make push`/`pr`/`merge`/`ship` or `gh` commands that write.
+- Agents hand work over with `make ci` passing and the devlog entry written. `make check`
+  (= `make ci` + devlog entry against `develop`) only passes once the entry is committed, so it
+  runs inside `make ship` after the owner commits.
+
+## Team workflow
+
+Work is delegated with the `delegar` skill (team mode, settings in `.claude/delegar.json`):
+
+- **TL (Claude):** strategy, detailed tasks, review and validation; writes the devlog and the
+  files listed in `archivos_orquestador`.
+- **Implementers (Claude Sonnet, medium effort):** write the code of their task only, in the same
+  branch, with no overlapping files; run light checks on their own crate.
+- **Runners (opencode free models):** run `make` verification and builds, and diagnose failures
+  without editing code.
+- **Owner:** approves the plan and the branch; commits and runs `make ship`.
 
 ## Change log (mandatory)
 

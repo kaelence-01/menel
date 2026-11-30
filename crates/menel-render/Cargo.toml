@@ -1,0 +1,18 @@
+[package]
+name = "menel-render"
+description = "MENEL GPU renderer: terminal grids and chrome (wgpu + glyphon)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+menel-core = { path = "../menel-core" }
+wgpu = "30"
+glyphon = "0.12"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"

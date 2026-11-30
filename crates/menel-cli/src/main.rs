@@ -1,16 +1,16 @@
-//! MENEL command-line client (`menel-cli`).
-//!
-//! Responsibility: scriptable access to the session host. Only `--version`/`--help` for now.
-//!
-//! OS-specific code: NOT allowed (ADR-006).
+//! `menel-cli` binary: forwards the command line to [`menel_cli::commands::run`].
 #![forbid(unsafe_code)]
 
-const USAGE: &str = "Usage: menel-cli [--version | --help]";
-
 fn main() {
-    match std::env::args().nth(1).as_deref() {
-        Some("--version" | "-V") => println!("{}", env!("CARGO_PKG_VERSION")),
-        Some("--help" | "-h") => println!("menel-cli — MENEL command-line client\n\n{USAGE}"),
-        _ => println!("{USAGE}"),
-    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut out = std::io::stdout().lock();
+    let mut err = std::io::stderr().lock();
+    let code = menel_cli::commands::run(
+        &args,
+        &mut menel_cli::commands::Io {
+            out: &mut out,
+            err: &mut err,
+        },
+    );
+    std::process::exit(code);
 }

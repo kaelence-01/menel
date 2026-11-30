@@ -6,6 +6,9 @@
 //! OS-specific code: ALLOWED here (ADR-006), confined to future platform modules. The fixture
 //! code below is OS-agnostic.
 
+pub mod agent_sim;
+pub mod fixtures;
+
 /// Width of the zero-padded sequence prefix.
 const SEQ_DIGITS: usize = 10;
 
@@ -49,6 +52,46 @@ pub fn find_gaps(seqs: impl IntoIterator<Item = u64>) -> Vec<(u64, u64)> {
     gaps
 }
 
+/// Removes ANSI escape sequences from `s`.
+///
+/// Strips CSI sequences (`ESC [` ... final byte in `0x40..=0x7E`) and OSC sequences (`ESC ]` ...
+/// terminated by BEL or `ESC \`). A lone `ESC` followed by anything else is dropped on its own.
+/// An unterminated sequence swallows the rest of the input.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('[') => {
+                chars.next();
+                for n in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&n) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                while let Some(n) = chars.next() {
+                    if n == '\x07' {
+                        break;
+                    }
+                    if n == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +132,23 @@ mod tests {
         assert!(find_gaps([1, 2, 3]).is_empty());
         assert_eq!(find_gaps([1, 2, 5, 6, 6]), [(3, 5), (7, 6)]);
         assert!(find_gaps(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn strip_removes_csi() {
+        assert_eq!(
+            strip_ansi("\x1b[1;31mred\x1b[0m plain\x1b[2K\x1b[10;5H!"),
+            "red plain!"
+        );
+        assert_eq!(strip_ansi("no escapes"), "no escapes");
+    }
+
+    #[test]
+    fn strip_removes_osc() {
+        assert_eq!(strip_ansi("a\x1b]0;title\x07b"), "ab");
+        assert_eq!(
+            strip_ansi("a\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\b"),
+            "alinkb"
+        );
     }
 }

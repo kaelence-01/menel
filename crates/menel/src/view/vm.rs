@@ -1,0 +1,194 @@
+//! View model: everything the chrome and the panes need to draw one frame (ADR-0004).
+//!
+//! Contract owned by the TL: the app core builds a [`ViewModel`] from its state every time it
+//! redraws, and [`super::build`] turns it into a `menel_render::Frame` plus hit regions. Neither
+//! side reaches into the other's state.
+
+use std::sync::Arc;
+
+use menel_ipc::msg::{AttentionId, AttentionKind, SessionId};
+use menel_render::{GridSnapshot, Rect};
+
+/// Connection to `menel-host`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostStatus {
+    /// Connected and receiving events.
+    Connected,
+    /// Starting or reconnecting.
+    Connecting,
+    /// Not connected; the text says why.
+    Disconnected(String),
+}
+
+/// Status dot of a session or pane: the agent state if an agent runs in it, else the session's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dot {
+    /// Agent starting.
+    Starting,
+    /// Agent working.
+    Working,
+    /// Agent waiting for the user (approval, question).
+    Waiting,
+    /// Agent idle.
+    Idle,
+    /// Agent finished successfully.
+    Done,
+    /// Agent or session failed.
+    Failed,
+    /// A running session without an agent.
+    Shell,
+    /// The session ended (exited, killed or lost).
+    Ended,
+}
+
+/// How the centre area shows sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayoutMode {
+    /// One session fills the centre.
+    #[default]
+    Focus,
+    /// Up to four sessions side by side (1: full; 2: two columns; 3–4: 2x2).
+    Grid,
+}
+
+/// One session in the sidebar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionRow {
+    /// Session id.
+    pub id: SessionId,
+    /// Workspace name (the part before `/` in the host session name), or `""`.
+    pub group: String,
+    /// Name without the workspace prefix.
+    pub name: String,
+    /// `"native"` or `"wsl:<distro>"` (`"wsl"` for the default distro).
+    pub kind_label: String,
+    /// Status dot.
+    pub dot: Dot,
+    /// Agent summary, e.g. `"claude · waiting"`, when an agent runs in the session.
+    pub agent: Option<String>,
+    /// CPU usage of the session's process tree, percent of one core.
+    pub cpu_pct: Option<f32>,
+    /// Resident memory of the session's process tree.
+    pub rss_bytes: Option<u64>,
+    /// The session has keyboard focus.
+    pub focused: bool,
+    /// The session is shown in the centre area.
+    pub visible: bool,
+    /// Open attention items for this session.
+    pub attention: u32,
+}
+
+/// One open attention item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttentionRow {
+    /// Item id.
+    pub id: AttentionId,
+    /// Session concerned.
+    pub session: SessionId,
+    /// Kind (waiting for input, done, failed, ...).
+    pub kind: AttentionKind,
+    /// Session name, for the item's title.
+    pub title: String,
+    /// Detail from the host.
+    pub text: String,
+    /// Age, already formatted (`"12s"`, `"3m"`, `"1h"`).
+    pub age: String,
+}
+
+/// One session shown in the centre area.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaneView {
+    /// Session shown.
+    pub session: SessionId,
+    /// Pane title (session name, or the program's window title when set).
+    pub title: String,
+    /// Status dot.
+    pub dot: Dot,
+    /// Short status text for the pane header, e.g. `"claude · working"` or `"exited (0)"`.
+    pub status: String,
+    /// The screen to draw; `None` while the snapshot is on its way (draw a placeholder).
+    pub grid: Option<Arc<GridSnapshot>>,
+    /// What to draw in the middle of the pane while `grid` is `None`.
+    pub note: String,
+    /// The pane has keyboard focus.
+    pub focused: bool,
+}
+
+/// One line of the resources panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResourceRow {
+    /// Label (session name, or `"Total"`).
+    pub label: String,
+    /// CPU, percent of one core.
+    pub cpu_pct: f32,
+    /// Resident memory in bytes.
+    pub rss_bytes: u64,
+}
+
+/// Everything drawn in one frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewModel {
+    /// Title in the header: the workspace name, or `"MENEL"`.
+    pub title: String,
+    /// Host connection.
+    pub host: HostStatus,
+    /// Centre layout.
+    pub layout: LayoutMode,
+    /// Sidebar rows, already ordered (by group, then creation).
+    pub sessions: Vec<SessionRow>,
+    /// Panes in the order of [`super::pane_rects`].
+    pub panes: Vec<PaneView>,
+    /// Open attention items, oldest first.
+    pub attention: Vec<AttentionRow>,
+    /// Per-session resources, highest CPU first.
+    pub resources: Vec<ResourceRow>,
+    /// Totals over all sessions.
+    pub total: ResourceRow,
+    /// Transient message for the status line (errors, hints), if any.
+    pub banner: Option<String>,
+    /// Whether the right panel (attention and resources) is shown.
+    pub show_right_panel: bool,
+    /// Index of the first session row shown in the sidebar.
+    pub sidebar_scroll: usize,
+    /// Index of the first attention card shown.
+    pub attention_scroll: usize,
+}
+
+/// What a click on a region does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// Focus this session (sidebar row).
+    Session(SessionId),
+    /// Focus this pane (click inside a pane).
+    Pane(SessionId),
+    /// Start a new shell session.
+    NewSession,
+    /// Switch between focus and grid layouts.
+    ToggleLayout,
+    /// Show or hide the right panel.
+    ToggleRightPanel,
+    /// Open the item: focus its session and acknowledge it.
+    AttentionOpen(AttentionId),
+    /// Acknowledge the item without opening it.
+    AttentionDismiss(AttentionId),
+}
+
+/// A clickable area of the last frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HitRegion {
+    /// Area in physical pixels.
+    pub rect: Rect,
+    /// Action.
+    pub hit: Hit,
+}
+
+/// Sizes the view needs, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewConfig {
+    /// Window scale factor (1.0, 1.25, 1.5, 2.0 ...). Chrome sizes are logical px × scale.
+    pub scale: f32,
+    /// Terminal font size in physical pixels.
+    pub term_font_px: f32,
+    /// Terminal cell `(width, height)` for `term_font_px` (from `Renderer::cell_size`).
+    pub cell: (f32, f32),
+}

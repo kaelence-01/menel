@@ -1,13 +1,57 @@
 //! Terminal engine boundary.
 //!
-//! Responsibility: the [`TerminalEngine`] trait, the seam that will wrap `alacritty_terminal`
-//! (ADR-003) in M3 so the rest of MENEL never depends on the VT parser directly.
+//! Responsibility: the [`TerminalEngine`] trait, the seam over `alacritty_terminal` (ADR-003) so
+//! the rest of MENEL never depends on the VT parser directly, plus [`signals::Scanner`], a pure
+//! stream scanner for the notification sequences Alacritty ignores (OSC 9 / OSC 777).
+//!
+//! `menel-host` keeps one engine per session. On attach or reattach it sends
+//! [`TerminalEngine::snapshot_vt`] (a byte stream that redraws the current screen) followed by
+//! live output, like tmux.
 //!
 //! OS-specific code: NOT allowed (ADR-006). This crate is OS-agnostic.
 #![forbid(unsafe_code)]
 
+mod alacritty;
+pub mod grid;
+mod null;
+pub mod signals;
+
+pub use alacritty::{AlacrittyEngine, CELL_SIZE_PX, DEFAULT_SCROLLBACK};
+/// Upper bound of lines read by [`TerminalEngine::text_range`].
+pub const MAX_TEXT_RANGE_LINES: usize = 100_000;
+
+pub use grid::{CellFlags, CursorShape, CursorView, GridSnapshot, Modes, RenderCell, Rgb, Theme};
+pub use null::NullEngine;
+
+/// A typed terminal event surfaced by the engine without altering the byte stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineEvent {
+    /// The window title changed (OSC 0 / OSC 2).
+    Title(String),
+    /// The window title was reset to the default.
+    ResetTitle,
+    /// The terminal bell rang (BEL, 0x07).
+    Bell,
+    /// Bytes the terminal must write back to the PTY in answer to a query from the program
+    /// (device attributes, cursor position report, OSC 10/11/4 colour queries, `CSI 14/18 t`
+    /// size queries). The engine only reports them; it never writes. See [`TerminalEngine`] for
+    /// the host policy.
+    Reply(Vec<u8>),
+}
+
 /// A terminal emulation engine: consumes PTY output and exposes the resulting screen.
-// DRAFT(M3): snapshot will grow cells, attributes, cursor and scrollback.
+///
+/// Scrollback is kept by the engine but is not part of any snapshot.
+///
+/// # Replies to terminal queries
+///
+/// Programs query the terminal (DA, DSR/CPR, colours, text-area size) and may stall until they get
+/// an answer. The engine reports the answers as [`EngineEvent::Reply`] and never writes anything.
+/// Host policy: write the replies to the PTY **only while no client with a real terminal is
+/// attached**; an attached client's own terminal answers the queries it receives through the
+/// stream, so the host discards the replies then (answering twice would corrupt the input).
+/// Colour queries answer with the colour set by the program (OSC 4/10/11) or a built-in default
+/// palette; size queries assume a fixed cell of 8x16 pixels.
 pub trait TerminalEngine {
     /// Feeds raw bytes produced by the child process.
     fn feed(&mut self, bytes: &[u8]);
@@ -15,76 +59,53 @@ pub trait TerminalEngine {
     /// Resizes the screen to `cols` x `rows`.
     fn resize(&mut self, cols: u16, rows: u16);
 
-    /// Snapshot of the visible text, one string per line.
-    fn visible_lines(&self) -> Vec<String>;
-}
+    /// Current `(cols, rows)`.
+    fn size(&self) -> (u16, u16);
 
-/// Trivial test double: treats input as UTF-8 text split on `\n`, with no VT parsing.
-#[derive(Debug, Default)]
-pub struct NullEngine {
-    lines: Vec<String>,
-    size: (u16, u16),
-}
+    /// Visible rows as text, one string per row, trailing spaces trimmed.
+    fn snapshot_text(&self) -> Vec<String>;
 
-impl NullEngine {
-    /// Creates an empty engine.
-    pub fn new() -> Self {
-        Self::default()
-    }
+    /// VT bytes that, fed into a fresh engine of the same size, reproduce the visible screen
+    /// (including cell attributes, cursor and alternate-screen state). Scrollback is not included.
+    fn snapshot_vt(&self) -> Vec<u8>;
 
-    /// Current `(cols, rows)` as last set by [`TerminalEngine::resize`].
-    pub fn size(&self) -> (u16, u16) {
-        self.size
-    }
-}
+    /// Last window title set by the program, if any.
+    fn title(&self) -> Option<String>;
 
-impl TerminalEngine for NullEngine {
-    fn feed(&mut self, bytes: &[u8]) {
-        let text = String::from_utf8_lossy(bytes);
-        for (i, part) in text.split('\n').enumerate() {
-            if i == 0 {
-                match self.lines.last_mut() {
-                    Some(last) => last.push_str(part),
-                    None => self.lines.push(part.to_string()),
-                }
-            } else {
-                self.lines.push(part.to_string());
-            }
-        }
-    }
+    /// Whether the alternate screen is active.
+    fn alt_screen(&self) -> bool;
 
-    fn resize(&mut self, cols: u16, rows: u16) {
-        self.size = (cols, rows);
-    }
+    /// Cursor position as zero-based `(col, row)` on the visible screen.
+    fn cursor(&self) -> (u16, u16);
 
-    fn visible_lines(&self) -> Vec<String> {
-        self.lines.clone()
-    }
-}
+    /// Takes the events collected since the last call, in order.
+    fn drain_events(&mut self) -> Vec<EngineEvent>;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    /// The shown rows (screen, or scrollback when scrolled up) resolved with `theme`.
+    fn grid(&self, theme: &Theme) -> GridSnapshot;
 
-    #[test]
-    fn stores_fed_lines() {
-        let mut e = NullEngine::new();
-        e.feed(b"hello\nworld");
-        assert_eq!(e.visible_lines(), ["hello", "world"]);
-    }
+    /// Text of the cells from `start` to `end`, both included, as `(column, absolute line)`.
+    ///
+    /// Absolute lines match the UI's selection coordinates: line 0 is the first row of the live
+    /// screen, scrollback lines are negative (`line = row - display_offset` for a shown row).
+    /// The ends may come in any order. Columns are clamped to the screen width. Lines outside the
+    /// scrollback and the screen are skipped. Spacer cells of wide characters are omitted,
+    /// zero-width characters are kept, and trailing spaces of each line are trimmed. Lines are
+    /// joined with `\n`, except a soft-wrapped line (the program's text continued on the next
+    /// row), which is joined to the next one directly and not trimmed. At most
+    /// [`MAX_TEXT_RANGE_LINES`] lines are read from `start`.
+    fn text_range(&self, start: (u16, i64), end: (u16, i64)) -> String;
 
-    #[test]
-    fn continues_partial_line_across_feeds() {
-        let mut e = NullEngine::new();
-        e.feed(b"foo");
-        e.feed(b"bar\nbaz");
-        assert_eq!(e.visible_lines(), ["foobar", "baz"]);
-    }
+    /// Scrolls the view: positive = up into the scrollback, negative = down. Clamped.
+    fn scroll_display(&mut self, delta: i32);
 
-    #[test]
-    fn records_resize() {
-        let mut e = NullEngine::new();
-        e.resize(120, 30);
-        assert_eq!(e.size(), (120, 30));
-    }
+    /// Returns the view to the live screen (display offset 0).
+    fn scroll_to_bottom(&mut self);
+
+    /// Modes that change input encoding.
+    fn modes(&self) -> Modes;
+
+    /// True when the shown content may have changed since the last call (feed, resize or
+    /// scroll); resets the flag.
+    fn take_dirty(&mut self) -> bool;
 }

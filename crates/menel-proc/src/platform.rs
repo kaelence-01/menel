@@ -1,4 +1,4 @@
-//! Platform-specific process control stubs.
+//! Platform backends for process snapshots, sampling and process-tree control.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -6,24 +6,146 @@ mod linux;
 mod macos;
 #[cfg(windows)]
 mod windows;
+// Pure command-line parser; compiled everywhere so it is unit-tested on Linux.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod winargs;
+
+#[cfg(windows)]
+pub use windows::JobObject;
+
+#[cfg(target_os = "linux")]
+use linux as sys;
+#[cfg(target_os = "macos")]
+use macos as sys;
+#[cfg(windows)]
+use windows as sys;
+
+use std::io;
+
+use crate::{ProcEntry, ProcSample};
+
+/// Keeps a console-subsystem child (such as `wsl.exe`) from opening a console window when the
+/// parent has none, by setting `CREATE_NO_WINDOW` on Windows. A no-op on other platforms.
+///
+/// The child's standard handles are unaffected, so piped stdio keeps working.
+pub fn hide_console_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// `CREATE_NO_WINDOW` from the Win32 process-creation flags.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Makes `println!`/`eprintln!` reach the terminal that started this process, for programs
+/// built as Windows GUI applications (no console of their own). Call it before printing.
+///
+/// Windows: when standard output is already a valid handle (redirected to a file or pipe)
+/// nothing changes. Otherwise it attaches to the parent's console and points standard output
+/// and error at it. Returns false when there is no parent console (started from Explorer).
+/// Other platforms: does nothing and returns true.
+pub fn attach_parent_console() -> bool {
+    #[cfg(windows)]
+    {
+        sys::attach_parent_console()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Prepares `cmd` to run as a background process that outlives the caller and its terminal:
+/// a new process group on Unix (`process_group(0)`, so terminal job control and hangups of the
+/// caller's foreground group do not reach it); `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`
+/// on Windows. Stdio is not touched.
+pub fn detach_background(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` from the Win32 process-creation flags.
+        const FLAGS: u32 = 0x0000_0200 | 0x0800_0000;
+        cmd.creation_flags(FLAGS);
+        // Windows children inherit every inheritable handle of the parent, including its own
+        // standard handles. A background process must not keep the caller's stdout/stderr pipes
+        // open, or whoever reads the caller's output (a script, a test) waits until the
+        // background process exits. Clearing the flag on our own std handles is safe: std
+        // duplicates them as inheritable when a later child uses `Stdio::inherit`.
+        use ::windows::Win32::Foundation::{
+            HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+        };
+        use std::os::windows::io::AsRawHandle;
+        let handles = [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ];
+        for h in handles {
+            if !h.is_null() {
+                // SAFETY: `h` is one of this process's standard handles (or an invalid value,
+                // which the call rejects); only its inherit flag changes.
+                let _ = unsafe {
+                    SetHandleInformation(HANDLE(h), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))
+                };
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = cmd;
+    }
+}
 
 /// Name of the process-control mechanism used on this platform.
 pub fn mechanism() -> &'static str {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
-        windows::MECHANISM
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux::MECHANISM
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::MECHANISM
+        sys::MECHANISM
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         "unsupported"
+    }
+}
+
+#[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))]
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "process inspection is not supported on this platform",
+    )
+}
+
+pub(crate) fn snapshot() -> io::Result<Vec<ProcEntry>> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    {
+        sys::snapshot()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Err(unsupported())
+    }
+}
+
+pub(crate) fn sample(pid: u32) -> io::Result<ProcSample> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    {
+        sys::sample(pid)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        Err(unsupported())
     }
 }
 
@@ -32,5 +154,27 @@ mod tests {
     #[test]
     fn mechanism_is_named() {
         assert!(!super::mechanism().is_empty());
+    }
+
+    #[test]
+    fn attach_parent_console_is_harmless() {
+        // On Linux and macOS it is a no-op that reports success.
+        #[cfg(not(windows))]
+        assert!(super::attach_parent_console());
+    }
+
+    #[test]
+    fn detach_background_keeps_the_command_working() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd.exe");
+            c.args(["/c", "exit", "0"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "exit 0"]);
+            c
+        };
+        super::detach_background(&mut cmd);
+        assert!(cmd.status().unwrap().success());
     }
 }

@@ -1,10 +1,21 @@
 [package]
 name = "menel"
-description = "MENEL - The Developer Terminal (app placeholder)"
+description = "MENEL - The Developer Terminal (UI app)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+menel-core = { path = "../menel-core" }
+menel-ipc = { path = "../menel-ipc" }
+menel-proc = { path = "../menel-proc" }
+menel-client = { path = "../menel-client" }
+menel-render = { path = "../menel-render" }
+menel-workspace = { path = "../menel-workspace" }
+winit = "0.30"
+arboard = { version = "3", default-features = false }
