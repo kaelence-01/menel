@@ -88,8 +88,6 @@ fn reader_loop(mut reader: Connection, tx: Sender<Stamped>, notify: Option<Notif
                     n();
                 }
             }
-            // An undecodable payload (a variant from a newer host) leaves the stream
-            // aligned on the next frame: skip it.
             Err(e)
                 if e.kind() == io::ErrorKind::InvalidData
                     && e.to_string().starts_with("decode") => {}

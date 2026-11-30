@@ -1,6 +1,6 @@
 # MENEL internal alpha (M4): install and daily use
 
-This is the build the owner uses every day during the M4 gate (two weeks with 3–4 agents). It
+This is the build the owner uses every day during the M4 gate (two weeks as the main terminal). It
 targets Windows 11 with WSL2 and is installed from a clone of the repository inside WSL.
 
 ## Requirements
@@ -115,11 +115,12 @@ needs you ("Open") or clears the item ("Dismiss").
 
 Write down anything that gets in the way, for the M4 gate review. In particular:
 
-- agents whose state is wrong or late, such as waiting-for-input not shown or shown when the
-  agent is working (detection is calibrated with these notes);
 - rendering problems: misaligned wide characters or emoji, missing glyphs, colours;
 - keys that do not reach a program, or reach it twice;
-- memory and CPU of `menel.exe` and `menel-host.exe` with 3–4 busy agents.
+- utilities you reach for and cannot find, or that take too many steps;
+- memory and CPU of `menel.exe` and `menel-host.exe` with several busy sessions;
+- agents whose state is wrong or late (not part of the M4 gate: these notes feed the M5
+  calibration).
 
 ## Known limits of the alpha
 
