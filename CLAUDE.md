@@ -21,6 +21,14 @@ milestone.
 - Under pressure drop render frames, never output bytes. Output chunks carry sequence numbers.
 - Decisions that change architecture need an ADR in `docs/adr/` before the code.
 
+## Comments
+
+Comment only what the code cannot say: why, invariants, units and edge cases, `// SAFETY:` on
+`unsafe`, and non-obvious public behaviour. Don't add line-by-line narration, and don't document
+items whose name and type already say it all. This applies to new and changed code; existing
+comments stay as they are. Full rule: the `comments` skill
+([.claude/skills/comments/SKILL.md](.claude/skills/comments/SKILL.md)).
+
 ## Quality gate
 
 `make ci` must pass before a change is considered done: format, clippy with `-D warnings`,

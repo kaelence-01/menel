@@ -2,7 +2,7 @@
   "modo": "rama",
   "rama_base": "develop",
   "crear_rama": "make start name=<tema> type=<tipo>",
-  "instrucciones": ["CLAUDE.md", "docs/adr/README.md"],
+  "instrucciones": ["CLAUDE.md", "docs/adr/README.md", ".claude/skills/comments/SKILL.md"],
   "implementador": { "motor": "claude", "modelo": "sonnet", "esfuerzo": "medium" },
   "runner": { "modelo": "opencode/deepseek-v4.1-flash-free", "minutos": 30 },
   "verificar_agente": [
