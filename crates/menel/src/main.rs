@@ -12,8 +12,10 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod config;
 mod input;
 mod keys;
+mod palette;
 mod selection;
 mod selftest;
 mod state;

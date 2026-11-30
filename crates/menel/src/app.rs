@@ -26,8 +26,10 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
+use crate::config::{self, Config, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::input::{self, Key, Mods, MouseBtn, MouseEvent};
 use crate::keys::{self, KillConfirm, Shortcut};
+use crate::palette::{self, Action, Outcome, Palette};
 use crate::selection::{self, ClickTracker};
 use crate::state::State;
 use crate::view;
@@ -37,8 +39,6 @@ use crate::workspace;
 /// Client name announced to the host. It does not start with `tty:`: the host answers terminal
 /// queries on behalf of this UI.
 const CLIENT_NAME: &str = "ui:menel";
-/// Terminal font size in logical pixels.
-const TERM_FONT_LOGICAL: f32 = 14.0;
 /// How long the connector waits for the host to start.
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(8);
 /// Pause before reconnecting.
@@ -66,7 +66,8 @@ pub fn run(host: String, workspace: Option<PathBuf>) -> ExitCode {
         }
     };
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = App::new(host, workspace, event_loop.create_proxy());
+    let loaded = config::load(std::env::consts::OS);
+    let mut app = App::new(host, workspace, event_loop.create_proxy(), loaded);
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("menel: event loop error: {e}");
         return ExitCode::FAILURE;
@@ -152,6 +153,10 @@ struct App {
     clipboard: Option<arboard::Clipboard>,
     kill: KillConfirm,
     cfg: ViewConfig,
+    config: Config,
+    /// Current terminal font size in logical px: the config's, moved by zoom.
+    font_px: f32,
+    palette: Option<Palette>,
     /// Surface size in physical pixels.
     size: (u32, u32),
     /// Startup or fatal render failure: exit with an error code.
@@ -159,7 +164,16 @@ struct App {
 }
 
 impl App {
-    fn new(host: String, workspace: Option<PathBuf>, proxy: EventLoopProxy<UserEvent>) -> Self {
+    fn new(
+        host: String,
+        workspace: Option<PathBuf>,
+        proxy: EventLoopProxy<UserEvent>,
+        (config, _path, messages): (Config, Option<PathBuf>, Vec<String>),
+    ) -> Self {
+        let mut state = State::new();
+        if !messages.is_empty() {
+            state.set_banner(messages.join("; "), Instant::now());
+        }
         Self {
             host,
             workspace,
@@ -170,7 +184,7 @@ impl App {
             proxy,
             window: None,
             renderer: None,
-            state: State::new(),
+            state,
             client: None,
             retry_tx: None,
             hits: Vec::new(),
@@ -180,9 +194,12 @@ impl App {
             kill: KillConfirm::default(),
             cfg: ViewConfig {
                 scale: 1.0,
-                term_font_px: TERM_FONT_LOGICAL,
+                term_font_px: config.font_size,
                 cell: (8.0, 16.0),
             },
+            font_px: config.font_size,
+            config,
+            palette: None,
             size: (1, 1),
             failed: false,
         }
@@ -215,7 +232,7 @@ impl App {
             return;
         };
         let scale = window.scale_factor() as f32;
-        let font = TERM_FONT_LOGICAL * scale;
+        let font = self.font_px * scale;
         let cell = renderer.cell_size(font);
         self.cfg = ViewConfig {
             scale,
@@ -377,6 +394,10 @@ impl App {
     fn run_shortcut(&mut self, sc: Shortcut) {
         match sc {
             Shortcut::NewSession => self.spawn_session(),
+            Shortcut::ZoomIn => self.set_font_px(self.font_px + 1.0),
+            Shortcut::ZoomOut => self.set_font_px(self.font_px - 1.0),
+            Shortcut::ZoomReset => self.set_font_px(self.config.font_size),
+            Shortcut::Palette => self.toggle_palette(),
             Shortcut::KillFocused => {
                 if let Some(id) = self.state.focused {
                     let name = self.state.focused_name().unwrap_or_default();
@@ -438,15 +459,140 @@ impl App {
         }
     }
 
+    fn set_font_px(&mut self, px: f32) {
+        let px = px.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        if px == self.font_px {
+            return;
+        }
+        self.font_px = px;
+        self.relayout();
+        self.banner(format!("Font size {px} px"));
+        self.redraw();
+    }
+
+    fn default_shell(&self) -> String {
+        self.config.shell.clone().unwrap_or_else(|| {
+            let env_shell = std::env::var("SHELL").ok();
+            menel_workspace::default_shell_for(std::env::consts::OS, env_shell.as_deref())
+        })
+    }
+
     fn spawn_session(&mut self) {
-        let shell = std::env::var("SHELL").ok();
+        let shell = self.default_shell();
+        self.spawn(&shell, None, None);
+    }
+
+    fn spawn(&mut self, shell: &str, cwd: Option<&str>, name: Option<&str>) {
         let home = std::env::var("USERPROFILE")
             .or_else(|_| std::env::var("HOME"))
             .ok();
         let spec =
             self.state
-                .new_session_spec(std::env::consts::OS, shell.as_deref(), home.as_deref());
+                .new_session_spec(std::env::consts::OS, shell, cwd, name, home.as_deref());
         self.send(vec![ClientMsg::Spawn(spec)]);
+    }
+
+    // ----- command palette -------------------------------------------------------------------
+
+    fn toggle_palette(&mut self) {
+        if self.palette.take().is_none() {
+            let entries = palette::entries(
+                &self.default_shell(),
+                &self.config.profiles,
+                std::env::consts::OS,
+            );
+            self.palette = Some(Palette::new(entries));
+            self.held = None;
+            self.last_motion = None;
+        }
+        self.redraw();
+    }
+
+    fn palette_outcome(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Stay => {}
+            Outcome::Close => self.palette = None,
+            Outcome::Run(action) => {
+                self.palette = None;
+                self.run_action(action);
+            }
+        }
+        self.redraw();
+    }
+
+    fn run_action(&mut self, action: Action) {
+        match action {
+            Action::Shortcut(sc) => self.run_shortcut(sc),
+            Action::NewSession { shell, cwd, name } => {
+                self.spawn(&shell, cwd.as_deref(), name.as_deref());
+            }
+            Action::ReloadConfig => self.reload_config(),
+        }
+    }
+
+    fn palette_key(&mut self, key: Key) {
+        if keys::shortcut(&key, self.mods) == Some(Shortcut::Paste) {
+            let text = self.clipboard().and_then(|cb| cb.get_text().ok());
+            if let (Some(t), Some(p)) = (text, self.palette.as_mut()) {
+                p.insert_text(&t);
+            }
+            self.redraw();
+            return;
+        }
+        let mods = self.mods;
+        let Some(outcome) = self.palette.as_mut().map(|p| p.key(&key, mods)) else {
+            return;
+        };
+        self.palette_outcome(outcome);
+    }
+
+    fn palette_click(&mut self) {
+        let (x, y) = self.cursor;
+        let hit = self
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.rect.contains(x, y))
+            .map(|h| h.hit);
+        let outcome = match (hit, self.palette.as_mut()) {
+            (Some(Hit::PaletteItem(i)), Some(p)) => p.click(i),
+            (Some(Hit::PaletteDismiss), _) => Outcome::Close,
+            _ => return,
+        };
+        self.palette_outcome(outcome);
+    }
+
+    /// Applies `font_family` to the renderer; the warning when the font is not installed.
+    fn apply_font_family(&mut self) -> Option<String> {
+        let family = self.config.font_family.clone();
+        let renderer = self.renderer.as_mut()?;
+        if renderer.set_mono_family(family.as_deref()) {
+            None
+        } else {
+            Some(format!(
+                "font `{}` is not installed, using the default",
+                family.unwrap_or_default()
+            ))
+        }
+    }
+
+    fn reload_config(&mut self) {
+        let (config, path, mut messages) = config::load(std::env::consts::OS);
+        self.config = config;
+        self.font_px = self.config.font_size;
+        messages.extend(self.apply_font_family());
+        self.relayout();
+        let text = if messages.is_empty() {
+            match &path {
+                Some(p) if p.exists() => format!("Config reloaded from {}", p.display()),
+                Some(p) => format!("No config file at {}, using defaults", p.display()),
+                None => "No config location (set MENEL_CONFIG)".to_owned(),
+            }
+        } else {
+            messages.join("; ")
+        };
+        self.banner(text);
+        self.redraw();
     }
 
     fn click(&mut self) {
@@ -483,6 +629,8 @@ impl App {
                 let msg = self.state.ack(id);
                 self.send(vec![msg]);
             }
+            // Handled by `palette_click` before a click gets here.
+            Hit::PaletteItem(_) | Hit::PaletteDismiss => {}
         }
     }
 
@@ -515,6 +663,12 @@ impl App {
     }
 
     fn mouse_button(&mut self, st: ElementState, button: MouseButton) {
+        if self.palette.is_some() {
+            if st == ElementState::Pressed && button == MouseButton::Left {
+                self.palette_click();
+            }
+            return;
+        }
         let btn = match button {
             MouseButton::Left => MouseBtn::Left,
             MouseButton::Right => MouseBtn::Right,
@@ -601,6 +755,9 @@ impl App {
     }
 
     fn pointer_moved(&mut self) {
+        if self.palette.is_some() {
+            return;
+        }
         match self.held {
             Some(Held::Select) => self.drag_selection(),
             Some(Held::Report(session, btn)) => self.report_motion(session, Some(btn)),
@@ -704,6 +861,16 @@ impl App {
     }
 
     fn wheel(&mut self, delta: MouseScrollDelta) {
+        if self.mods.ctrl && !self.mods.shift {
+            let n = self.wheel_notches(delta);
+            if n != 0 {
+                self.set_font_px(self.font_px + n as f32);
+            }
+            return;
+        }
+        if self.palette.is_some() {
+            return;
+        }
         let Some((id, rect, (col, row))) = self.pane_at() else {
             self.wheel_panel(delta);
             return;
@@ -752,7 +919,8 @@ impl App {
 
     fn draw(&mut self) {
         let now = Instant::now();
-        let vm = self.state.view_model(now);
+        let mut vm = self.state.view_model(now);
+        vm.palette = self.palette.as_ref().map(Palette::view);
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
@@ -859,6 +1027,13 @@ impl ApplicationHandler<UserEvent> for App {
         self.size = (size.width.max(1), size.height.max(1));
         self.window = Some(window);
         self.renderer = Some(renderer);
+        if let Some(warning) = self.apply_font_family() {
+            let text = match &self.state.banner {
+                Some((prev, _)) => format!("{prev}; {warning}"),
+                None => warning,
+            };
+            self.banner(text);
+        }
         self.relayout();
 
         let (tx, rx) = channel();
@@ -933,11 +1108,19 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some(key) = map_key(&event, self.mods) else {
                     return;
                 };
-                if let Some(sc) = keys::shortcut(&key, self.mods) {
+                if self.palette.is_some() {
+                    self.palette_key(key);
+                } else if let Some(sc) = keys::shortcut(&key, self.mods) {
                     self.run_shortcut(sc);
                 } else {
                     self.type_key(key);
                 }
+            }
+            WindowEvent::Ime(Ime::Commit(s)) if self.palette.is_some() => {
+                if let Some(p) = self.palette.as_mut() {
+                    p.insert_text(&s);
+                }
+                self.redraw();
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
                 let modes = self.state.focused_modes().unwrap_or_default();

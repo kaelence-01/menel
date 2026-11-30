@@ -1,0 +1,525 @@
+//! Command palette (Ctrl+Shift+P): every app action in one filterable list, so nothing needs a
+//! memorised shortcut. Pure state and key handling; `view::palette` draws it and the app runs the
+//! chosen [`Action`].
+
+use crate::config::Profile;
+use crate::input::{Key, Mods};
+use crate::keys::{self, Shortcut};
+use crate::view::vm::{PaletteItem, PaletteView};
+
+/// What the app must do once an item is chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// The same as pressing the shortcut.
+    Shortcut(Shortcut),
+    /// Open a session with `shell` (a `menel.toml` shell value) in `cwd`. `name` is the wanted
+    /// session name (a profile's); `None` lets the app pick `shell-N`.
+    NewSession {
+        shell: String,
+        cwd: Option<String>,
+        name: Option<String>,
+    },
+    /// Read `config.toml` again and apply it.
+    ReloadConfig,
+}
+
+/// Result of a key press or click while the palette is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Keep the palette open (and redraw).
+    Stay,
+    /// Close it without doing anything.
+    Close,
+    /// Close it and run this.
+    Run(Action),
+}
+
+/// One command in the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub label: String,
+    /// The shortcut, e.g. `"Ctrl+Shift+T"`; empty when there is none.
+    pub hint: String,
+    pub what: EntryKind,
+}
+
+/// What choosing an entry does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryKind {
+    Run(Action),
+    /// Switch the palette to a folder prompt; Enter then runs `Action::NewSession` with this
+    /// shell and the typed folder.
+    AskFolder {
+        shell: String,
+    },
+}
+
+fn entry(label: &str, hint: &str, what: EntryKind) -> Entry {
+    Entry {
+        label: label.to_owned(),
+        hint: hint.to_owned(),
+        what,
+    }
+}
+
+fn shortcut_entry(label: &str, hint: &str, shortcut: Shortcut) -> Entry {
+    entry(label, hint, EntryKind::Run(Action::Shortcut(shortcut)))
+}
+
+/// The command list for this machine. `default_shell` is the resolved default `shell` value;
+/// `os` is `std::env::consts::OS`.
+pub fn entries(default_shell: &str, profiles: &[Profile], os: &str) -> Vec<Entry> {
+    let mut list = vec![shortcut_entry(
+        "New session",
+        "Ctrl+Shift+T",
+        Shortcut::NewSession,
+    )];
+    if os == "windows" {
+        for (label, shell) in [
+            ("New session: WSL", "wsl"),
+            ("New session: PowerShell", "powershell"),
+            ("New session: PowerShell 7", "pwsh"),
+            ("New session: Command Prompt", "cmd"),
+        ] {
+            let action = Action::NewSession {
+                shell: shell.to_owned(),
+                cwd: None,
+                name: None,
+            };
+            list.push(entry(label, "", EntryKind::Run(action)));
+        }
+    }
+    for profile in profiles {
+        let action = Action::NewSession {
+            shell: profile
+                .shell
+                .clone()
+                .unwrap_or_else(|| default_shell.to_owned()),
+            cwd: profile.cwd.clone(),
+            name: Some(profile.name.clone()),
+        };
+        list.push(entry(
+            &format!("Profile: {}", profile.name),
+            profile.cwd.as_deref().unwrap_or(""),
+            EntryKind::Run(action),
+        ));
+    }
+    list.push(entry(
+        "New session in folder…",
+        "",
+        EntryKind::AskFolder {
+            shell: default_shell.to_owned(),
+        },
+    ));
+    list.extend([
+        shortcut_entry("Next session", "Ctrl+Tab", Shortcut::NextSession),
+        shortcut_entry("Previous session", "Ctrl+Shift+Tab", Shortcut::PrevSession),
+        shortcut_entry(
+            "Switch layout (Focus / Grid)",
+            "Ctrl+Shift+G",
+            Shortcut::ToggleLayout,
+        ),
+        shortcut_entry(
+            "Show or hide the side panel",
+            "Ctrl+Shift+B",
+            Shortcut::ToggleRightPanel,
+        ),
+        shortcut_entry(
+            "Open the oldest attention item",
+            "Ctrl+Shift+A",
+            Shortcut::OpenAttention,
+        ),
+        shortcut_entry("Copy", "Ctrl+Shift+C", Shortcut::Copy),
+        shortcut_entry("Paste", "Ctrl+Shift+V", Shortcut::Paste),
+        shortcut_entry("Zoom in", "Ctrl+=", Shortcut::ZoomIn),
+        shortcut_entry("Zoom out", "Ctrl+-", Shortcut::ZoomOut),
+        shortcut_entry("Reset zoom", "Ctrl+0", Shortcut::ZoomReset),
+        shortcut_entry("Close session", "Ctrl+Shift+W", Shortcut::KillFocused),
+        entry("Reload config", "", EntryKind::Run(Action::ReloadConfig)),
+    ]);
+    list
+}
+
+#[derive(Debug, Clone)]
+enum Mode {
+    Commands,
+    Folder { shell: String },
+}
+
+/// Open palette state.
+#[derive(Debug, Clone)]
+pub struct Palette {
+    entries: Vec<Entry>,
+    query: String,
+    selected: usize,
+    mode: Mode,
+}
+
+impl Palette {
+    pub fn new(entries: Vec<Entry>) -> Self {
+        Self {
+            entries,
+            query: String::new(),
+            selected: 0,
+            mode: Mode::Commands,
+        }
+    }
+
+    /// Handles a key press. Text keys (no Ctrl, no Alt) edit the query.
+    pub fn key(&mut self, key: &Key, mods: Mods) -> Outcome {
+        if keys::shortcut(key, mods) == Some(Shortcut::Palette) {
+            return Outcome::Close;
+        }
+        match key {
+            Key::Escape => match self.mode {
+                Mode::Folder { .. } => {
+                    self.back_to_commands();
+                    Outcome::Stay
+                }
+                Mode::Commands => Outcome::Close,
+            },
+            Key::Enter => match &self.mode {
+                Mode::Commands => self.choose(self.selected_index()),
+                Mode::Folder { shell } => {
+                    let cwd = self.query.trim();
+                    if cwd.is_empty() {
+                        return Outcome::Stay;
+                    }
+                    Outcome::Run(Action::NewSession {
+                        shell: shell.clone(),
+                        cwd: Some(cwd.to_owned()),
+                        name: None,
+                    })
+                }
+            },
+            Key::Up => self.step(false),
+            Key::Down => self.step(true),
+            Key::Backspace => {
+                self.query.pop();
+                self.selected = 0;
+                Outcome::Stay
+            }
+            Key::Char(s) if !mods.ctrl && !mods.alt => {
+                self.query.push_str(s);
+                self.selected = 0;
+                Outcome::Stay
+            }
+            _ => Outcome::Stay,
+        }
+    }
+
+    /// Appends committed text (IME, paste) to the query.
+    pub fn insert_text(&mut self, text: &str) {
+        self.query.extend(text.chars().filter(|c| !c.is_control()));
+        self.selected = 0;
+    }
+
+    /// A click on item `index` of the last [`Palette::view`].
+    pub fn click(&mut self, index: usize) -> Outcome {
+        if !matches!(self.mode, Mode::Commands) {
+            return Outcome::Stay;
+        }
+        self.choose(Some(index))
+    }
+
+    pub fn view(&self) -> PaletteView {
+        match self.mode {
+            Mode::Commands => {
+                let items: Vec<PaletteItem> = self
+                    .matching()
+                    .into_iter()
+                    .map(|i| PaletteItem {
+                        label: self.entries[i].label.clone(),
+                        hint: self.entries[i].hint.clone(),
+                    })
+                    .collect();
+                let selected = (!items.is_empty()).then(|| self.selected.min(items.len() - 1));
+                PaletteView {
+                    prompt: "Commands".to_owned(),
+                    query: self.query.clone(),
+                    placeholder: "Type to filter".to_owned(),
+                    items,
+                    selected,
+                }
+            }
+            Mode::Folder { .. } => PaletteView {
+                prompt: "Folder".to_owned(),
+                query: self.query.clone(),
+                placeholder:
+                    "Type a folder (C:\\src or ~/src) · Enter opens a session there · Esc goes back"
+                        .to_owned(),
+                items: Vec::new(),
+                selected: None,
+            },
+        }
+    }
+
+    fn back_to_commands(&mut self) {
+        self.mode = Mode::Commands;
+        self.query.clear();
+        self.selected = 0;
+    }
+
+    /// Indices into `entries` of the entries whose label contains every query word.
+    fn matching(&self) -> Vec<usize> {
+        let query = self.query.to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+        (0..self.entries.len())
+            .filter(|&i| {
+                let label = self.entries[i].label.to_lowercase();
+                words.iter().all(|w| label.contains(w))
+            })
+            .collect()
+    }
+
+    /// The selected position within the matches, `None` when nothing matches.
+    fn selected_index(&self) -> Option<usize> {
+        let len = self.matching().len();
+        (len > 0).then(|| self.selected.min(len - 1))
+    }
+
+    fn step(&mut self, down: bool) -> Outcome {
+        if let (Mode::Commands, Some(current)) = (&self.mode, self.selected_index()) {
+            let len = self.matching().len();
+            self.selected = if down {
+                (current + 1) % len
+            } else {
+                (current + len - 1) % len
+            };
+        }
+        Outcome::Stay
+    }
+
+    /// Chooses the item at `position` of the current matches.
+    fn choose(&mut self, position: Option<usize>) -> Outcome {
+        let Some(index) = position.and_then(|p| self.matching().get(p).copied()) else {
+            return Outcome::Stay;
+        };
+        match self.entries[index].what.clone() {
+            EntryKind::Run(action) => Outcome::Run(action),
+            EntryKind::AskFolder { shell } => {
+                self.mode = Mode::Folder { shell };
+                self.query.clear();
+                self.selected = 0;
+                Outcome::Stay
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONE: Mods = Mods {
+        ctrl: false,
+        alt: false,
+        shift: false,
+    };
+
+    fn labels(p: &Palette) -> Vec<String> {
+        p.view().items.into_iter().map(|i| i.label).collect()
+    }
+
+    fn type_text(p: &mut Palette, text: &str) {
+        for c in text.chars() {
+            p.key(&Key::Char(c.to_string()), NONE);
+        }
+    }
+
+    fn palette() -> Palette {
+        Palette::new(entries("wsl", &[], "windows"))
+    }
+
+    #[test]
+    fn windows_and_linux_lists() {
+        let win = entries("wsl", &[], "windows");
+        let lin = entries("bash", &[], "linux");
+        assert_eq!(win.len(), 18);
+        assert_eq!(lin.len(), 14);
+        assert_eq!(win[0].label, "New session");
+        assert_eq!(win[0].hint, "Ctrl+Shift+T");
+        assert_eq!(win[1].label, "New session: WSL");
+        assert_eq!(win[4].label, "New session: Command Prompt");
+        assert_eq!(win[5].label, "New session in folder…");
+        assert_eq!(lin[1].label, "New session in folder…");
+        assert_eq!(lin.last().unwrap().label, "Reload config");
+        assert_eq!(
+            win[2].what,
+            EntryKind::Run(Action::NewSession {
+                shell: "powershell".into(),
+                cwd: None,
+                name: None
+            })
+        );
+    }
+
+    #[test]
+    fn profiles_map_to_sessions() {
+        let profiles = [
+            Profile {
+                name: "api".into(),
+                shell: None,
+                cwd: Some("~/api".into()),
+            },
+            Profile {
+                name: "ops".into(),
+                shell: Some("pwsh".into()),
+                cwd: None,
+            },
+        ];
+        let list = entries("bash", &profiles, "linux");
+        assert_eq!(list[1].label, "Profile: api");
+        assert_eq!(list[1].hint, "~/api");
+        assert_eq!(
+            list[1].what,
+            EntryKind::Run(Action::NewSession {
+                shell: "bash".into(),
+                cwd: Some("~/api".into()),
+                name: Some("api".into())
+            })
+        );
+        assert_eq!(list[2].hint, "");
+        assert_eq!(
+            list[2].what,
+            EntryKind::Run(Action::NewSession {
+                shell: "pwsh".into(),
+                cwd: None,
+                name: Some("ops".into())
+            })
+        );
+    }
+
+    #[test]
+    fn filters_by_words_ignoring_case() {
+        let mut p = palette();
+        assert_eq!(p.view().items.len(), 18);
+        type_text(&mut p, "ZOOM");
+        assert_eq!(labels(&p), ["Zoom in", "Zoom out", "Reset zoom"]);
+        type_text(&mut p, " rE");
+        assert_eq!(labels(&p), ["Reset zoom"]);
+        let mut p = palette();
+        type_text(&mut p, "session power");
+        assert_eq!(
+            labels(&p),
+            ["New session: PowerShell", "New session: PowerShell 7"]
+        );
+        type_text(&mut p, "zzz");
+        assert!(p.view().items.is_empty());
+        assert_eq!(p.view().selected, None);
+    }
+
+    #[test]
+    fn selection_wraps() {
+        let mut p = palette();
+        assert_eq!(p.view().selected, Some(0));
+        assert_eq!(p.key(&Key::Up, NONE), Outcome::Stay);
+        assert_eq!(p.view().selected, Some(17));
+        p.key(&Key::Down, NONE);
+        assert_eq!(p.view().selected, Some(0));
+        p.key(&Key::Down, NONE);
+        assert_eq!(p.view().selected, Some(1));
+    }
+
+    #[test]
+    fn enter_runs_shortcut_entry() {
+        let mut p = palette();
+        type_text(&mut p, "paste");
+        assert_eq!(
+            p.key(&Key::Enter, NONE),
+            Outcome::Run(Action::Shortcut(Shortcut::Paste))
+        );
+        let mut p = palette();
+        assert_eq!(
+            p.key(&Key::Enter, NONE),
+            Outcome::Run(Action::Shortcut(Shortcut::NewSession))
+        );
+        type_text(&mut p, "nothing matches");
+        assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
+    }
+
+    #[test]
+    fn folder_flow() {
+        let mut p = palette();
+        type_text(&mut p, "in folder");
+        assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
+        let v = p.view();
+        assert_eq!(v.prompt, "Folder");
+        assert_eq!(v.query, "");
+        assert!(v.items.is_empty() && v.selected.is_none());
+        assert!(v.placeholder.contains("C:\\src"));
+        p.insert_text("  ~/src ");
+        assert_eq!(p.key(&Key::Down, NONE), Outcome::Stay);
+        assert_eq!(
+            p.key(&Key::Enter, NONE),
+            Outcome::Run(Action::NewSession {
+                shell: "wsl".into(),
+                cwd: Some("~/src".into()),
+                name: None
+            })
+        );
+        assert_eq!(p.key(&Key::Escape, NONE), Outcome::Stay);
+        let v = p.view();
+        assert_eq!((v.prompt.as_str(), v.query.as_str()), ("Commands", ""));
+        assert_eq!(p.key(&Key::Escape, NONE), Outcome::Close);
+    }
+
+    #[test]
+    fn blank_folder_stays() {
+        let mut p = palette();
+        type_text(&mut p, "in folder");
+        p.key(&Key::Enter, NONE);
+        p.insert_text("   ");
+        assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
+        assert_eq!(p.view().prompt, "Folder");
+    }
+
+    #[test]
+    fn backspace_removes_a_char() {
+        let mut p = palette();
+        type_text(&mut p, "zoé");
+        p.key(&Key::Down, NONE);
+        assert_eq!(p.key(&Key::Backspace, NONE), Outcome::Stay);
+        assert_eq!(p.view().query, "zo");
+        assert_eq!(p.view().selected, Some(0));
+        p.key(&Key::Backspace, NONE);
+        p.key(&Key::Backspace, NONE);
+        assert_eq!(p.key(&Key::Backspace, NONE), Outcome::Stay);
+        assert_eq!(p.view().query, "");
+    }
+
+    #[test]
+    fn click_in_and_out_of_range() {
+        let mut p = palette();
+        type_text(&mut p, "zoom");
+        assert_eq!(
+            p.click(1),
+            Outcome::Run(Action::Shortcut(Shortcut::ZoomOut))
+        );
+        assert_eq!(p.click(3), Outcome::Stay);
+    }
+
+    #[test]
+    fn ctrl_shift_p_closes() {
+        let mut p = palette();
+        let mods = Mods {
+            ctrl: true,
+            alt: false,
+            shift: true,
+        };
+        assert_eq!(p.key(&Key::Char("P".into()), mods), Outcome::Close);
+        // Ctrl+<letter> does not edit the query.
+        let ctrl = Mods { ctrl: true, ..NONE };
+        assert_eq!(p.key(&Key::Char("x".into()), ctrl), Outcome::Stay);
+        assert_eq!(p.view().query, "");
+    }
+
+    #[test]
+    fn insert_text_drops_control_chars() {
+        let mut p = palette();
+        p.key(&Key::Down, NONE);
+        p.insert_text("zo\r\n\tom\u{1b}");
+        assert_eq!(p.view().query, "zoom");
+        assert_eq!(p.view().selected, Some(0));
+    }
+}

@@ -101,6 +101,7 @@ fn sample() -> ViewModel {
         show_right_panel: true,
         sidebar_scroll: 0,
         attention_scroll: 0,
+        palette: None,
     }
 }
 
@@ -247,7 +248,7 @@ fn banner_replaces_shortcuts() {
         !frame
             .texts
             .iter()
-            .any(|t| t.text.starts_with("Ctrl+Shift+T"))
+            .any(|t| t.text.starts_with("Ctrl+Shift+P"))
     );
 }
 
@@ -423,4 +424,90 @@ fn pane_without_a_grid_draws_its_note() {
     let v = drawn("Lost when the host restarted; its screen is gone · Ctrl+Shift+W removes it");
     assert!(has(&v, "Lost when the host restarted; its screen is gone"));
     assert!(has(&v, "Ctrl+Shift+W removes it"));
+}
+
+fn palette(n: usize, query: &str, selected: Option<usize>) -> PaletteView {
+    PaletteView {
+        prompt: "Commands".into(),
+        query: query.into(),
+        placeholder: "Type a command".into(),
+        items: (0..n)
+            .map(|i| PaletteItem {
+                label: format!("Command {i}"),
+                hint: "Ctrl+Shift+T".into(),
+            })
+            .collect(),
+        selected,
+    }
+}
+
+fn palette_hits(vm: &ViewModel) -> (Vec<(usize, Rect)>, Vec<Rect>) {
+    let (_, hits) = build(vm, W, H, &cfg(1.0), &mut measure);
+    let mut items = Vec::new();
+    let mut dismiss = Vec::new();
+    for h in hits {
+        match h.hit {
+            Hit::PaletteItem(i) => items.push((i, h.rect)),
+            Hit::PaletteDismiss => dismiss.push(h.rect),
+            _ => {}
+        }
+    }
+    (items, dismiss)
+}
+
+#[test]
+fn palette_items_are_hit_regions_clear_of_dismiss_strips() {
+    let mut vm = sample();
+    vm.palette = Some(palette(3, "", Some(0)));
+    let (items, dismiss) = palette_hits(&vm);
+    assert_eq!(items.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2]);
+    let win = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: W,
+        h: H,
+    };
+    for (n, (_, r)) in items.iter().enumerate() {
+        assert!(inside(r, &win));
+        for (_, o) in &items[n + 1..] {
+            assert!(!overlaps(r, o));
+        }
+        assert!(dismiss.iter().all(|d| !overlaps(r, d)));
+    }
+    // The box spans the items; its centre must belong to no dismiss strip.
+    let first = items[0].1;
+    let centre = Rect {
+        x: first.x + first.w / 2.0,
+        y: first.y,
+        w: 1.0,
+        h: 1.0,
+    };
+    assert_eq!(dismiss.len(), 4);
+    assert!(dismiss.iter().all(|d| !overlaps(&centre, d)));
+}
+
+#[test]
+fn palette_scrolls_to_keep_the_selection_visible() {
+    let mut vm = sample();
+    vm.palette = Some(palette(40, "", Some(30)));
+    let (items, _) = palette_hits(&vm);
+    assert!(items.iter().any(|(i, _)| *i == 30));
+    assert!(items.len() <= 12);
+}
+
+#[test]
+fn palette_without_matches_has_no_rows() {
+    let mut vm = sample();
+    vm.palette = Some(palette(0, "zzz", None));
+    let (items, _) = palette_hits(&vm);
+    assert!(items.is_empty());
+    let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert!(frame.texts.iter().any(|t| t.text == "No matching command"));
+}
+
+#[test]
+fn no_palette_means_no_palette_hits() {
+    let vm = sample();
+    let (items, dismiss) = palette_hits(&vm);
+    assert!(items.is_empty() && dismiss.is_empty());
 }

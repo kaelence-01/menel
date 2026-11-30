@@ -90,17 +90,45 @@ pub(crate) struct Engine {
     chrome: HashMap<ChromeKey, Buffer>,
 }
 
-fn pick_family(fs: &FontSystem, preference: &[&str], fallback: Family<'static>) -> FamilyOwned {
-    for name in preference {
-        let found = fs
-            .db()
-            .faces()
-            .any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)));
-        if found {
-            return FamilyOwned::new(Family::Name(name));
-        }
+/// Database spelling of the installed family called `name` (ASCII case-insensitive).
+fn installed_family(fs: &FontSystem, name: &str) -> Option<String> {
+    fs.db()
+        .faces()
+        .flat_map(|f| f.families.iter())
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(n, _)| n.clone())
+}
+
+/// Picks a family name: `wanted` when installed, else the first installed `preference`.
+///
+/// The flag is `false` only when `wanted` was given but is not installed. A `None` family means
+/// nothing matched and the caller falls back to the generic family.
+fn choose_family(
+    installed: &dyn Fn(&str) -> Option<String>,
+    wanted: Option<&str>,
+    preference: &[&str],
+) -> (Option<String>, bool) {
+    if let Some(name) = wanted
+        && let Some(found) = installed(name)
+    {
+        return (Some(found), true);
     }
-    FamilyOwned::new(fallback)
+    let fallback = preference.iter().find_map(|name| installed(name));
+    (fallback, wanted.is_none())
+}
+
+fn pick_family(
+    fs: &FontSystem,
+    wanted: Option<&str>,
+    preference: &[&str],
+    fallback: Family<'static>,
+) -> (FamilyOwned, bool) {
+    let (name, found) = choose_family(&|n| installed_family(fs, n), wanted, preference);
+    let family = match &name {
+        Some(n) => FamilyOwned::new(Family::Name(n)),
+        None => FamilyOwned::new(fallback),
+    };
+    (family, found)
 }
 
 /// Width of the widest line of `text` shaped with `family`.
@@ -204,8 +232,8 @@ impl Engine {
         .map_err(|e| RenderError::Device(e.to_string()))?;
 
         let font_system = FontSystem::new();
-        let mono = pick_family(&font_system, &MONO_PREFERENCE, Family::Monospace);
-        let ui = pick_family(&font_system, &UI_PREFERENCE, Family::SansSerif);
+        let (mono, _) = pick_family(&font_system, None, &MONO_PREFERENCE, Family::Monospace);
+        let (ui, _) = pick_family(&font_system, None, &UI_PREFERENCE, Family::SansSerif);
 
         let cache = Cache::new(&device);
         let viewport = Viewport::new(&device, &cache);
@@ -256,6 +284,22 @@ impl Engine {
     /// Releases unused glyphs from the atlas; call after presenting.
     pub(crate) fn trim(&mut self) {
         self.atlas.trim();
+    }
+
+    /// Switches the monospace family. Returns `false` when `family` is not installed (the
+    /// built-in preference is used instead). Everything shaped with the old family is dropped.
+    pub(crate) fn set_mono_family(&mut self, family: Option<&str>) -> bool {
+        let (mono, found) = pick_family(
+            &self.font_system,
+            family,
+            &MONO_PREFERENCE,
+            Family::Monospace,
+        );
+        self.mono = mono;
+        self.cell_sizes.clear();
+        self.grids.clear();
+        self.chrome.clear();
+        found
     }
 
     pub(crate) fn cell_size(&mut self, font_size: f32) -> (f32, f32) {
@@ -510,5 +554,47 @@ impl Engine {
             self.rects.draw(&mut pass, b_end..c_end);
         }
         Ok(encoder)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose_family;
+
+    fn lookup(installed: &'static [&'static str]) -> impl Fn(&str) -> Option<String> {
+        move |name| {
+            installed
+                .iter()
+                .find(|n| n.eq_ignore_ascii_case(name))
+                .map(|n| (*n).to_string())
+        }
+    }
+
+    #[test]
+    fn wanted_found_ignoring_case_returns_database_spelling() {
+        let db = lookup(&["Fira Code", "Consolas"]);
+        let got = choose_family(&db, Some("fira code"), &["Consolas"]);
+        assert_eq!(got, (Some("Fira Code".to_string()), true));
+    }
+
+    #[test]
+    fn wanted_missing_falls_back_and_reports_false() {
+        let db = lookup(&["Consolas", "Menlo"]);
+        let got = choose_family(&db, Some("Nope"), &["JetBrains Mono", "Consolas", "Menlo"]);
+        assert_eq!(got, (Some("Consolas".to_string()), false));
+    }
+
+    #[test]
+    fn none_uses_preference() {
+        let db = lookup(&["Menlo"]);
+        let got = choose_family(&db, None, &["Consolas", "Menlo"]);
+        assert_eq!(got, (Some("Menlo".to_string()), true));
+    }
+
+    #[test]
+    fn nothing_installed_gives_generic_fallback() {
+        let db = lookup(&[]);
+        assert_eq!(choose_family(&db, None, &["Consolas"]), (None, true));
+        assert_eq!(choose_family(&db, Some("X"), &["Consolas"]), (None, false));
     }
 }

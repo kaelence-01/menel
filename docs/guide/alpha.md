@@ -97,7 +97,8 @@ becomes `/home/x`).
 
 | Keys | Action |
 | --- | --- |
-| Ctrl+Shift+T | New shell session |
+| Ctrl+Shift+P | Command palette: every action below, plus sessions with another shell, in a folder or from a profile |
+| Ctrl+Shift+T | New session with the default shell |
 | Ctrl+Shift+W, twice within 3 s | Kill the focused session |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous session |
 | Ctrl+Shift+G | Switch between Focus (one session) and Grid (up to four) |
@@ -107,6 +108,49 @@ becomes `/home/x`).
 | Right click | Copy the selection, or paste when nothing is selected |
 | Shift+PageUp / Shift+PageDown, mouse wheel | Scroll back |
 | Shift+drag | Select even when the program uses the mouse |
+| Ctrl+= (or Ctrl++) / Ctrl+- / Ctrl+0, Ctrl+wheel | Larger / smaller / configured font size |
+
+### Command palette
+
+Ctrl+Shift+P opens a list of every action. Type to filter it (all the words you type must appear
+in the name), move with Up/Down and run with Enter or a click. Esc or a click outside closes it.
+Besides the shortcuts above it has:
+
+- **New session: WSL / PowerShell / PowerShell 7 / Command Prompt** (Windows): a session with
+  that shell, whatever the default is.
+- **Profile: \<name\>**: one per `[[profile]]` in the config file.
+- **New session in folder…**: asks for a folder and opens a session with the default shell
+  there. Windows paths work in WSL sessions too (`C:\src` becomes `/mnt/c/src`). `~` is your
+  home on either side, and a relative path is taken from your home.
+- **Reload config**: reads the config file again (font, size, default shell, profiles).
+
+## Config file
+
+Optional. MENEL works without it. It lives at `%APPDATA%\menel\config.toml` on Windows
+(`$XDG_CONFIG_HOME/menel/config.toml` or `~/.config/menel/config.toml` elsewhere), or wherever
+`MENEL_CONFIG` points.
+
+```toml
+[font]
+family = "Cascadia Mono"   # any installed monospace font
+size = 15                  # 8 to 32, in logical pixels
+
+[shell]
+default = "wsl"            # wsl | wsl:<Distro> | pwsh | powershell | cmd | any program
+
+[[profile]]                # one palette entry each
+name = "menel"
+shell = "wsl"              # optional: the default shell otherwise
+cwd = "~/kaelence/menel"   # optional
+```
+
+A mistake in the file never keeps the app from opening: MENEL uses the defaults for what it
+cannot read and says why on the status line. Unknown keys are reported and ignored. After editing
+it, run **Reload config** from the palette. Zoom changes the size for this window only; Ctrl+0
+goes back to the configured size.
+
+The default shell applies to new sessions from the UI. Workspaces keep their own: the `shell`
+of each session in `menel.toml`, or its `[defaults]`.
 
 MENEL never answers an agent for you. The attention panel only takes you to the session that
 needs you ("Open") or clears the item ("Dismiss").
@@ -124,9 +168,8 @@ Write down anything that gets in the way, for the M4 gate review. In particular:
 
 ## Known limits of the alpha
 
-- Copying covers the visible screen only, not the scrollback above it.
-- Mouse drag and motion are not forwarded to programs (clicks and the wheel are).
-- The sidebar and the attention list do not scroll.
 - Several MENEL windows on the same session resize it to the last window's size.
-- Fonts come from the system. JetBrains Mono is used if installed, otherwise Cascadia Mono or
-  Consolas.
+- Fonts come from the system. Without `font.family` in the config file, JetBrains Mono is used
+  if installed, otherwise Cascadia Mono or Consolas.
+- Sessions cannot be renamed, and there is no search in the scrollback yet.
+- Zoom is not remembered: a new window starts at the configured size.

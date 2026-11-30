@@ -5,6 +5,7 @@
 
 mod canvas;
 mod geometry;
+mod palette;
 mod panes;
 mod right;
 mod sidebar;
@@ -93,7 +94,7 @@ pub fn build(
         cfg,
     );
     if geoms.is_empty() {
-        let msg = "No sessions yet — press Ctrl+Shift+T or run `menel-cli up`";
+        let msg = "No sessions yet — press Ctrl+Shift+T, or Ctrl+Shift+P for commands";
         let ctr = reg.centre;
         c.text_centred(
             ctr.x,
@@ -109,6 +110,9 @@ pub fn build(
 
     header(&mut c, vm, reg.header);
     status_line(&mut c, vm, reg.status);
+    if let Some(p) = &vm.palette {
+        palette::draw(&mut c, p, width, height);
+    }
     (c.frame, c.hits)
 }
 
@@ -169,7 +173,7 @@ fn status_line(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
     let (text, color) = match &vm.banner {
         Some(b) => (b.as_str(), WAITING),
         None => (
-            "Ctrl+Shift+T new · Ctrl+Shift+G layout · Ctrl+Shift+A attention · Ctrl+Tab next",
+            "Ctrl+Shift+P commands · Ctrl+Shift+T new · Ctrl+Tab next · Ctrl+= zoom",
             SILVER,
         ),
     };
