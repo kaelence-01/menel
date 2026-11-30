@@ -109,6 +109,24 @@ becomes `/home/x`).
 | Shift+PageUp / Shift+PageDown, mouse wheel | Scroll back |
 | Shift+drag | Select even when the program uses the mouse |
 | Ctrl+= (or Ctrl++) / Ctrl+- / Ctrl+0, Ctrl+wheel | Larger / smaller / configured font size |
+| Ctrl+Shift+F | Search the scrollback of the focused session |
+| Ctrl+Shift+R | Rename the focused session |
+
+### Search
+
+Ctrl+Shift+F opens a search bar at the top right of the focused session. Type to search the whole
+scrollback and the screen. Every match is highlighted, and the current one stands out and is
+scrolled into view, starting from the newest. Enter or Up goes to the previous (older) match,
+Shift+Enter or Down to the next one, and Esc or Ctrl+Shift+F closes the bar. The search ignores
+case unless you type an uppercase letter. It keeps up with new output while the bar is open.
+
+### Rename
+
+Ctrl+Shift+R (or **Rename session…** in the palette) asks for a new name with the current one
+already typed. The name is kept by the host, so `menel-cli ls` and other windows see it too, and
+it survives a reconnection. Names are up to 64 characters, cannot contain `/` and must be unique.
+Sessions of a `menel.toml` workspace keep their name, because `menel-cli up`, `down` and `status`
+find them by it. From a shell: `menel-cli rename <id> <name>`.
 
 ### Command palette
 
@@ -146,8 +164,9 @@ cwd = "~/kaelence/menel"   # optional
 
 A mistake in the file never keeps the app from opening: MENEL uses the defaults for what it
 cannot read and says why on the status line. Unknown keys are reported and ignored. After editing
-it, run **Reload config** from the palette. Zoom changes the size for this window only; Ctrl+0
-goes back to the configured size.
+it, run **Reload config** from the palette. The zoom is remembered between runs in
+`ui-state.toml`, next to `config.toml` (MENEL never rewrites your `config.toml`). Ctrl+0 or
+**Reload config** goes back to the configured size and forgets the zoom.
 
 The default shell applies to new sessions from the UI. Workspaces keep their own: the `shell`
 of each session in `menel.toml`, or its `[defaults]`.
@@ -171,5 +190,6 @@ Write down anything that gets in the way, for the M4 gate review. In particular:
 - Several MENEL windows on the same session resize it to the last window's size.
 - Fonts come from the system. Without `font.family` in the config file, JetBrains Mono is used
   if installed, otherwise Cascadia Mono or Consolas.
-- Sessions cannot be renamed, and there is no search in the scrollback yet.
-- Zoom is not remembered: a new window starts at the configured size.
+- Search is plain text (no regular expressions) and does not match combining accents typed
+  as a separate mark.
+- The zoom is saved when the window closes; if the app crashes, the last change is lost.

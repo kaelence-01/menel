@@ -248,6 +248,59 @@ fn push_cell_text(out: &mut String, cell: &Cell) {
     }
 }
 
+/// Finds a query in logical lines given as one `char` per cell, with the position of each.
+pub(crate) struct LineMatcher {
+    needle: Vec<char>,
+    ignore_case: bool,
+    matches: Vec<crate::SearchMatch>,
+}
+
+impl LineMatcher {
+    /// Smart case: case-insensitive unless `query` has an uppercase character.
+    pub(crate) fn new(query: &str) -> Self {
+        Self {
+            needle: query.chars().collect(),
+            ignore_case: !query.chars().any(char::is_uppercase),
+            matches: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.needle.is_empty()
+    }
+
+    fn same(&self, a: char, b: char) -> bool {
+        // Char by char (never a lowercased String) so indexes keep mapping to cells.
+        a == b || (self.ignore_case && a.to_lowercase().eq(b.to_lowercase()))
+    }
+
+    /// Appends the non-overlapping matches of one logical line. `cells[i]` is the position of
+    /// `text[i]`; trailing blanks are ignored.
+    pub(crate) fn scan(&mut self, text: &[char], cells: &[(u16, i64)]) {
+        let len = text.iter().rposition(|&c| c != ' ').map_or(0, |i| i + 1);
+        let m = self.needle.len();
+        let mut i = 0;
+        while i + m <= len {
+            if (0..m).all(|k| self.same(text[i + k], self.needle[k])) {
+                self.matches.push(crate::SearchMatch {
+                    start: cells[i],
+                    end: cells[i + m - 1],
+                });
+                i += m;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// The matches found, capped to the newest [`crate::MAX_SEARCH_MATCHES`].
+    pub(crate) fn finish(mut self) -> Vec<crate::SearchMatch> {
+        let extra = self.matches.len().saturating_sub(crate::MAX_SEARCH_MATCHES);
+        self.matches.drain(..extra);
+        self.matches
+    }
+}
+
 fn is_spacer(cell: &Cell) -> bool {
     cell.flags
         .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
@@ -465,6 +518,35 @@ impl TerminalEngine for AlacrittyEngine {
             out.push_str(&text);
         }
         out
+    }
+
+    fn search(&self, query: &str) -> Vec<crate::SearchMatch> {
+        let mut matcher = LineMatcher::new(query);
+        if matcher.is_empty() {
+            return Vec::new();
+        }
+        let grid = self.term.grid();
+        let lo = -(grid.history_size() as i64);
+        let hi = i64::from(self.rows) - 1;
+        let max_col = usize::from(self.cols) - 1;
+        let mut text: Vec<char> = Vec::new();
+        let mut cells: Vec<(u16, i64)> = Vec::new();
+        for line in lo..=hi {
+            let row = &grid[Line(line as i32)];
+            for col in 0..=max_col {
+                let cell = &row[Column(col)];
+                if !is_spacer(cell) {
+                    text.push(cell.c);
+                    cells.push((col as u16, line));
+                }
+            }
+            if !row[Column(max_col)].flags.contains(Flags::WRAPLINE) || line == hi {
+                matcher.scan(&text, &cells);
+                text.clear();
+                cells.clear();
+            }
+        }
+        matcher.finish()
     }
 
     fn scroll_display(&mut self, delta: i32) {

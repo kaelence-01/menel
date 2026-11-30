@@ -13,10 +13,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use menel_core::{AlacrittyEngine, EngineEvent, Modes, Rgb, TerminalEngine, Theme};
 use menel_ipc::msg::{
     AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, ClientMsg, HostMsg, MetricsScope,
-    SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+    SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size, check_session_name,
 };
 use menel_render::GridSnapshot;
 
+use crate::input::{Key, Mods};
+use crate::search::{self, Search, SearchOutcome};
 use crate::selection::{self, Selection};
 use crate::view::vm::{
     AttentionRow, Dot, HostStatus, LayoutMode, PaneView, ResourceRow, SessionRow, ViewModel,
@@ -130,6 +132,11 @@ pub struct State {
     sidebar_scroll: usize,
     /// Index of the first attention card shown.
     attention_scroll: usize,
+    /// Scrollback search; belongs to one session and closes when that session loses the focus or
+    /// its engine.
+    search: Option<Search>,
+    /// Output reached the searched session since the matches were computed.
+    search_stale: bool,
 }
 
 impl Default for State {
@@ -296,6 +303,8 @@ impl State {
             workspace: None,
             sidebar_scroll: 0,
             attention_scroll: 0,
+            search: None,
+            search_stale: false,
         }
     }
 
@@ -353,6 +362,11 @@ impl State {
                 }
             }
             HostMsg::SessionRemoved { session } => self.remove_session(session),
+            HostMsg::SessionRenamed { session, name } => {
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    s.info.name = name;
+                }
+            }
             HostMsg::Snapshot {
                 session,
                 seq,
@@ -374,6 +388,8 @@ impl State {
                     if self.selection.is_some_and(|sel| sel.session == session) {
                         self.selection = None;
                     }
+                    self.search_stale |=
+                        self.search.as_ref().is_some_and(|q| q.session() == session);
                 }
             }
             HostMsg::Output {
@@ -399,6 +415,8 @@ impl State {
                                 Self::drain_events(s, &mut engine);
                                 s.engine = Some(engine);
                                 s.last_seq = Some(seq);
+                                self.search_stale |=
+                                    self.search.as_ref().is_some_and(|q| q.session() == session);
                                 // Simplification: new output invalidates a selection made on the
                                 // live screen (scrolled views keep theirs).
                                 if self.selection.is_some_and(|sel| sel.session == session)
@@ -457,6 +475,7 @@ impl State {
             }
             HostMsg::Error { message, .. } => self.set_banner(message, at),
         }
+        self.close_search_if_orphaned();
         out
     }
 
@@ -607,6 +626,7 @@ impl State {
         self.focused = Some(id);
         self.selection = None;
         self.drag = None;
+        self.close_search_if_orphaned();
         // Only the "above the window" case can be handled here: the state does not know how many
         // rows fit, so a session below the visible rows is not scrolled into view.
         if let Some(i) = self.ordered_ids().iter().position(|s| *s == id) {
@@ -754,6 +774,28 @@ impl State {
         }
     }
 
+    /// Checks a new name for the focused session; `Ok(None)` when it is already the name.
+    pub fn rename_focused(&self, name: &str) -> Result<Option<ClientMsg>, String> {
+        let session = self.focused.ok_or("No session to rename")?;
+        let current = &self
+            .sessions
+            .get(&session)
+            .ok_or("No session to rename")?
+            .info
+            .name;
+        if current.contains('/') {
+            return Err("Workspace sessions keep the name from menel.toml".into());
+        }
+        let name = check_session_name(name)?;
+        if name == *current {
+            return Ok(None);
+        }
+        if self.sessions.values().any(|s| s.info.name == name) {
+            return Err("Name already in use".into());
+        }
+        Ok(Some(ClientMsg::Rename { session, name }))
+    }
+
     /// Display name of the focused session.
     pub fn focused_name(&self) -> Option<String> {
         let s = self.sessions.get(&self.focused?)?;
@@ -789,6 +831,110 @@ impl State {
                 w.focus_on = None;
             }
             self.focus(id);
+        }
+    }
+
+    // ----- search ----------------------------------------------------------------------------
+
+    fn close_search_if_orphaned(&mut self) {
+        let Some(id) = self.search.as_ref().map(Search::session) else {
+            return;
+        };
+        let alive =
+            self.focused == Some(id) && self.sessions.get(&id).is_some_and(|s| s.engine.is_some());
+        if !alive {
+            self.close_search();
+        }
+    }
+
+    /// Opens the search on the focused session, or closes it when open. Returns whether it is
+    /// open afterwards; opening needs a session with an engine.
+    pub fn toggle_search(&mut self) -> bool {
+        if self.search.is_some() {
+            self.close_search();
+            return false;
+        }
+        let Some(id) = self
+            .focused
+            .filter(|id| self.sessions.get(id).is_some_and(|s| s.engine.is_some()))
+        else {
+            return false;
+        };
+        self.search = Some(Search::new(id));
+        self.search_stale = false;
+        true
+    }
+
+    pub fn search_open(&self) -> bool {
+        self.search.is_some()
+    }
+
+    pub fn close_search(&mut self) {
+        self.search = None;
+        self.search_stale = false;
+    }
+
+    pub fn search_key(&mut self, key: &Key, mods: Mods) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let outcome = search.key(key, mods);
+        self.apply_search_outcome(outcome);
+    }
+
+    pub fn search_insert(&mut self, text: &str) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let outcome = search.insert_text(text);
+        self.apply_search_outcome(outcome);
+    }
+
+    fn apply_search_outcome(&mut self, outcome: SearchOutcome) {
+        match outcome {
+            SearchOutcome::Stay => {}
+            SearchOutcome::Close => self.close_search(),
+            SearchOutcome::QueryChanged => {
+                self.run_search(false);
+                self.show_current_match();
+            }
+            SearchOutcome::Moved => self.show_current_match(),
+        }
+    }
+
+    fn run_search(&mut self, keep: bool) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let matches = match self
+            .sessions
+            .get(&search.session())
+            .and_then(|s| s.engine.as_ref())
+        {
+            Some(e) if !search.query().is_empty() => e.search(search.query()),
+            _ => Vec::new(),
+        };
+        search.set_matches(matches, keep);
+        self.search_stale = false;
+    }
+
+    fn show_current_match(&mut self) {
+        let Some(search) = self.search.as_ref() else {
+            return;
+        };
+        let Some(m) = search.current() else {
+            return;
+        };
+        let Some(engine) = self
+            .sessions
+            .get_mut(&search.session())
+            .and_then(|s| s.engine.as_mut())
+        else {
+            return;
+        };
+        let g = engine.grid(&Theme::menel());
+        if let Some(new) = search::offset_to_show(m.start.1, g.rows, g.display_offset, g.history) {
+            engine.scroll_display(new as i32 - g.display_offset as i32);
         }
     }
 
@@ -979,6 +1125,9 @@ impl State {
         self.attention_scroll = self
             .attention_scroll
             .min(self.attention.len().saturating_sub(1));
+        if self.search_stale {
+            self.run_search(true);
+        }
         let focused = self.focused;
         let visible = self.visible();
 
@@ -1041,6 +1190,14 @@ impl State {
                 let grid = match (grid, self.selection) {
                     (Some(g), Some(sel)) if sel.session == id => {
                         Some(Arc::new(highlight(&g, &sel)))
+                    }
+                    (g, _) => g,
+                };
+                let grid = match (grid, self.search.as_ref()) {
+                    (Some(g), Some(search)) if search.session() == id => {
+                        let mut painted = (*g).clone();
+                        search.paint(&mut painted);
+                        Some(Arc::new(painted))
                     }
                     (g, _) => g,
                 };
@@ -1114,6 +1271,7 @@ impl State {
             attention_scroll: self.attention_scroll,
             // The palette belongs to the app, which fills this in before drawing.
             palette: None,
+            search: self.search.as_ref().map(Search::view),
         }
     }
 
@@ -1893,5 +2051,143 @@ mod tests {
         ]));
         st.set_workspace("demo".into(), Some("demo/api".into()));
         assert_eq!(st.focused, Some(sid(2)));
+    }
+
+    #[test]
+    fn session_renamed_updates_the_name() {
+        let mut st = with_sessions(2);
+        st.apply(HostMsg::SessionRenamed {
+            session: sid(2),
+            name: "build".into(),
+        });
+        assert_eq!(st.sessions[&sid(2)].info.name, "build");
+        st.apply(HostMsg::SessionRenamed {
+            session: sid(9),
+            name: "ghost".into(),
+        });
+        assert_eq!(st.sessions.len(), 2);
+    }
+
+    #[test]
+    fn rename_focused_checks_before_asking_the_host() {
+        let mut st = State::new();
+        assert_eq!(
+            st.rename_focused("x"),
+            Err("No session to rename".to_string())
+        );
+        st.apply(HostMsg::Sessions(vec![
+            info(1, "s1"),
+            info(2, "s2"),
+            info(3, "demo/api"),
+        ]));
+        assert_eq!(
+            st.rename_focused(" fresh "),
+            Ok(Some(ClientMsg::Rename {
+                session: sid(1),
+                name: "fresh".into()
+            }))
+        );
+        assert_eq!(st.rename_focused("s1"), Ok(None));
+        assert_eq!(st.rename_focused(" s1 "), Ok(None));
+        assert_eq!(
+            st.rename_focused("s2"),
+            Err("Name already in use".to_string())
+        );
+        assert!(st.rename_focused("a/b").is_err());
+        assert!(st.rename_focused("  ").is_err());
+        st.focus(sid(3));
+        assert_eq!(
+            st.rename_focused("x"),
+            Err("Workspace sessions keep the name from menel.toml".to_string())
+        );
+    }
+
+    fn counter(st: &mut State) -> String {
+        st.view_model(Instant::now())
+            .search
+            .expect("search")
+            .counter
+    }
+
+    #[test]
+    fn search_needs_an_engine_to_open() {
+        let mut st = with_sessions(1);
+        assert!(!st.toggle_search());
+        assert!(!st.search_open());
+        st.sync_attachments();
+        st.apply(snapshot(1, 1, "x"));
+        assert!(st.toggle_search());
+        assert!(st.search_open());
+        assert!(!st.toggle_search());
+        assert!(!st.search_open());
+    }
+
+    #[test]
+    fn search_finds_and_paints_matches() {
+        let mut st = selected_state();
+        st.apply(output(1, 2, "\r\nhello again"));
+        assert!(st.toggle_search());
+        st.search_insert("hello");
+        assert_eq!(counter(&mut st), "2/2");
+        let vm = st.view_model(Instant::now());
+        let g = vm.panes[0].grid.clone().unwrap();
+        let cols = usize::from(g.cols);
+        assert_eq!(g.cells[0].bg, search::MATCH_BG);
+        assert_eq!(g.cells[4].bg, search::MATCH_BG);
+        assert_ne!(g.cells[5].bg, search::MATCH_BG);
+        assert_eq!(g.cells[cols].bg, search::CURRENT_BG);
+        st.search_key(&Key::Up, Mods::default());
+        let g = st.view_model(Instant::now()).panes[0].grid.clone().unwrap();
+        assert_eq!(g.cells[0].bg, search::CURRENT_BG);
+        assert_eq!(g.cells[cols].bg, search::MATCH_BG);
+        st.search_key(&Key::Escape, Mods::default());
+        assert!(!st.search_open());
+        assert!(st.view_model(Instant::now()).search.is_none());
+    }
+
+    #[test]
+    fn new_output_makes_the_next_frame_search_again() {
+        let mut st = selected_state();
+        st.toggle_search();
+        st.search_insert("hello");
+        assert_eq!(counter(&mut st), "1/1");
+        st.apply(output(1, 2, "\r\nhello"));
+        assert_eq!(counter(&mut st), "1/2");
+        assert_eq!(counter(&mut st), "1/2");
+    }
+
+    #[test]
+    fn search_closes_when_the_focus_moves() {
+        let mut st = with_sessions(2);
+        st.sync_attachments();
+        st.apply(snapshot(1, 1, "hello"));
+        assert!(st.toggle_search());
+        st.focus(sid(2));
+        assert!(!st.search_open());
+    }
+
+    #[test]
+    fn search_closes_when_its_session_loses_the_engine() {
+        let mut st = selected_state();
+        assert!(st.toggle_search());
+        // A gap in the sequence drops the engine.
+        st.apply(output(1, 5, "x"));
+        assert!(!st.search_open());
+    }
+
+    #[test]
+    fn a_match_in_the_scrollback_scrolls_the_view() {
+        let mut st = with_sessions(1);
+        st.sync_attachments();
+        let mut vt = String::from("needle\r\n");
+        for i in 0..40 {
+            vt.push_str(&format!("line {i}\r\n"));
+        }
+        st.apply(snapshot(1, 1, &vt));
+        assert_eq!(st.session_display_offset(sid(1)), 0);
+        st.toggle_search();
+        st.search_insert("needle");
+        assert_eq!(counter(&mut st), "1/1");
+        assert!(st.session_display_offset(sid(1)) > 0);
     }
 }

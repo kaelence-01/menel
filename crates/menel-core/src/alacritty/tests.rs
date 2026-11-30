@@ -479,3 +479,75 @@ fn text_range_clamps_columns_and_skips_outside_lines() {
     assert_eq!(e.text_range((0, 100), (3, 200)), "");
     assert_eq!(e.text_range((0, -500), (3, -400)), "");
 }
+
+fn found(e: &AlacrittyEngine, query: &str) -> Vec<((u16, i64), (u16, i64))> {
+    e.search(query).iter().map(|m| (m.start, m.end)).collect()
+}
+
+#[test]
+fn search_finds_match_on_screen() {
+    let e = engine(20, 3, "hello world");
+    assert_eq!(found(&e, "world"), [((6, 0), (10, 0))]);
+    assert_eq!(found(&e, "lo wo"), [((3, 0), (7, 0))]);
+    assert!(found(&e, "absent").is_empty());
+}
+
+#[test]
+fn search_finds_match_in_scrollback_regardless_of_display_offset() {
+    let mut e = numbered();
+    e.scroll_display(3);
+    assert_eq!(found(&e, "l2"), [((0, -5), (1, -5))]);
+    assert_eq!(e.search("l").len(), 10);
+    assert_eq!(e.search("l")[0].start, (0, -7));
+}
+
+#[test]
+fn search_smart_case() {
+    let e = engine(20, 3, "Foo foo FOO");
+    assert_eq!(found(&e, "foo").len(), 3);
+    assert_eq!(found(&e, "Foo"), [((0, 0), (2, 0))]);
+    assert_eq!(found(&e, "FOO"), [((8, 0), (10, 0))]);
+}
+
+#[test]
+fn search_crosses_soft_wrap() {
+    let e = engine(5, 3, "abcdefgh");
+    assert_eq!(found(&e, "cdef"), [((2, 0), (0, 1))]);
+}
+
+#[test]
+fn search_does_not_cross_hard_line_end() {
+    let e = engine(5, 3, "abc\r\ndef");
+    assert!(found(&e, "cd").is_empty());
+    let e = engine(5, 3, "abcde\r\nfgh");
+    assert!(found(&e, "ef").is_empty());
+}
+
+#[test]
+fn search_wide_chars_keep_columns() {
+    let e = engine(10, 2, "日本 foo bar");
+    assert_eq!(found(&e, "foo"), [((5, 0), (7, 0))]);
+    assert_eq!(found(&e, "foo bar"), [((5, 0), (1, 1))]);
+    assert_eq!(found(&e, "日本"), [((0, 0), (2, 0))]);
+}
+
+#[test]
+fn search_matches_do_not_overlap() {
+    let e = engine(10, 2, "aaaa");
+    assert_eq!(found(&e, "aa"), [((0, 0), (1, 0)), ((2, 0), (3, 0))]);
+}
+
+#[test]
+fn search_empty_query_finds_nothing() {
+    let e = engine(10, 2, "abc");
+    assert!(e.search("").is_empty());
+}
+
+#[test]
+fn search_caps_to_newest_matches() {
+    let n = crate::MAX_SEARCH_MATCHES + 5;
+    let e = engine(100, 2, &"x".repeat(n));
+    let hits = e.search("x");
+    assert_eq!(hits.len(), crate::MAX_SEARCH_MATCHES);
+    assert_eq!(hits.last().unwrap().start, (4, 1));
+}

@@ -43,6 +43,7 @@ Commands:
   send ID TEXT                     send input; escapes \\r \\n \\t \\\\ \\xHH
   kill ID                          kill a session
   forget ID                        remove a finished session from the host
+  rename ID NAME                   give a session a new name
   shutdown                         ask the host to exit
   start-host [--json]              start the host in the background if it is not running
   agents [--json]                  list detected agents
@@ -87,6 +88,14 @@ fn command_help(cmd: &str) -> Option<&'static str> {
         "kill" => "Usage: menel-cli kill ID\n",
         "forget" => {
             "Usage: menel-cli forget ID\n\nRemoves a finished (exited, killed or lost) session from the host. Refused while it runs.\n"
+        }
+        "rename" => {
+            "Usage: menel-cli rename ID NAME
+
+Gives a session (running or finished) a new name of 1 to 64 characters. Refused when NAME
+is empty, has control characters or `/`, is already used by another session, or when the
+session is a workspace one (`<workspace>/<session>`, named by menel.toml).
+"
         }
         "shutdown" => {
             "Usage: menel-cli shutdown\n\nAsks the host to exit and waits until it closes the connection.\n"
@@ -327,6 +336,18 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
             let session = session_id(&p.pos[0])?;
             let mut c = Client::connect(&host, "menel-cli")?;
             c.send(ClientMsg::Forget { session })?;
+            c.list().map(|_| ()).map_err(CliError::from)
+        }
+        "rename" => {
+            let p = parse(name, rest, &[], &[])?;
+            p.exact(name, 2)?;
+            let session = session_id(&p.pos[0])?;
+            let mut c = Client::connect(&host, "menel-cli")?;
+            c.send(ClientMsg::Rename {
+                session,
+                name: p.pos[1].clone(),
+            })?;
+            // A rename to the current name is silent, so the `List` barrier ends the wait.
             c.list().map(|_| ()).map_err(CliError::from)
         }
         "shutdown" => cmd_shutdown(&host, rest),
@@ -952,6 +973,11 @@ fn event_of(m: &HostMsg, metrics: bool, now: u64) -> Option<(&'static str, Value
                 i.agent.map_or("-".into(), |a| a.0.to_string()),
                 i.text
             ),
+        ),
+        HostMsg::SessionRenamed { session, name } => (
+            "session_renamed",
+            json!({"session": session.0, "name": name}),
+            format!("session={} name={name}", session.0),
         ),
         HostMsg::AttentionResolved { id } => (
             "attention_resolved",

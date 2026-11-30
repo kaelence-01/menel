@@ -154,6 +154,18 @@ pub struct ViewModel {
     pub attention_scroll: usize,
     /// The command palette, drawn over everything else while it is open.
     pub palette: Option<PaletteView>,
+    /// The scrollback search bar, drawn at the top right of its session's pane.
+    pub search: Option<SearchView>,
+}
+
+/// The scrollback search bar. The app paints the matches into the pane's grid; the bar only
+/// shows the query and the counter. Not drawn when `session` has no pane on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchView {
+    pub session: SessionId,
+    pub query: String,
+    /// `"3/17"`, `"No results"`, or empty while the query is empty.
+    pub counter: String,
 }
 
 /// The command palette overlay.

@@ -81,6 +81,7 @@ and input latency per session. Running them is **optional** and never blocks a m
 - [x] Calibration tooling: opt-in agent traces in the host, `MENEL_SESSION_ID` in every session, offline replay scored against marks (`menel-cli agents replay|mark`), [calibration guide](guide/calibration.md)
 - [x] Alpha polish: copy with scrollback, selection auto-scroll, mouse drag/motion reports, sidebar and attention scrolling, `menel.exe` console output, `dev-install` requirements check
 - [x] Daily-driver wave 1: `config.toml` (font, size, default shell, profiles), zoom, sessions with another shell or in a folder, command palette (Ctrl+Shift+P)
+- [x] Daily-driver wave 2: rename sessions (UI, host, `menel-cli rename`), scrollback search (Ctrl+Shift+F), remembered zoom
 - [ ] Terminal usable every day: fix what gets in the way during daily use (rendering, keys, scrollback, copy and paste, resize, sessions), from the owner's notes
 - [ ] Everyday utilities easy to reach from the UI, picked from the owner's daily use
 - [ ] Gate: 2 weeks as the owner's main terminal with nothing blocking; a workspace restores in one command

@@ -45,6 +45,10 @@ pub enum Shortcut {
     ZoomReset,
     /// Ctrl+Shift+P: open or close the command palette.
     Palette,
+    /// Ctrl+Shift+F: open or close the scrollback search of the focused session.
+    Find,
+    /// Ctrl+Shift+R: rename the focused session.
+    Rename,
 }
 
 /// The shortcut for a key press, if any.
@@ -69,6 +73,8 @@ pub fn shortcut(key: &Key, mods: Mods) -> Option<Shortcut> {
             "c" => Some(Shortcut::Copy),
             "v" => Some(Shortcut::Paste),
             "p" => Some(Shortcut::Palette),
+            "f" => Some(Shortcut::Find),
+            "r" => Some(Shortcut::Rename),
             _ => None,
         },
         _ => None,
@@ -121,6 +127,20 @@ mod tests {
         assert_eq!(shortcut(&ch("V"), CS), Some(Shortcut::Paste));
         assert_eq!(shortcut(&ch("P"), CS), Some(Shortcut::Palette));
         assert_eq!(shortcut(&ch("X"), CS), None);
+    }
+
+    #[test]
+    fn find_and_rename_need_shift() {
+        for (lower, upper, want) in [("f", "F", Shortcut::Find), ("r", "R", Shortcut::Rename)] {
+            assert_eq!(shortcut(&ch(lower), CS), Some(want));
+            assert_eq!(shortcut(&ch(upper), CS), Some(want));
+            // Plain Ctrl+F / Ctrl+R stay with the shell (readline search).
+            let ctrl = Mods {
+                ctrl: true,
+                ..Mods::default()
+            };
+            assert_eq!(shortcut(&ch(lower), ctrl), None);
+        }
     }
 
     #[test]

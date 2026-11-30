@@ -19,7 +19,7 @@
 //! cwd = "~/kaelence/menel"
 //! ```
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Terminal font size used when the config does not set one, in logical px.
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
@@ -61,6 +61,62 @@ pub struct Profile {
     pub shell: Option<String>,
     /// As typed in the file; the app resolves it (`~`, Windows paths for WSL).
     pub cwd: Option<String>,
+}
+
+/// Where the remembered zoom is kept: `ui-state.toml` next to the config file. A separate file,
+/// so the app never rewrites the user's `config.toml`.
+pub fn zoom_path(os: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    Some(path(os, env)?.with_file_name("ui-state.toml"))
+}
+
+/// The `zoom` value of a `ui-state.toml`, clamped to the font size range; `None` when missing or
+/// invalid.
+pub fn parse_zoom(text: &str) -> Option<f32> {
+    let root: toml::Table = text.parse().ok()?;
+    let value = match root.get("zoom")? {
+        toml::Value::Integer(i) => *i as f64,
+        toml::Value::Float(f) => *f,
+        _ => return None,
+    };
+    value
+        .is_finite()
+        .then(|| value.clamp(f64::from(MIN_FONT_SIZE), f64::from(MAX_FONT_SIZE)) as f32)
+}
+
+/// Reads the remembered zoom; `None` when there is none or it cannot be read.
+pub fn load_zoom(os: &str) -> Option<f32> {
+    load_zoom_at(&zoom_path(os, &|k| std::env::var(k).ok())?)
+}
+
+/// Writes the remembered zoom, or removes the file for `None` (back to the config's size).
+pub fn save_zoom(os: &str, zoom: Option<f32>) -> std::io::Result<()> {
+    match zoom_path(os, &|k| std::env::var(k).ok()) {
+        Some(path) => save_zoom_at(&path, zoom),
+        None => Ok(()),
+    }
+}
+
+fn load_zoom_at(path: &Path) -> Option<f32> {
+    parse_zoom(&std::fs::read_to_string(path).ok()?)
+}
+
+/// Writes through a temp file and a rename, so a crash never leaves a half-written file.
+fn save_zoom_at(path: &Path, zoom: Option<f32>) -> std::io::Result<()> {
+    let Some(zoom) = zoom else {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    let text = format!("# Written by MENEL: the last zoom. Ctrl+0 removes it.\nzoom = {zoom}\n");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Where the config file is for `os` (`std::env::consts::OS`), reading variables through `env`.
@@ -278,6 +334,68 @@ mod tests {
             .join("menel")
             .join("config.toml");
         assert_eq!(path("linux", &env), Some(want));
+    }
+
+    #[test]
+    fn zoom_path_sits_next_to_the_config() {
+        let win = env_of(&[("APPDATA", "C:/Users/u/AppData/Roaming")]);
+        let want = PathBuf::from("C:/Users/u/AppData/Roaming")
+            .join("menel")
+            .join("ui-state.toml");
+        assert_eq!(zoom_path("windows", &win), Some(want));
+
+        let xdg = env_of(&[("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/h")]);
+        let want = PathBuf::from("/xdg").join("menel").join("ui-state.toml");
+        assert_eq!(zoom_path("linux", &xdg), Some(want));
+
+        let custom = env_of(&[("MENEL_CONFIG", "/x/my.toml")]);
+        assert_eq!(
+            zoom_path("linux", &custom),
+            Some(PathBuf::from("/x/ui-state.toml"))
+        );
+        assert_eq!(zoom_path("linux", &env_of(&[])), None);
+    }
+
+    #[test]
+    fn parse_zoom_reads_numbers_and_clamps() {
+        assert_eq!(parse_zoom("zoom = 18.5\n"), Some(18.5));
+        assert_eq!(parse_zoom("zoom = 20\n"), Some(20.0));
+        assert_eq!(parse_zoom("zoom = 99\n"), Some(MAX_FONT_SIZE));
+        assert_eq!(parse_zoom("zoom = 1.5\n"), Some(MIN_FONT_SIZE));
+        assert_eq!(parse_zoom("other = 1\nzoom = 12\n"), Some(12.0));
+    }
+
+    #[test]
+    fn parse_zoom_rejects_bad_input() {
+        assert_eq!(parse_zoom(""), None);
+        assert_eq!(parse_zoom("other = 12\n"), None);
+        assert_eq!(parse_zoom("zoom = [[[\n"), None);
+        assert_eq!(parse_zoom("zoom = \"big\"\n"), None);
+        assert_eq!(parse_zoom("zoom = nan\n"), None);
+        assert_eq!(parse_zoom("zoom = inf\n"), None);
+    }
+
+    #[test]
+    fn zoom_round_trip_in_a_temp_folder() {
+        let dir = std::env::temp_dir().join(format!("menel-zoom-test-{}", std::process::id()));
+        let file = dir.join("nested").join("ui-state.toml");
+        assert_eq!(load_zoom_at(&file), None);
+
+        save_zoom_at(&file, Some(17.5)).unwrap();
+        assert_eq!(load_zoom_at(&file), Some(17.5));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("# Written by MENEL"), "{text}");
+        assert!(!file.with_extension("toml.tmp").exists());
+
+        save_zoom_at(&file, Some(20.0)).unwrap();
+        assert_eq!(load_zoom_at(&file), Some(20.0));
+
+        save_zoom_at(&file, None).unwrap();
+        assert_eq!(load_zoom_at(&file), None);
+        assert!(!file.exists());
+        save_zoom_at(&file, None).unwrap();
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

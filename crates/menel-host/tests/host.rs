@@ -485,6 +485,64 @@ fn forget_broadcasts_session_removed() {
 }
 
 #[test]
+fn rename_broadcasts_and_updates_the_list() {
+    let host = Host::start("rename");
+    let mut a = host.client("a");
+    let b = host.client("b");
+    let info = a.spawn_shell("before");
+    a.send(ClientMsg::Rename {
+        session: info.id,
+        name: "  after ".into(),
+    });
+    for c in [&a, &b] {
+        let name = c.expect(|m| match m {
+            HostMsg::SessionRenamed { session, name } if *session == info.id => Some(name.clone()),
+            _ => None,
+        });
+        assert_eq!(name, "after");
+    }
+    let listed = a.list();
+    assert!(listed.iter().any(|s| s.id == info.id && s.name == "after"));
+    // Same name again: no error and no broadcast.
+    a.send(ClientMsg::Rename {
+        session: info.id,
+        name: "after".into(),
+    });
+    assert!(a.list().iter().any(|s| s.name == "after"));
+}
+
+#[test]
+fn rename_refusals_answer_errors() {
+    let host = Host::start("rename-bad");
+    let mut a = host.client("a");
+    let one = a.spawn_shell("one");
+    let two = a.spawn_shell("two");
+    let ws = a.spawn_shell("proj/api");
+    let cases = [
+        (one.id, "   ", ErrorCode::BadRequest),
+        (one.id, "a/b", ErrorCode::BadRequest),
+        (one.id, "two", ErrorCode::BadRequest),
+        (ws.id, "free", ErrorCode::BadRequest),
+        (SessionId(9999), "free", ErrorCode::UnknownSession),
+    ];
+    for (session, name, want) in cases {
+        a.send(ClientMsg::Rename {
+            session,
+            name: name.into(),
+        });
+        let got = a.expect(|m| match m {
+            HostMsg::Error { code, .. } => Some(*code),
+            HostMsg::SessionRenamed { .. } => panic!("{name:?} was accepted"),
+            _ => None,
+        });
+        assert_eq!(got, want, "{name:?}");
+    }
+    let names: Vec<_> = a.list().into_iter().map(|s| s.name).collect();
+    assert!(names.contains(&"one".into()) && names.contains(&"proj/api".into()));
+    let _ = two;
+}
+
+#[test]
 fn kill_ends_the_process() {
     let host = Host::start("kill");
     let mut c = host.client("t");
