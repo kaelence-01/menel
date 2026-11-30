@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
 use menel_ipc::msg::{
     ClientMsg, ErrorCode, HostMsg, MetricsScope, PROTOCOL_VERSION, SessionId, SessionInfo,
-    SessionKind, SessionSpec, SessionState, Size,
+    SessionKind, SessionSpec, SessionState, Size, check_session_name,
 };
 use menel_ipc::transport::Connection;
 
@@ -542,6 +542,7 @@ impl Core {
             }
             ClientMsg::Shutdown => self.begin_shutdown(),
             ClientMsg::Forget { session } => self.forget(id, session),
+            ClientMsg::Rename { session, name } => self.rename(id, session, name),
         }
     }
 
@@ -581,6 +582,40 @@ impl Core {
         self.broadcast(HostMsg::SessionRemoved { session: id });
         let out = self.agents.forget_session(id);
         self.broadcast_agent_msgs(out);
+    }
+
+    /// Renames a session and broadcasts `SessionRenamed`; see `ClientMsg::Rename`.
+    fn rename(&mut self, client: ClientId, id: SessionId, name: String) {
+        let Some(current) = self.sessions.get(&id).map(|s| s.info.name.clone()) else {
+            return self.deliver(
+                client,
+                err(ErrorCode::UnknownSession, format!("no session {}", id.0)),
+            );
+        };
+        if current.contains('/') {
+            return self.deliver(
+                client,
+                err(
+                    ErrorCode::BadRequest,
+                    "workspace sessions keep the name from menel.toml",
+                ),
+            );
+        }
+        let name = match check_session_name(&name) {
+            Ok(n) => n,
+            Err(e) => return self.deliver(client, err(ErrorCode::BadRequest, e)),
+        };
+        if name == current {
+            return;
+        }
+        if self.sessions.values().any(|s| s.info.name == name) {
+            return self.deliver(client, err(ErrorCode::BadRequest, "name already in use"));
+        }
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.info.name = name.clone();
+        }
+        self.dirty = true;
+        self.broadcast(HostMsg::SessionRenamed { session: id, name });
     }
 
     // ----- requests ---------------------------------------------------------------------

@@ -278,6 +278,10 @@ pub enum ClientMsg {
         /// Finished session to forget.
         session: SessionId,
     },
+    /// Give a session a new display name (checked with [`check_session_name`]). Refused with
+    /// `BadRequest` for workspace sessions (their name holds a `/`) and for a name another
+    /// session already has. Answered by a broadcast `SessionRenamed`.
+    Rename { session: SessionId, name: String },
 }
 
 /// Error category in [`HostMsg::Error`].
@@ -375,6 +379,33 @@ pub enum HostMsg {
         /// Session removed.
         session: SessionId,
     },
+    /// A session got a new name (`Rename`).
+    SessionRenamed { session: SessionId, name: String },
+}
+
+/// Longest session name accepted by `Rename`, in characters.
+pub const MAX_SESSION_NAME: usize = 64;
+
+/// Checks a new name for `Rename`: 1 to [`MAX_SESSION_NAME`] characters once trimmed, no control
+/// characters and no `/` (reserved for `<workspace>/<session>`). Returns the trimmed name, or a
+/// one-line reason for the user.
+pub fn check_session_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("the name is empty".into());
+    }
+    if name.chars().count() > MAX_SESSION_NAME {
+        return Err(format!(
+            "the name is longer than {MAX_SESSION_NAME} characters"
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("the name has control characters".into());
+    }
+    if name.contains('/') {
+        return Err("`/` is reserved for workspace sessions".into());
+    }
+    Ok(name.to_owned())
 }
 
 /// Returns true if `next` directly follows `prev` in the output sequence.
@@ -470,6 +501,21 @@ mod tests {
         assert_eq!(t.observe(15), SeqCheck::Ok);
         let mut t = SeqTracker::starting_after(5);
         assert_eq!(t.observe(7), SeqCheck::Gap { missing: 1 });
+    }
+
+    #[test]
+    fn session_name_is_trimmed_and_checked() {
+        assert_eq!(
+            check_session_name("  api server ").as_deref(),
+            Ok("api server")
+        );
+        assert!(check_session_name("   ").is_err());
+        assert!(check_session_name("a/b").is_err());
+        assert!(check_session_name("a\nb").is_err());
+        assert!(check_session_name("a\u{7f}").is_err());
+        let max = "ñ".repeat(MAX_SESSION_NAME);
+        assert_eq!(check_session_name(&max), Ok(max.clone()));
+        assert!(check_session_name(&format!("{max}x")).is_err());
     }
 
     #[test]

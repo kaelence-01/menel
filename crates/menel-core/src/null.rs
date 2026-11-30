@@ -102,6 +102,21 @@ impl TerminalEngine for NullEngine {
         String::new()
     }
 
+    fn search(&self, query: &str) -> Vec<crate::SearchMatch> {
+        let mut matcher = crate::alacritty::LineMatcher::new(query);
+        if matcher.is_empty() {
+            return Vec::new();
+        }
+        for (row, line) in self.lines.iter().enumerate() {
+            let text: Vec<char> = line.chars().collect();
+            let cells: Vec<(u16, i64)> = (0..text.len())
+                .map(|col| (col as u16, row as i64))
+                .collect();
+            matcher.scan(&text, &cells);
+        }
+        matcher.finish()
+    }
+
     fn scroll_display(&mut self, _delta: i32) {}
 
     fn scroll_to_bottom(&mut self) {}
@@ -125,6 +140,16 @@ mod tests {
         e.feed(b"hello\nworld");
         assert_eq!(e.snapshot_text(), ["hello", "world"]);
         assert_eq!(e.cursor(), (5, 1));
+    }
+
+    #[test]
+    fn search_finds_matches_per_line() {
+        let mut e = NullEngine::new();
+        e.feed(b"Foo bar\nfoo foo");
+        let hits: Vec<_> = e.search("foo").iter().map(|m| (m.start, m.end)).collect();
+        assert_eq!(hits, [((0, 0), (2, 0)), ((0, 1), (2, 1)), ((4, 1), (6, 1))]);
+        assert_eq!(e.search("Foo").len(), 1);
+        assert!(e.search("").is_empty());
     }
 
     #[test]

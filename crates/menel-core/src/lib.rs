@@ -17,6 +17,18 @@ mod null;
 pub mod signals;
 
 pub use alacritty::{AlacrittyEngine, CELL_SIZE_PX, DEFAULT_SCROLLBACK};
+/// Upper bound of matches returned by [`TerminalEngine::search`].
+pub const MAX_SEARCH_MATCHES: usize = 10_000;
+
+/// One match of [`TerminalEngine::search`]: its first and last cell as `(column, absolute line)`,
+/// in the coordinates of [`TerminalEngine::text_range`]. Both ends are included; `end` may be on
+/// a later line when the match crosses a soft wrap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SearchMatch {
+    pub start: (u16, i64),
+    pub end: (u16, i64),
+}
+
 /// Upper bound of lines read by [`TerminalEngine::text_range`].
 pub const MAX_TEXT_RANGE_LINES: usize = 100_000;
 
@@ -95,6 +107,14 @@ pub trait TerminalEngine {
     /// row), which is joined to the next one directly and not trimmed. At most
     /// [`MAX_TEXT_RANGE_LINES`] lines are read from `start`.
     fn text_range(&self, start: (u16, i64), end: (u16, i64)) -> String;
+
+    /// Every occurrence of `query` in the scrollback and the screen, oldest first.
+    ///
+    /// Plain text, no regex. Case-insensitive unless `query` has an uppercase letter (smart
+    /// case). Soft-wrapped rows are searched as one line, so a match can cross rows; hard line
+    /// ends are never crossed. Matches do not overlap. An empty query finds nothing. When there
+    /// are more than [`MAX_SEARCH_MATCHES`], the newest ones (nearest the screen bottom) are kept.
+    fn search(&self, query: &str) -> Vec<SearchMatch>;
 
     /// Scrolls the view: positive = up into the scrollback, negative = down. Clamped.
     fn scroll_display(&mut self, delta: i32);

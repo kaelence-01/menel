@@ -21,6 +21,8 @@ pub enum Action {
     },
     /// Read `config.toml` again and apply it.
     ReloadConfig,
+    /// Rename the focused session to `name`, trimmed (the app checks it).
+    Rename { name: String },
 }
 
 /// Result of a key press or click while the palette is open.
@@ -131,9 +133,11 @@ pub fn entries(default_shell: &str, profiles: &[Profile], os: &str) -> Vec<Entry
         ),
         shortcut_entry("Copy", "Ctrl+Shift+C", Shortcut::Copy),
         shortcut_entry("Paste", "Ctrl+Shift+V", Shortcut::Paste),
+        shortcut_entry("Find in scrollback", "Ctrl+Shift+F", Shortcut::Find),
         shortcut_entry("Zoom in", "Ctrl+=", Shortcut::ZoomIn),
         shortcut_entry("Zoom out", "Ctrl+-", Shortcut::ZoomOut),
         shortcut_entry("Reset zoom", "Ctrl+0", Shortcut::ZoomReset),
+        shortcut_entry("Rename session…", "Ctrl+Shift+R", Shortcut::Rename),
         shortcut_entry("Close session", "Ctrl+Shift+W", Shortcut::KillFocused),
         entry("Reload config", "", EntryKind::Run(Action::ReloadConfig)),
     ]);
@@ -144,6 +148,7 @@ pub fn entries(default_shell: &str, profiles: &[Profile], os: &str) -> Vec<Entry
 enum Mode {
     Commands,
     Folder { shell: String },
+    Rename,
 }
 
 /// Open palette state.
@@ -156,6 +161,17 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// The palette opened straight on the rename prompt, with `current` (the focused session's
+    /// name) as the query. Enter runs `Action::Rename`, Esc closes.
+    pub fn rename(current: &str) -> Self {
+        Self {
+            entries: Vec::new(),
+            query: current.to_owned(),
+            selected: 0,
+            mode: Mode::Rename,
+        }
+    }
+
     pub fn new(entries: Vec<Entry>) -> Self {
         Self {
             entries,
@@ -176,10 +192,19 @@ impl Palette {
                     self.back_to_commands();
                     Outcome::Stay
                 }
-                Mode::Commands => Outcome::Close,
+                Mode::Commands | Mode::Rename => Outcome::Close,
             },
             Key::Enter => match &self.mode {
                 Mode::Commands => self.choose(self.selected_index()),
+                Mode::Rename => {
+                    let name = self.query.trim();
+                    if name.is_empty() {
+                        return Outcome::Stay;
+                    }
+                    Outcome::Run(Action::Rename {
+                        name: name.to_owned(),
+                    })
+                }
                 Mode::Folder { shell } => {
                     let cwd = self.query.trim();
                     if cwd.is_empty() {
@@ -242,6 +267,13 @@ impl Palette {
                     selected,
                 }
             }
+            Mode::Rename => PaletteView {
+                prompt: "Rename".to_owned(),
+                query: self.query.clone(),
+                placeholder: "Type a new name · Enter renames · Esc cancels".to_owned(),
+                items: Vec::new(),
+                selected: None,
+            },
             Mode::Folder { .. } => PaletteView {
                 prompt: "Folder".to_owned(),
                 query: self.query.clone(),
@@ -335,8 +367,8 @@ mod tests {
     fn windows_and_linux_lists() {
         let win = entries("wsl", &[], "windows");
         let lin = entries("bash", &[], "linux");
-        assert_eq!(win.len(), 18);
-        assert_eq!(lin.len(), 14);
+        assert_eq!(win.len(), 20);
+        assert_eq!(lin.len(), 16);
         assert_eq!(win[0].label, "New session");
         assert_eq!(win[0].hint, "Ctrl+Shift+T");
         assert_eq!(win[1].label, "New session: WSL");
@@ -393,7 +425,7 @@ mod tests {
     #[test]
     fn filters_by_words_ignoring_case() {
         let mut p = palette();
-        assert_eq!(p.view().items.len(), 18);
+        assert_eq!(p.view().items.len(), 20);
         type_text(&mut p, "ZOOM");
         assert_eq!(labels(&p), ["Zoom in", "Zoom out", "Reset zoom"]);
         type_text(&mut p, " rE");
@@ -414,7 +446,7 @@ mod tests {
         let mut p = palette();
         assert_eq!(p.view().selected, Some(0));
         assert_eq!(p.key(&Key::Up, NONE), Outcome::Stay);
-        assert_eq!(p.view().selected, Some(17));
+        assert_eq!(p.view().selected, Some(19));
         p.key(&Key::Down, NONE);
         assert_eq!(p.view().selected, Some(0));
         p.key(&Key::Down, NONE);
@@ -462,6 +494,64 @@ mod tests {
         let v = p.view();
         assert_eq!((v.prompt.as_str(), v.query.as_str()), ("Commands", ""));
         assert_eq!(p.key(&Key::Escape, NONE), Outcome::Close);
+    }
+
+    #[test]
+    fn find_and_rename_entries_are_listed() {
+        let mut p = palette();
+        type_text(&mut p, "find");
+        assert_eq!(labels(&p), ["Find in scrollback"]);
+        assert_eq!(
+            p.key(&Key::Enter, NONE),
+            Outcome::Run(Action::Shortcut(Shortcut::Find))
+        );
+        let mut p = palette();
+        type_text(&mut p, "rename");
+        assert_eq!(labels(&p), ["Rename session…"]);
+        assert_eq!(
+            p.key(&Key::Enter, NONE),
+            Outcome::Run(Action::Shortcut(Shortcut::Rename))
+        );
+    }
+
+    #[test]
+    fn rename_prompt_edits_the_current_name() {
+        let mut p = Palette::rename("shell-1");
+        let v = p.view();
+        assert_eq!((v.prompt.as_str(), v.query.as_str()), ("Rename", "shell-1"));
+        assert_eq!(
+            v.placeholder,
+            "Type a new name · Enter renames · Esc cancels"
+        );
+        assert!(v.items.is_empty() && v.selected.is_none());
+        p.key(&Key::Backspace, NONE);
+        type_text(&mut p, "A");
+        p.insert_text(" b ");
+        assert_eq!(
+            p.key(&Key::Enter, NONE),
+            Outcome::Run(Action::Rename {
+                name: "shell-A b".into()
+            })
+        );
+    }
+
+    #[test]
+    fn rename_blank_stays_and_escape_closes() {
+        let mut p = Palette::rename("x");
+        p.key(&Key::Backspace, NONE);
+        assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
+        p.insert_text("   ");
+        assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
+        assert_eq!(p.key(&Key::Escape, NONE), Outcome::Close);
+    }
+
+    #[test]
+    fn rename_ignores_navigation_and_clicks() {
+        let mut p = Palette::rename("abc");
+        assert_eq!(p.key(&Key::Up, NONE), Outcome::Stay);
+        assert_eq!(p.key(&Key::Down, NONE), Outcome::Stay);
+        assert_eq!(p.click(0), Outcome::Stay);
+        assert_eq!(p.view().query, "abc");
     }
 
     #[test]

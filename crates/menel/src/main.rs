@@ -16,6 +16,7 @@ mod config;
 mod input;
 mod keys;
 mod palette;
+mod search;
 mod selection;
 mod selftest;
 mod state;

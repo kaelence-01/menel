@@ -8,6 +8,7 @@ mod geometry;
 mod palette;
 mod panes;
 mod right;
+mod search;
 mod sidebar;
 pub mod theme;
 pub mod vm;
@@ -110,6 +111,15 @@ pub fn build(
 
     header(&mut c, vm, reg.header);
     status_line(&mut c, vm, reg.status);
+    if let Some(s) = &vm.search
+        && let Some((_, geom)) = vm
+            .panes
+            .iter()
+            .zip(&geoms)
+            .find(|(p, _)| p.session == s.session)
+    {
+        search::draw(&mut c, s, geom.outer);
+    }
     if let Some(p) = &vm.palette {
         palette::draw(&mut c, p, width, height);
     }

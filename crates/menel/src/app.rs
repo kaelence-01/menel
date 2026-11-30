@@ -170,6 +170,7 @@ impl App {
         proxy: EventLoopProxy<UserEvent>,
         (config, _path, messages): (Config, Option<PathBuf>, Vec<String>),
     ) -> Self {
+        let zoom = config::load_zoom(std::env::consts::OS).unwrap_or(config.font_size);
         let mut state = State::new();
         if !messages.is_empty() {
             state.set_banner(messages.join("; "), Instant::now());
@@ -194,10 +195,10 @@ impl App {
             kill: KillConfirm::default(),
             cfg: ViewConfig {
                 scale: 1.0,
-                term_font_px: config.font_size,
+                term_font_px: zoom,
                 cell: (8.0, 16.0),
             },
-            font_px: config.font_size,
+            font_px: zoom,
             config,
             palette: None,
             size: (1, 1),
@@ -398,6 +399,14 @@ impl App {
             Shortcut::ZoomOut => self.set_font_px(self.font_px - 1.0),
             Shortcut::ZoomReset => self.set_font_px(self.config.font_size),
             Shortcut::Palette => self.toggle_palette(),
+            Shortcut::Find => {
+                let was_open = self.state.search_open();
+                if !self.state.toggle_search() && !was_open {
+                    self.banner("No session to search".into());
+                }
+                self.redraw();
+            }
+            Shortcut::Rename => self.start_rename(),
             Shortcut::KillFocused => {
                 if let Some(id) = self.state.focused {
                     let name = self.state.focused_name().unwrap_or_default();
@@ -456,6 +465,30 @@ impl App {
                     self.after_change(Vec::new());
                 }
             }
+        }
+    }
+
+    fn start_rename(&mut self) {
+        match self.state.focused_name() {
+            None => self.banner("No session to rename".into()),
+            Some(name) if name.contains('/') => {
+                self.banner("Workspace sessions keep the name from menel.toml".into());
+            }
+            Some(name) => {
+                self.state.close_search();
+                self.palette = Some(Palette::rename(&name));
+                self.held = None;
+                self.last_motion = None;
+            }
+        }
+        self.redraw();
+    }
+
+    /// Remembers the zoom for the next start; the file is removed when it equals the config.
+    fn save_zoom(&self) {
+        let zoom = (self.font_px != self.config.font_size).then_some(self.font_px);
+        if let Err(e) = config::save_zoom(std::env::consts::OS, zoom) {
+            eprintln!("menel: cannot save the zoom: {e}");
         }
     }
 
@@ -527,6 +560,11 @@ impl App {
                 self.spawn(&shell, cwd.as_deref(), name.as_deref());
             }
             Action::ReloadConfig => self.reload_config(),
+            Action::Rename { name } => match self.state.rename_focused(&name) {
+                Ok(Some(msg)) => self.send(vec![msg]),
+                Ok(None) => {}
+                Err(e) => self.banner(e),
+            },
         }
     }
 
@@ -1067,6 +1105,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.save_zoom();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         event_loop.set_control_flow(if self.state.needs_tick(now) {
@@ -1110,6 +1152,18 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 if self.palette.is_some() {
                     self.palette_key(key);
+                } else if self.state.search_open() {
+                    match keys::shortcut(&key, self.mods) {
+                        Some(Shortcut::Paste) => {
+                            let text = self.clipboard().and_then(|cb| cb.get_text().ok());
+                            if let Some(t) = text {
+                                self.state.search_insert(&t);
+                            }
+                        }
+                        Some(sc) => self.run_shortcut(sc),
+                        None => self.state.search_key(&key, self.mods),
+                    }
+                    self.redraw();
                 } else if let Some(sc) = keys::shortcut(&key, self.mods) {
                     self.run_shortcut(sc);
                 } else {
@@ -1120,6 +1174,10 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(p) = self.palette.as_mut() {
                     p.insert_text(&s);
                 }
+                self.redraw();
+            }
+            WindowEvent::Ime(Ime::Commit(s)) if self.state.search_open() => {
+                self.state.search_insert(&s);
                 self.redraw();
             }
             WindowEvent::Ime(Ime::Commit(s)) => {

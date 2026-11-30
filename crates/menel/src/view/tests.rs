@@ -102,6 +102,7 @@ fn sample() -> ViewModel {
         sidebar_scroll: 0,
         attention_scroll: 0,
         palette: None,
+        search: None,
     }
 }
 
@@ -510,4 +511,51 @@ fn no_palette_means_no_palette_hits() {
     let vm = sample();
     let (items, dismiss) = palette_hits(&vm);
     assert!(items.is_empty() && dismiss.is_empty());
+}
+
+fn search_view(session: u64) -> SearchView {
+    SearchView {
+        session: SessionId(session),
+        query: "needle".into(),
+        counter: "3/17".into(),
+    }
+}
+
+#[test]
+fn search_bar_shows_query_and_counter_without_hits() {
+    let (base_frame, base_hits) = build(&sample(), W, H, &cfg(1.0), &mut measure);
+    let mut vm = sample();
+    vm.search = Some(search_view(2));
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert!(frame.texts.iter().any(|t| t.text == "needle"));
+    assert!(frame.texts.iter().any(|t| t.text == "3/17"));
+    assert_eq!(hits.len(), base_hits.len());
+    assert!(frame.texts.len() > base_frame.texts.len());
+}
+
+#[test]
+fn empty_search_shows_the_placeholder() {
+    let mut vm = sample();
+    vm.search = Some(SearchView {
+        query: String::new(),
+        counter: String::new(),
+        ..search_view(1)
+    });
+    let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert!(
+        frame
+            .texts
+            .iter()
+            .any(|t| t.text == "Search the scrollback")
+    );
+}
+
+#[test]
+fn search_for_a_session_without_a_pane_draws_nothing() {
+    let (base_frame, _) = build(&sample(), W, H, &cfg(1.0), &mut measure);
+    let mut vm = sample();
+    vm.search = Some(search_view(99));
+    let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert_eq!(frame.texts.len(), base_frame.texts.len());
+    assert!(!frame.texts.iter().any(|t| t.text == "needle"));
 }
