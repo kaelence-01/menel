@@ -64,10 +64,14 @@ pub struct SessionRow {
     pub kind_label: String,
     /// Status dot.
     pub dot: Dot,
-    /// Agent summary, e.g. `"claude · waiting"`, when an agent runs in the session.
+    /// The status chip's label: `"Working"`, `"Waiting"`, `"Exited 101"`, `"Shell"`, ...
+    pub status: String,
+    /// The agent's kind (`"claude"`) when an agent runs in the session.
     pub agent: Option<String>,
     /// CPU usage of the session's process tree, percent of one core.
     pub cpu_pct: Option<f32>,
+    /// Recent `cpu_pct` samples, oldest first, at most [`CPU_HISTORY`].
+    pub cpu_history: Vec<f32>,
     /// Resident memory of the session's process tree.
     pub rss_bytes: Option<u64>,
     /// The session has keyboard focus.
@@ -107,8 +111,14 @@ pub struct PaneView {
     pub title: String,
     /// Status dot.
     pub dot: Dot,
-    /// Short status text for the pane header, e.g. `"claude · working"` or `"exited (0)"`.
+    /// The status chip's label, as in [`SessionRow::status`].
     pub status: String,
+    /// As [`SessionRow::kind_label`].
+    pub kind_label: String,
+    /// The agent's kind when an agent runs in the session.
+    pub agent: Option<String>,
+    pub cpu_pct: Option<f32>,
+    pub rss_bytes: Option<u64>,
     /// The screen to draw; `None` while the snapshot is on its way (draw a placeholder).
     pub grid: Option<Arc<GridSnapshot>>,
     /// What to draw in the middle of the pane while `grid` is `None`.
@@ -118,6 +128,9 @@ pub struct PaneView {
     /// Draw the bell flash: the program rang the bell less than [`BELL_FLASH`] ago.
     pub flash: bool,
 }
+
+/// Samples kept for a session's CPU sparkline.
+pub const CPU_HISTORY: usize = 24;
 
 /// How long a pane shows the bell flash.
 pub const BELL_FLASH: std::time::Duration = std::time::Duration::from_millis(150);
@@ -131,6 +144,8 @@ pub struct ResourceRow {
     pub cpu_pct: f32,
     /// Resident memory in bytes.
     pub rss_bytes: u64,
+    /// Share of the whole machine's CPU (`cpu_pct / (100 × logical cores)`), for the meter.
+    pub cpu_share: f32,
 }
 
 /// Everything drawn in one frame.
@@ -152,6 +167,9 @@ pub struct ViewModel {
     pub resources: Vec<ResourceRow>,
     /// Totals over all sessions.
     pub total: ResourceRow,
+    /// MENEL itself (this window and `menel-host`), for the header and the resources panel;
+    /// `None` until a CPU % can be computed (the second sample, about 2 s after connecting).
+    pub overhead: Option<ResourceRow>,
     /// Transient message for the status line (errors, hints), if any.
     pub banner: Option<String>,
     /// Whether the right panel (attention and resources) is shown.
@@ -217,6 +235,8 @@ pub enum Hit {
     AttentionDismiss(AttentionId),
     /// Run the palette item at this index of `PaletteView::items`.
     PaletteItem(usize),
+    /// The command line at the bottom of the window: open the palette.
+    OpenPalette,
     /// A click outside the palette box: close the palette.
     PaletteDismiss,
 }

@@ -3,17 +3,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-// Screens not yet moved to `ui` components and tokens (paths relative to `src/view`). This list
-// may only shrink: wave 2 of the UI work empties it.
-const LEGACY: &[&str] = &[
-    "mod.rs",
-    "sidebar.rs",
-    "right.rs",
-    "panes.rs",
-    "palette.rs",
-    "search.rs",
-    "geometry.rs",
-];
+// Every screen is on the design system; keep this list empty.
+const LEGACY: &[&str] = &[];
 
 /// Files that define or exercise the rules rather than follow them.
 const EXEMPT_NAMES: &[&str] = &["theme.rs", "tests.rs", "lint.rs"];

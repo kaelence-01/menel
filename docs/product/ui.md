@@ -22,7 +22,7 @@ de diseño*.
 | Layer | Path | Holds |
 | --- | --- | --- |
 | Tokens | `crates/menel/src/view/theme.rs` | colours, `space`, `radius`, `size`, `text` roles, `status_color`, `status_icon` |
-| Primitives | `crates/menel/src/view/canvas.rs` | `fill`, `fill_bordered`, `ring`, `icon`, `text`, `text_right`, `text_centred`, hit regions |
+| Primitives | `crates/menel/src/view/canvas.rs` | `fill`, `fill_bordered`, `ring`, `icon`, `text`, `text_right`, `text_centred`, `set_popup`, hit regions |
 | Components | `crates/menel/src/view/ui/` | `card`, `section_heading`, `status_mark`, `status_chip`, `button`, `badge`, `kbd`, `meter`, `sparkline`, `list_row`, `lockup` |
 | Screens | `crates/menel/src/view/*.rs` | header, sidebar, panes, right panel, palette, search, command line |
 | Renderer | `crates/menel-render` | bundled fonts (`assets/fonts/`), weights and tracking, borders, vector icons (`icons.rs`) |
@@ -36,7 +36,7 @@ de diseño*.
   - CYAN as the accent;
   - WORKING, WAITING, DONE, FAILED and IDLE for status;
   - SCRIM behind dialogs.
-- **Spacing** (`space`): 2, 4, 6, 8, 10, 16, 24.
+- **Spacing** (`space`): 4, 6, 8, 10, 16, 24.
 - **Radius** (`radius`): CONTROL 4, CARD 6.
 - **Text roles** (`text`): BRAND, TITLE, BODY, LABEL, META, SECTION and DATA. Change only the
   colour of a role (`text::META.color(WAITING)`); if no role fits, add one to `theme.rs`.
@@ -55,15 +55,17 @@ de diseño*.
 ## Adding or changing a screen
 
 1. Lay it out with `size` and `space` tokens. Cards are separated by `size::GAP`.
-2. Build it from components: a `card` with a `section_heading`, rows with `list_row`, states with
+2. Anything drawn on top of a terminal pane (a dialog, a bar over a pane) goes to the popup
+   layer: `c.set_popup(true)` before drawing it. The chrome layer is drawn under the terminal
+   grids.
+3. Build it from components: a `card` with a `section_heading`, rows with `list_row`, states with
    `status_chip`, actions with `button` (one `Primary` per card at most).
-3. If you need something twice and no component covers it, add a component to `view/ui/` with a
+4. If you need something twice and no component covers it, add a component to `view/ui/` with a
    test and an entry in the catalogue (`ui::catalogue`).
-4. Check the result in the gallery: `menel --gallery <dir>` writes PNGs of the window and the
+5. Check the result in the gallery: `menel --gallery <dir>` writes PNGs of the window and the
    catalogue. Compare them before and after the change.
-5. `make ci`. The test `view::lint::view_code_uses_tokens` fails on a colour literal or a raw
-   pixel size in view code outside `theme.rs`. Files still on its legacy allowlist are being
-   migrated, and the list only shrinks.
+6. `make ci`. The test `view::lint::view_code_uses_tokens` fails on a colour literal or a raw
+   pixel size in view code outside `theme.rs`. Its legacy allowlist is empty and stays empty.
 
 ## Not yet
 

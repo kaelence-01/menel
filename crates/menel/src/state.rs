@@ -4,7 +4,7 @@
 //!
 //! Only visible sessions are attached (ADR-0004 §6): the others are neither received nor drawn.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,8 +22,8 @@ use crate::links;
 use crate::search::{self, Search, SearchOutcome};
 use crate::selection::{self, Selection};
 use crate::view::vm::{
-    AttentionRow, BELL_FLASH, Dot, HostStatus, LayoutMode, PaneView, ResourceRow, SessionRow,
-    ViewModel,
+    AttentionRow, BELL_FLASH, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaneView, ResourceRow,
+    SessionRow, ViewModel,
 };
 
 /// How long a banner stays on the status line.
@@ -37,6 +37,20 @@ const NEW_SESSION_SIZE: Size = Size {
 };
 /// CPU samples closer than this are not used to compute a percentage.
 const MIN_CPU_WINDOW: Duration = Duration::from_millis(50);
+
+/// Previous sample of MENEL's own processes, and the usage computed from it.
+#[derive(Debug, Default)]
+struct Overhead {
+    prev: Option<(u64, Instant)>,
+    /// CPU percent of one core and resident bytes; set once two samples exist.
+    usage: Option<(f32, u64)>,
+}
+
+/// CPU percent of one core from two accumulated-time samples; `None` when too close in time.
+fn cpu_percent(prev_ms: u64, cpu_ms: u64, dt: Duration) -> Option<f32> {
+    (dt >= MIN_CPU_WINDOW)
+        .then(|| cpu_ms.saturating_sub(prev_ms) as f32 / dt.as_millis() as f32 * 100.0)
+}
 
 /// A left press waiting to become a selection once the pointer moves to another cell.
 #[derive(Debug, Clone, Copy)]
@@ -65,6 +79,8 @@ pub struct Sess {
     pub title: Option<String>,
     pub cpu_pct: Option<f32>,
     pub rss: Option<u64>,
+    /// Last `cpu_pct` values, oldest first, at most `CPU_HISTORY`.
+    cpu_history: VecDeque<f32>,
     /// Previous CPU sample: accumulated milliseconds and when it arrived.
     last_cpu: Option<(u64, Instant)>,
     /// Last grid built from the engine; rebuilt only when the engine reports changes.
@@ -90,6 +106,7 @@ impl Sess {
             title: None,
             cpu_pct: None,
             rss: None,
+            cpu_history: VecDeque::new(),
             last_cpu: None,
             cache: None,
             bell: false,
@@ -142,6 +159,10 @@ pub struct State {
     search_stale: bool,
     /// Link under the pointer, painted on its pane.
     hover_link: Option<(SessionId, Link)>,
+    /// Logical cores, to turn CPU percent of one core into a share of the machine.
+    cores: u32,
+    host_pid: Option<u32>,
+    overhead: Overhead,
 }
 
 impl Default for State {
@@ -222,17 +243,6 @@ pub fn age_label(ms: u64) -> String {
     }
 }
 
-fn state_label(a: AgentState) -> &'static str {
-    match a {
-        AgentState::Starting => "starting",
-        AgentState::Working => "working",
-        AgentState::WaitingForInput => "waiting",
-        AgentState::Idle => "idle",
-        AgentState::Done => "done",
-        AgentState::Failed => "failed",
-    }
-}
-
 fn agent_dot(a: AgentState) -> Dot {
     match a {
         AgentState::Starting => Dot::Starting,
@@ -252,14 +262,26 @@ fn kind_label(k: &SessionKind) -> String {
     }
 }
 
+/// Chip label of an agent state.
+fn agent_status(a: AgentState) -> &'static str {
+    match a {
+        AgentState::Starting => "Starting",
+        AgentState::Working => "Working",
+        AgentState::WaitingForInput => "Waiting",
+        AgentState::Idle => "Idle",
+        AgentState::Done => "Done",
+        AgentState::Failed => "Failed",
+    }
+}
+
+/// Chip label of a session without an agent.
 fn session_status(s: SessionState) -> String {
     match s {
-        SessionState::Booting => "starting".into(),
-        SessionState::Running => "running".into(),
-        SessionState::Exited(Some(c)) => format!("exited ({c})"),
-        SessionState::Exited(None) => "exited".into(),
-        SessionState::Killed => "killed".into(),
-        SessionState::Lost => "lost".into(),
+        SessionState::Booting | SessionState::Running => "Shell".into(),
+        SessionState::Exited(Some(c)) => format!("Exited {c}"),
+        SessionState::Exited(None) => "Exited".into(),
+        SessionState::Killed => "Killed".into(),
+        SessionState::Lost => "Lost".into(),
     }
 }
 
@@ -311,6 +333,9 @@ impl State {
             search: None,
             search_stale: false,
             hover_link: None,
+            cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
+            host_pid: None,
+            overhead: Overhead::default(),
         }
     }
 
@@ -327,7 +352,7 @@ impl State {
     pub fn apply_at(&mut self, msg: HostMsg, at: Instant) -> Vec<ClientMsg> {
         let mut out = Vec::new();
         match msg {
-            HostMsg::Hello { .. } => {}
+            HostMsg::Hello { host_pid, .. } => self.host_pid = Some(host_pid),
             HostMsg::Sessions(list) => {
                 let mut old = std::mem::take(&mut self.sessions);
                 for info in list {
@@ -447,10 +472,13 @@ impl State {
                     match s.last_cpu {
                         Some((prev_ms, prev_at)) => {
                             let dt = at.saturating_duration_since(prev_at);
-                            if dt >= MIN_CPU_WINDOW {
-                                let used = m.cpu_ms.saturating_sub(prev_ms) as f32;
-                                s.cpu_pct = Some(used / dt.as_millis() as f32 * 100.0);
+                            if let Some(pct) = cpu_percent(prev_ms, m.cpu_ms, dt) {
+                                s.cpu_pct = Some(pct);
                                 s.last_cpu = Some((m.cpu_ms, at));
+                                if s.cpu_history.len() == CPU_HISTORY {
+                                    s.cpu_history.pop_front();
+                                }
+                                s.cpu_history.push_back(pct);
                             }
                         }
                         None => s.last_cpu = Some((m.cpu_ms, at)),
@@ -1182,8 +1210,9 @@ impl State {
 
     // ----- view model ------------------------------------------------------------------------
 
-    /// Dot and agent summary of a session: its root agent's, else the session's own state.
-    fn dot_and_agent(&self, s: &Sess) -> (Dot, Option<String>) {
+    /// Dot, chip label and agent kind of a session: its root agent's, else the session's own
+    /// state.
+    fn dot_status_agent(&self, s: &Sess) -> (Dot, String, Option<String>) {
         let root = self
             .agents
             .values()
@@ -1191,13 +1220,45 @@ impl State {
         match root {
             Some(a) => (
                 agent_dot(a.state),
-                Some(format!("{} · {}", a.kind.0, state_label(a.state))),
+                agent_status(a.state).into(),
+                Some(a.kind.0.clone()),
             ),
-            None => match s.info.state {
-                SessionState::Booting | SessionState::Running => (Dot::Shell, None),
-                _ => (Dot::Ended, None),
-            },
+            None => {
+                let dot = if is_active(s.info.state) {
+                    Dot::Shell
+                } else {
+                    Dot::Ended
+                };
+                (dot, session_status(s.info.state), None)
+            }
         }
+    }
+
+    /// Share of the whole machine's CPU for `cpu_pct` (percent of one core).
+    fn cpu_share(&self, cpu_pct: f32) -> f32 {
+        cpu_pct / (100.0 * self.cores.max(1) as f32)
+    }
+
+    /// Records one sample of MENEL's own processes (UI plus host): summed accumulated CPU
+    /// milliseconds and resident bytes, taken at `at`. The usage shows up in the view model from
+    /// the second sample on.
+    pub fn set_overhead(&mut self, cpu_ms: u64, rss_bytes: u64, at: Instant) {
+        let o = &mut self.overhead;
+        match o.prev {
+            Some((prev_ms, prev_at)) => {
+                let dt = at.saturating_duration_since(prev_at);
+                if let Some(pct) = cpu_percent(prev_ms, cpu_ms, dt) {
+                    o.usage = Some((pct, rss_bytes));
+                    o.prev = Some((cpu_ms, at));
+                }
+            }
+            None => o.prev = Some((cpu_ms, at)),
+        }
+    }
+
+    /// Pid of `menel-host`, once it has said hello.
+    pub fn host_pid(&self) -> Option<u32> {
+        self.host_pid
     }
 
     /// Builds the view model for one frame. Takes `&mut self` because grid snapshots are cached
@@ -1226,8 +1287,10 @@ impl State {
             .filter_map(|id| self.sessions.get(&id))
             .map(|s| {
                 let (group, name) = split_name(&s.info.name);
-                let (dot, agent) = self.dot_and_agent(s);
+                let (dot, status, agent) = self.dot_status_agent(s);
                 SessionRow {
+                    status,
+                    cpu_history: s.cpu_history.iter().copied().collect(),
                     id: s.info.id,
                     group: group.to_string(),
                     name: name.to_string(),
@@ -1253,17 +1316,21 @@ impl State {
             let Some(s) = self.sessions.get(id) else {
                 continue;
             };
-            let (dot, agent) = self.dot_and_agent(s);
+            let (dot, status, agent) = self.dot_status_agent(s);
             let title = s
                 .title
                 .clone()
                 .unwrap_or_else(|| split_name(&s.info.name).1.to_string());
-            let status = agent.unwrap_or_else(|| session_status(s.info.state));
-            panes.push((*id, title, dot, status));
+            panes.push((*id, title, dot, status, agent));
         }
         let panes = panes
             .into_iter()
-            .map(|(id, title, dot, status)| {
+            .map(|(id, title, dot, status, agent)| {
+                let (kind, cpu_pct, rss_bytes) = self
+                    .sessions
+                    .get(&id)
+                    .map(|s| (kind_label(&s.info.kind), s.cpu_pct, s.rss))
+                    .unwrap_or_default();
                 let note = self
                     .sessions
                     .get(&id)
@@ -1304,6 +1371,10 @@ impl State {
                     .get(&id)
                     .is_some_and(|s| s.flash_until.is_some_and(|t| t > now));
                 PaneView {
+                    kind_label: kind,
+                    agent,
+                    cpu_pct,
+                    rss_bytes,
                     session: id,
                     title,
                     dot,
@@ -1338,17 +1409,26 @@ impl State {
             .values()
             .filter(|s| s.cpu_pct.is_some() || s.rss.is_some())
             .map(|s| ResourceRow {
+                cpu_share: self.cpu_share(s.cpu_pct.unwrap_or(0.0)),
                 label: s.info.name.clone(),
                 cpu_pct: s.cpu_pct.unwrap_or(0.0),
                 rss_bytes: s.rss.unwrap_or(0),
             })
             .collect();
         resources.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
+        let total_pct: f32 = resources.iter().map(|r| r.cpu_pct).sum();
         let total = ResourceRow {
+            cpu_share: self.cpu_share(total_pct),
             label: "Total".into(),
-            cpu_pct: resources.iter().map(|r| r.cpu_pct).sum(),
+            cpu_pct: total_pct,
             rss_bytes: resources.iter().map(|r| r.rss_bytes).sum(),
         };
+        let overhead = self.overhead.usage.map(|(cpu_pct, rss_bytes)| ResourceRow {
+            cpu_share: self.cpu_share(cpu_pct),
+            label: "MENEL".into(),
+            cpu_pct,
+            rss_bytes,
+        });
 
         let banner = self
             .banner
@@ -1357,10 +1437,11 @@ impl State {
             .map(|(t, _)| t.clone());
 
         ViewModel {
+            overhead,
             title: self
                 .workspace
                 .as_ref()
-                .map_or_else(|| "MENEL".into(), |w| w.name.clone()),
+                .map_or_else(String::new, |w| w.name.clone()),
             host: self.host.clone(),
             layout: self.layout,
             sessions,
@@ -1698,7 +1779,8 @@ mod tests {
         );
         let api = vm.sessions.iter().find(|r| r.id == sid(1)).unwrap();
         assert_eq!(api.dot, Dot::Waiting);
-        assert_eq!(api.agent.as_deref(), Some("claude · waiting"));
+        assert_eq!(api.agent.as_deref(), Some("claude"));
+        assert_eq!(api.status, "Waiting");
         assert!(api.focused && api.visible);
         assert_eq!(api.attention, 1);
         let plain = vm.sessions.iter().find(|r| r.id == sid(2)).unwrap();
@@ -1710,7 +1792,9 @@ mod tests {
         assert_eq!(vm.panes.len(), 1);
         assert_eq!(vm.panes[0].session, sid(1));
         assert_eq!(vm.panes[0].title, "api");
-        assert_eq!(vm.panes[0].status, "claude · waiting");
+        assert_eq!(vm.panes[0].status, "Waiting");
+        assert_eq!(vm.panes[0].agent.as_deref(), Some("claude"));
+        assert_eq!(vm.panes[0].kind_label, "native");
         assert!(vm.panes[0].grid.is_none());
         assert_eq!(st.oldest_attention(), Some(AttentionId(8)));
     }
@@ -1724,7 +1808,8 @@ mod tests {
         });
         let vm = st.view_model(Instant::now());
         assert_eq!(vm.sessions[0].dot, Dot::Ended);
-        assert_eq!(vm.panes[0].status, "exited (2)");
+        assert_eq!(vm.panes[0].status, "Exited 2");
+        assert_eq!(vm.sessions[0].status, "Exited 2");
     }
 
     #[test]
@@ -2486,5 +2571,130 @@ mod tests {
         st.set_hover_link(Some((sid(1), a_link())));
         st.apply(HostMsg::SessionRemoved { session: sid(1) });
         assert!(st.hover_link.is_none());
+    }
+
+    fn metrics(session: u64, cpu_ms: u64) -> HostMsg {
+        HostMsg::Metrics(Metrics {
+            scope: MetricsScope::Session(sid(session)),
+            cpu_ms,
+            rss_bytes: 1 << 20,
+            io_read_bytes: None,
+            io_write_bytes: None,
+            procs: 1,
+        })
+    }
+
+    #[test]
+    fn status_labels_cover_agents_shell_and_ended_sessions() {
+        let mut st = with_sessions(5);
+        st.apply(HostMsg::Agents(vec![agent(1, 1, AgentState::Working)]));
+        for (id, state) in [
+            (3, SessionState::Exited(None)),
+            (4, SessionState::Killed),
+            (5, SessionState::Lost),
+        ] {
+            st.apply(HostMsg::SessionState {
+                session: sid(id),
+                state,
+            });
+        }
+        let vm = st.view_model(Instant::now());
+        let status = |id: u64| {
+            let r = vm.sessions.iter().find(|r| r.id == sid(id)).unwrap();
+            (r.status.as_str(), r.dot)
+        };
+        assert_eq!(status(1), ("Working", Dot::Working));
+        assert_eq!(status(2), ("Shell", Dot::Shell));
+        assert_eq!(status(3), ("Exited", Dot::Ended));
+        assert_eq!(status(4), ("Killed", Dot::Ended));
+        assert_eq!(status(5), ("Lost", Dot::Ended));
+
+        let states = [
+            (AgentState::Starting, "Starting"),
+            (AgentState::Working, "Working"),
+            (AgentState::WaitingForInput, "Waiting"),
+            (AgentState::Idle, "Idle"),
+            (AgentState::Done, "Done"),
+            (AgentState::Failed, "Failed"),
+        ];
+        for (state, label) in states {
+            assert_eq!(agent_status(state), label);
+        }
+        assert_eq!(session_status(SessionState::Exited(Some(0))), "Exited 0");
+    }
+
+    #[test]
+    fn agent_is_the_kind_only_and_nested_agents_do_not_count() {
+        let mut st = with_sessions(1);
+        let mut child = agent(2, 1, AgentState::Failed);
+        child.parent = Some(AgentId(1));
+        st.apply(HostMsg::Agents(vec![agent(1, 1, AgentState::Idle), child]));
+        let vm = st.view_model(Instant::now());
+        assert_eq!(vm.sessions[0].agent.as_deref(), Some("claude"));
+        assert_eq!(vm.sessions[0].status, "Idle");
+        assert_eq!(vm.panes[0].agent.as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn cpu_history_is_capped_and_ordered_oldest_first() {
+        let mut st = with_sessions(1);
+        let t0 = Instant::now();
+        st.apply_at(metrics(1, 0), t0);
+        for i in 1..=(CPU_HISTORY as u64 + 6) {
+            st.apply_at(metrics(1, i * 100 * i), t0 + Duration::from_secs(i));
+        }
+        let vm = st.view_model(Instant::now());
+        let h = &vm.sessions[0].cpu_history;
+        assert_eq!(h.len(), CPU_HISTORY);
+        assert!(h.windows(2).all(|w| w[0] < w[1]), "{h:?}");
+        assert_eq!(h.last().copied(), vm.sessions[0].cpu_pct);
+    }
+
+    #[test]
+    fn cpu_share_divides_by_the_core_count() {
+        let mut st = with_sessions(1);
+        st.cores = 4;
+        let t0 = Instant::now();
+        st.apply_at(metrics(1, 0), t0);
+        st.apply_at(metrics(1, 2000), t0 + Duration::from_secs(1));
+        let vm = st.view_model(Instant::now());
+        assert!((vm.resources[0].cpu_pct - 200.0).abs() < 0.01);
+        assert!((vm.resources[0].cpu_share - 0.5).abs() < 1e-4);
+        assert!((vm.total.cpu_share - 0.5).abs() < 1e-4);
+        st.cores = 0;
+        assert!(st.cpu_share(100.0).is_finite());
+    }
+
+    #[test]
+    fn overhead_needs_two_samples_then_reports_the_delta() {
+        let mut st = State::new();
+        st.cores = 2;
+        assert!(st.view_model(Instant::now()).overhead.is_none());
+        let t0 = Instant::now();
+        st.set_overhead(1000, 50 << 20, t0);
+        assert!(st.view_model(Instant::now()).overhead.is_none());
+        st.set_overhead(1100, 70 << 20, t0 + Duration::from_secs(2));
+        let o = st.view_model(Instant::now()).overhead.unwrap();
+        assert_eq!(o.label, "MENEL");
+        assert!((o.cpu_pct - 5.0).abs() < 0.01, "{}", o.cpu_pct);
+        assert!((o.cpu_share - 0.025).abs() < 1e-4);
+        assert_eq!(o.rss_bytes, 70 << 20);
+    }
+
+    #[test]
+    fn hello_records_the_host_pid() {
+        let mut st = State::new();
+        assert_eq!(st.host_pid(), None);
+        st.apply(HostMsg::Hello {
+            version: 1,
+            host_pid: 4242,
+        });
+        assert_eq!(st.host_pid(), Some(4242));
+    }
+
+    #[test]
+    fn title_is_empty_without_a_workspace() {
+        let mut st = State::new();
+        assert_eq!(st.view_model(Instant::now()).title, "");
     }
 }

@@ -5,7 +5,7 @@ use menel_render::{
     fit_with_ellipsis,
 };
 
-use super::theme::{radius, size, space, text};
+use super::theme::size;
 use super::vm::{Hit, HitRegion};
 
 /// Text measuring callback: `(text, size_px, role, weight, tracking_em) -> width_px`.
@@ -43,23 +43,6 @@ impl Style {
     pub(crate) const fn color(self, color: Rgba) -> Self {
         Self { color, ..self }
     }
-
-    // Legacy constructors for the screens not migrated to `theme::text` yet (ADR-0009). Wave 2
-    // of the UI work removes them.
-    pub(crate) fn ui(color: Rgba, size: f32) -> Self {
-        Self::new(size, FontRole::Ui, FontWeight::Regular, color)
-    }
-
-    pub(crate) fn bold(self) -> Self {
-        Self {
-            weight: FontWeight::Semibold,
-            ..self
-        }
-    }
-
-    pub(crate) fn mono(color: Rgba, size: f32) -> Self {
-        Self::new(size, FontRole::Mono, FontWeight::Regular, color)
-    }
 }
 
 /// Builds the frame.
@@ -68,6 +51,8 @@ pub(crate) struct Canvas<'a> {
     pub hits: Vec<HitRegion>,
     pub scale: f32,
     measure: &'a mut Measure<'a>,
+    /// Fills, icons and text go to `frame.popup`, over the terminals.
+    popup: bool,
 }
 
 /// A rectangle from its parts.
@@ -85,6 +70,20 @@ impl<'a> Canvas<'a> {
             hits: Vec::new(),
             scale,
             measure,
+            popup: false,
+        }
+    }
+
+    /// Draws what follows over the terminal grids (palette, search bar) until `false`.
+    pub(crate) fn set_popup(&mut self, on: bool) {
+        self.popup = on;
+    }
+
+    fn rects(&mut self) -> &mut Vec<RectPrim> {
+        if self.popup {
+            &mut self.frame.popup.rects
+        } else {
+            &mut self.frame.rects
         }
     }
 
@@ -95,7 +94,7 @@ impl<'a> Canvas<'a> {
 
     pub(crate) fn fill(&mut self, r: Rect, color: Rgba, radius: f32) {
         let radius = self.px(radius);
-        self.frame.rects.push(RectPrim {
+        self.rects().push(RectPrim {
             rect: r,
             color,
             radius,
@@ -107,7 +106,7 @@ impl<'a> Canvas<'a> {
     pub(crate) fn fill_bordered(&mut self, r: Rect, fill: Rgba, radius: f32, border: Rgba) {
         let radius = self.px(radius);
         let width = self.px(size::BORDER);
-        self.frame.rects.push(RectPrim {
+        self.rects().push(RectPrim {
             rect: r,
             color: fill,
             radius,
@@ -119,8 +118,6 @@ impl<'a> Canvas<'a> {
     }
 
     /// A rounded outline `width` logical px thick, drawn on top of everything (focus ring).
-    // Unused until wave 2 moves the panes' focus ring onto it.
-    #[allow(dead_code)]
     pub(crate) fn ring(&mut self, r: Rect, color: Rgba, radius: f32, width: f32) {
         let radius = self.px(radius);
         let width = self.px(width);
@@ -134,29 +131,15 @@ impl<'a> Canvas<'a> {
 
     /// `r` is already in physical px.
     pub(crate) fn icon(&mut self, r: Rect, icon: Icon, color: Rgba) {
-        self.frame.icons.push(IconPrim {
+        let prim = IconPrim {
             rect: r,
             icon,
             color,
-        });
-    }
-
-    /// A 1 px outline drawn on top of everything, as four edge rectangles.
-    pub(crate) fn outline(&mut self, r: Rect, color: Rgba) {
-        let t = self.px(size::BORDER);
-        let edges = [
-            rect(r.x, r.y, r.w, t),
-            rect(r.x, r.y + r.h - t, r.w, t),
-            rect(r.x, r.y, t, r.h),
-            rect(r.x + r.w - t, r.y, t, r.h),
-        ];
-        for rect in edges {
-            self.frame.overlay.push(RectPrim {
-                rect,
-                color,
-                radius: 0.0,
-                border: None,
-            });
+        };
+        if self.popup {
+            self.frame.popup.icons.push(prim);
+        } else {
+            self.frame.icons.push(prim);
         }
     }
 
@@ -191,7 +174,7 @@ impl<'a> Canvas<'a> {
             None => text.to_string(),
         };
         let w = (self.measure)(&shown, size, st.role, st.weight, st.tracking);
-        self.frame.texts.push(TextRun {
+        let run = TextRun {
             x,
             y: cy - size * 0.6,
             text: shown,
@@ -201,7 +184,12 @@ impl<'a> Canvas<'a> {
             weight: st.weight,
             tracking: st.tracking,
             max_width: max_w,
-        });
+        };
+        if self.popup {
+            self.frame.popup.texts.push(run);
+        } else {
+            self.frame.texts.push(run);
+        }
         w
     }
 
@@ -216,16 +204,5 @@ impl<'a> Canvas<'a> {
     pub(crate) fn text_centred(&mut self, x: f32, w: f32, cy: f32, text: &str, st: Style) {
         let tw = self.width(text, st);
         self.text(x + ((w - tw) / 2.0).max(0.0), cy, text, st, Some(w));
-    }
-
-    /// A filled button with a centred label; returns its rectangle. `right` is the right edge.
-    pub(crate) fn button(&mut self, right: f32, top: f32, label: &str, bg: Rgba, fg: Rgba) -> Rect {
-        let st = text::LABEL.color(fg);
-        let (padx, h) = (self.px(space::L), self.px(size::CONTROL_H));
-        let w = self.width(label, st) + 2.0 * padx;
-        let r = rect(right - w, top, w, h);
-        self.fill(r, bg, radius::CARD);
-        self.text(r.x + padx, top + h / 2.0, label, st, None);
-        r
     }
 }

@@ -12,8 +12,8 @@ use menel_ipc::msg::{AttentionId, AttentionKind, SessionId};
 use menel_render::{GridSnapshot, OffscreenRenderer, RenderError, icons};
 
 use crate::view::vm::{
-    AttentionRow, Dot, HostStatus, LayoutMode, PaletteItem, PaletteView, PaneView, ResourceRow,
-    SessionRow, ViewConfig, ViewModel,
+    AttentionRow, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaletteItem, PaletteView, PaneView,
+    ResourceRow, SessionRow, ViewConfig, ViewModel,
 };
 use crate::view::{self, pane_rects};
 
@@ -170,29 +170,41 @@ fn pane_sizes(
         .collect()
 }
 
-fn session(
-    id: u64,
-    group: &str,
-    name: &str,
-    kind: &str,
-    dot: Dot,
-    agent: Option<&str>,
-    usage: Option<(f32, u64)>,
-) -> SessionRow {
+fn session(id: u64, group: &str, name: &str, kind: &str, dot: Dot, status: &str) -> SessionRow {
     SessionRow {
+        status: status.into(),
+        cpu_history: Vec::new(),
         id: SessionId(id),
         group: group.into(),
         name: name.into(),
         kind_label: kind.into(),
         dot,
-        agent: agent.map(str::to_string),
-        cpu_pct: usage.map(|u| u.0),
-        rss_bytes: usage.map(|u| u.1 << 20),
+        agent: None,
+        cpu_pct: None,
+        rss_bytes: None,
         focused: false,
         visible: false,
         attention: 0,
         bell: false,
     }
+}
+
+fn with_agent(mut s: SessionRow, kind: &str) -> SessionRow {
+    s.agent = Some(kind.into());
+    s
+}
+
+/// Fills the usage and a deterministic, uneven history that ends on `cpu`.
+fn with_usage(mut s: SessionRow, cpu: f32, mib: u64) -> SessionRow {
+    let seed = s.id.0 as usize;
+    let mut history: Vec<f32> = (0..CPU_HISTORY)
+        .map(|i| cpu * (0.3 + 0.7 * ((i * 5 + seed * 3) % 9) as f32 / 8.0))
+        .collect();
+    history[CPU_HISTORY - 1] = cpu;
+    s.cpu_history = history;
+    s.cpu_pct = Some(cpu);
+    s.rss_bytes = Some(mib << 20);
+    s
 }
 
 fn attention(
@@ -213,8 +225,12 @@ fn attention(
     }
 }
 
+/// Cores of the machine the scenes pretend to run on.
+const CORES: f32 = 16.0;
+
 fn resource(label: &str, cpu_pct: f32, mib: u64) -> ResourceRow {
     ResourceRow {
+        cpu_share: cpu_pct / (100.0 * CORES),
         label: label.into(),
         cpu_pct,
         rss_bytes: mib << 20,
@@ -223,7 +239,8 @@ fn resource(label: &str, cpu_pct: f32, mib: u64) -> ResourceRow {
 
 fn base_vm() -> ViewModel {
     ViewModel {
-        title: "MENEL".into(),
+        overhead: None,
+        title: String::new(),
         host: HostStatus::Connected,
         layout: LayoutMode::Grid,
         sessions: Vec::new(),
@@ -241,38 +258,42 @@ fn base_vm() -> ViewModel {
 }
 
 fn sessions() -> Vec<SessionRow> {
-    let claude = Some("claude · working");
     let mut s = vec![
-        session(
-            1,
-            "web",
-            "api",
-            "native",
-            Dot::Working,
-            claude,
-            Some((38.5, 612)),
+        with_usage(
+            with_agent(
+                session(1, "web", "api", "native", Dot::Working, "Working"),
+                "claude",
+            ),
+            38.5,
+            612,
         ),
-        session(
-            2,
-            "web",
-            "frontend",
-            "wsl:Ubuntu",
-            Dot::Waiting,
-            Some("claude · waiting"),
-            Some((4.2, 340)),
+        with_usage(
+            with_agent(
+                session(2, "web", "frontend", "wsl:Ubuntu", Dot::Waiting, "Waiting"),
+                "claude",
+            ),
+            4.2,
+            340,
         ),
-        session(3, "", "build", "native", Dot::Failed, None, Some((0.0, 48))),
-        session(4, "", "notes", "native", Dot::Shell, None, Some((0.3, 22))),
-        session(
-            5,
-            "",
-            "deploy",
-            "wsl:Ubuntu",
-            Dot::Idle,
-            Some("codex · idle"),
-            Some((1.1, 180)),
+        with_usage(
+            session(3, "", "build", "native", Dot::Failed, "Exited 1"),
+            0.0,
+            48,
         ),
-        session(6, "", "old-shell", "native", Dot::Ended, None, None),
+        with_usage(
+            session(4, "", "notes", "native", Dot::Shell, "Shell"),
+            0.3,
+            22,
+        ),
+        with_usage(
+            with_agent(
+                session(5, "", "deploy", "wsl:Ubuntu", Dot::Idle, "Idle"),
+                "codex",
+            ),
+            1.1,
+            180,
+        ),
+        session(6, "", "old-shell", "native", Dot::Ended, "Exited"),
     ];
     s[0].focused = true;
     s[1].attention = 2;
@@ -280,34 +301,43 @@ fn sessions() -> Vec<SessionRow> {
     s
 }
 
+fn pane(row: &SessionRow, grid: Arc<GridSnapshot>, focused: bool) -> PaneView {
+    PaneView {
+        session: row.id,
+        title: row.name.clone(),
+        dot: row.dot,
+        status: row.status.clone(),
+        kind_label: row.kind_label.clone(),
+        agent: row.agent.clone(),
+        cpu_pct: row.cpu_pct,
+        rss_bytes: row.rss_bytes,
+        grid: Some(grid),
+        note: String::new(),
+        focused,
+        flash: false,
+    }
+}
+
 fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
     let mut sessions = sessions();
     let shown = [
-        (0, Screen::Approval, "claude · waiting", Dot::Waiting),
-        (1, Screen::CargoTest, "claude · working", Dot::Working),
-        (2, Screen::Prompt, "exited (1)", Dot::Failed),
-        (3, Screen::Colours, "running", Dot::Shell),
+        (0, Screen::Approval),
+        (1, Screen::CargoTest),
+        (2, Screen::Prompt),
+        (3, Screen::Colours),
     ];
     let sizes = pane_sizes(cfg, (width, height), LayoutMode::Grid, shown.len(), true);
     let panes = shown
         .iter()
         .zip(sizes)
-        .map(|(&(i, screen, status, dot), size)| {
+        .map(|(&(i, screen), size)| {
             sessions[i].visible = true;
-            PaneView {
-                session: sessions[i].id,
-                title: sessions[i].name.clone(),
-                dot,
-                status: status.into(),
-                grid: Some(pane_grid(screen, size, theme)),
-                note: String::new(),
-                focused: i == 0,
-                flash: false,
-            }
+            pane(&sessions[i], pane_grid(screen, size, theme), i == 0)
         })
         .collect();
     let wait = AttentionKind::WaitingForInput;
     ViewModel {
+        overhead: Some(resource("MENEL", 0.6, 71)),
         title: "web-shop".into(),
         sessions,
         panes,
@@ -342,25 +372,18 @@ fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewM
 fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
     let mut sessions = sessions();
     sessions[0].visible = true;
+    let row = sessions[0].clone();
     let size = pane_sizes(cfg, (width, height), LayoutMode::Focus, 1, false)[0];
     let item = |label: &str, hint: &str| PaletteItem {
         label: label.into(),
         hint: hint.into(),
     };
     ViewModel {
+        overhead: Some(resource("MENEL", 0.6, 71)),
         title: "web-shop".into(),
         layout: LayoutMode::Focus,
         sessions,
-        panes: vec![PaneView {
-            session: SessionId(1),
-            title: "api".into(),
-            dot: Dot::Working,
-            status: "claude · working".into(),
-            grid: Some(pane_grid(Screen::CargoTest, size, theme)),
-            note: String::new(),
-            focused: true,
-            flash: false,
-        }],
+        panes: vec![pane(&row, pane_grid(Screen::CargoTest, size, theme), true)],
         show_right_panel: false,
         banner: Some("Font \"Fira Code\" is not installed; using the built-in font".into()),
         palette: Some(PaletteView {
@@ -380,6 +403,7 @@ fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme)
 
 fn empty_scene() -> ViewModel {
     ViewModel {
+        title: String::new(),
         host: HostStatus::Connecting,
         layout: LayoutMode::Focus,
         ..base_vm()
@@ -413,6 +437,33 @@ mod tests {
         for dot in [Dot::Waiting, Dot::Failed, Dot::Ended, Dot::Shell] {
             assert!(vm.sessions.iter().any(|s| s.dot == dot), "{dot:?}");
         }
+        assert_eq!(vm.title, "web-shop");
+    }
+
+    #[test]
+    fn scenes_carry_status_agents_history_and_overhead() {
+        let vm = grid_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
+        let row = |name: &str| vm.sessions.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(row("api").status, "Working");
+        assert_eq!(row("build").status, "Exited 1");
+        assert_eq!(row("api").agent.as_deref(), Some("claude"));
+        assert_eq!(row("deploy").agent.as_deref(), Some("codex"));
+        assert!(row("notes").agent.is_none());
+        for s in vm.sessions.iter().filter(|s| s.cpu_pct.is_some()) {
+            assert_eq!(s.cpu_history.len(), CPU_HISTORY, "{}", s.name);
+            assert_eq!(s.cpu_history.last().copied(), s.cpu_pct);
+        }
+        let api = &row("api").cpu_history;
+        assert!(api.iter().any(|v| (*v - api[0]).abs() > 0.1), "varied");
+        for p in &vm.panes {
+            let r = vm.sessions.iter().find(|s| s.id == p.session).unwrap();
+            assert_eq!((&p.status, &p.agent), (&r.status, &r.agent));
+            assert!(!p.kind_label.is_empty());
+        }
+        let o = vm.overhead.as_ref().unwrap();
+        assert_eq!(o.label, "MENEL");
+        assert!((o.cpu_share - 0.6 / 1600.0).abs() < 1e-6);
+        assert!((vm.resources[0].cpu_share - 38.5 / 1600.0).abs() < 1e-6);
     }
 
     #[test]
@@ -443,6 +494,7 @@ mod tests {
         let vm = empty_scene();
         assert!(vm.sessions.is_empty() && vm.panes.is_empty());
         assert_eq!(vm.host, HostStatus::Connecting);
+        assert!(vm.title.is_empty() && vm.overhead.is_none());
     }
 
     #[test]

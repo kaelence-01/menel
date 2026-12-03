@@ -32,10 +32,7 @@ pub const IDLE: Rgba = Rgba::hex(0x929DAC);
 /// Behind the palette: VOID at 55 %.
 pub const SCRIM: Rgba = VOID.with_alpha(140);
 
-// Some tokens wait for the screens of the UI restyle (wave 2); remove the allows then.
-#[allow(dead_code)]
 pub mod space {
-    pub const XXS: f32 = 2.0;
     pub const XS: f32 = 4.0;
     pub const S: f32 = 6.0;
     pub const M: f32 = 8.0;
@@ -52,7 +49,6 @@ pub mod radius {
 }
 
 /// Fixed chrome sizes.
-#[allow(dead_code)]
 pub mod size {
     pub const HEADER_H: f32 = 44.0;
     /// The command line at the bottom of the window.
@@ -82,6 +78,11 @@ pub mod size {
     pub const SPARK_W: f32 = 44.0;
     pub const SPARK_H: f32 = 14.0;
     pub const PALETTE_W: f32 = 560.0;
+    /// The command button at the left of the command line.
+    pub const COMMAND_W: f32 = 260.0;
+    pub const SEARCH_W: f32 = 340.0;
+    /// Narrower than this, the search bar is not drawn.
+    pub const SEARCH_MIN_W: f32 = 120.0;
     pub const PALETTE_TOP: f32 = 120.0;
 }
 
@@ -128,11 +129,6 @@ pub fn status_icon(dot: Dot) -> Icon {
         Dot::Failed => Icon::Triangle,
         Dot::Ended => Icon::OpenSquare,
     }
-}
-
-/// Colour of a status dot.
-pub fn dot_color(dot: Dot) -> Rgba {
-    status_color(dot)
 }
 
 /// Colour of an attention item's left bar.
