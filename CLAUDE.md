@@ -20,6 +20,10 @@ milestone.
 - The session host is a separate process from the UI. Never block the UI thread with I/O.
 - Under pressure drop render frames, never output bytes. Output chunks carry sequence numbers.
 - Decisions that change architecture need an ADR in `docs/adr/` before the code.
+- UI work follows the design system ([ADR-0009](docs/adr/0009-ui-design-system.md),
+  [docs/product/ui.md](docs/product/ui.md)). View code uses the tokens in `view/theme.rs` and the
+  components in `view/ui/`; a test rejects raw colours and sizes. Check changes with
+  `menel --gallery <dir>`.
 
 ## Comments
 

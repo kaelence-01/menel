@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use menel_ipc::msg::{AttentionId, AttentionKind, SessionId};
-use menel_render::{FontRole, GridSnapshot, Rect, Rgb};
+use menel_render::{FontRole, FontWeight, GridSnapshot, Rect, Rgb};
 
 use super::theme::{self, CYAN, format_cpu, format_mem};
 use super::vm::*;
@@ -20,7 +20,7 @@ fn cfg(scale: f32) -> ViewConfig {
     }
 }
 
-fn measure(t: &str, s: f32, _: FontRole, _: bool) -> f32 {
+fn measure(t: &str, s: f32, _: FontRole, _: FontWeight, _: f32) -> f32 {
     t.chars().count() as f32 * s * 0.6
 }
 
@@ -279,16 +279,16 @@ fn memory_and_cpu_formats() {
 fn dot_colours() {
     use theme::*;
     for (d, c) in [
-        (Dot::Starting, WORKING),
+        (Dot::Starting, CYAN),
         (Dot::Working, WORKING),
         (Dot::Waiting, WAITING),
         (Dot::Idle, IDLE),
         (Dot::Done, DONE),
         (Dot::Failed, FAILED),
         (Dot::Shell, CYAN),
-        (Dot::Ended, NEBULA_2),
+        (Dot::Ended, DIM),
     ] {
-        assert_eq!(dot_color(d), c);
+        assert_eq!(status_color(d), c);
     }
 }
 

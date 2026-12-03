@@ -11,12 +11,19 @@
 #![forbid(unsafe_code)]
 
 mod engine;
+mod fonts;
+mod icon_pipeline;
+pub mod icons;
 mod layout;
 mod rect_pipeline;
 mod renderer;
 mod types;
 
+pub use icons::encode_png;
 pub use layout::{bg_runs, fit_with_ellipsis, text_spans};
 pub use menel_core::grid::{GridSnapshot, Rgb};
 pub use renderer::{OffscreenRenderer, Renderer};
-pub use types::{FontRole, Frame, GridLayer, Rect, RectPrim, RenderError, Rgba, TextRun};
+pub use types::{
+    Border, FontRole, FontWeight, Frame, GridLayer, Icon, IconPrim, Rect, RectPrim, RenderError,
+    Rgba, TextRun,
+};
