@@ -979,6 +979,11 @@ fn event_of(m: &HostMsg, metrics: bool, now: u64) -> Option<(&'static str, Value
             json!({"session": session.0, "name": name}),
             format!("session={} name={name}", session.0),
         ),
+        HostMsg::Bell { session } => (
+            "bell",
+            json!({"session": session.0}),
+            format!("session={}", session.0),
+        ),
         HostMsg::AttentionResolved { id } => (
             "attention_resolved",
             json!({"id": id.0}),
@@ -1082,5 +1087,21 @@ mod tests {
         assert_eq!(p.rest, s(&["sh", "-c", "x"]));
         assert!(parse("ls", &s(&["--nope"]), &[], &[]).is_err());
         assert!(parse("dump", &s(&["--seconds"]), &[], &["seconds"]).is_err());
+    }
+
+    #[test]
+    fn watch_formats_bell_and_rename() {
+        let session = menel_ipc::msg::SessionId(7);
+        let (name, json, text) = event_of(&HostMsg::Bell { session }, false, 0).unwrap();
+        assert_eq!(name, "bell");
+        assert_eq!(json["session"], 7);
+        assert_eq!(text, "session=7");
+        let renamed = HostMsg::SessionRenamed {
+            session,
+            name: "n".into(),
+        };
+        let (name, _, text) = event_of(&renamed, false, 0).unwrap();
+        assert_eq!(name, "session_renamed");
+        assert_eq!(text, "session=7 name=n");
     }
 }

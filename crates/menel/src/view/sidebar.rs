@@ -128,6 +128,11 @@ fn row(c: &mut Canvas<'_>, s: &super::vm::SessionRow, r: Rect) {
     if let Some(cpu) = s.cpu_pct {
         c.text_right(right, line1, &format_cpu(cpu), Style::mono(SILVER, 11.0));
     }
+    if s.bell {
+        // Left of the attention badge, on the same line, so the row layout does not move.
+        let at = right - c.px(22.0);
+        c.text_right(at, line2, "\u{2022}", Style::ui(WAITING, 16.0).bold());
+    }
     if s.attention > 0 {
         let d = c.px(16.0);
         let br = rect(right - d, line2 - d / 2.0, d, d);

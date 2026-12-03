@@ -287,6 +287,36 @@ pub(super) fn sample(pid: u32) -> io::Result<ProcSample> {
     })
 }
 
+/// `ShellExecuteW` reports success with a value above 32; anything lower is an error code.
+const SHELL_EXECUTE_MAX_ERROR: isize = 32;
+
+pub(super) fn open_url(url: &str) -> io::Result<()> {
+    use ::windows::Win32::UI::Shell::ShellExecuteW;
+    use ::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use ::windows::core::{PCWSTR, w};
+
+    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the verb is a static wide string
+    // and the remaining string arguments are null, which the API accepts.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code <= SHELL_EXECUTE_MAX_ERROR {
+        return Err(io::Error::other(format!(
+            "ShellExecuteW failed with code {code}"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

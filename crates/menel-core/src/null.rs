@@ -117,6 +117,10 @@ impl TerminalEngine for NullEngine {
         matcher.finish()
     }
 
+    fn link_at(&self, _at: (u16, i64)) -> Option<crate::Link> {
+        None
+    }
+
     fn scroll_display(&mut self, _delta: i32) {}
 
     fn scroll_to_bottom(&mut self) {}

@@ -24,11 +24,12 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::config::{self, Config, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::input::{self, Key, Mods, MouseBtn, MouseEvent};
 use crate::keys::{self, KillConfirm, Shortcut};
+use crate::links;
 use crate::palette::{self, Action, Outcome, Palette};
 use crate::selection::{self, ClickTracker};
 use crate::state::State;
@@ -139,6 +140,9 @@ struct App {
     held: Option<Held>,
     /// Last cell reported to a program as pointer motion, to report only changes.
     last_motion: Option<(SessionId, (u16, u16))>,
+    /// Cell of the last link lookup while Ctrl is held, so a still pointer costs nothing.
+    hover_probe: Option<(SessionId, (u16, u16))>,
+    pointer_cursor: bool,
     /// Fraction of a wheel notch not reported yet.
     wheel_accum: f32,
     proxy: EventLoopProxy<UserEvent>,
@@ -181,6 +185,8 @@ impl App {
             clicks: ClickTracker::default(),
             held: None,
             last_motion: None,
+            hover_probe: None,
+            pointer_cursor: false,
             wheel_accum: 0.0,
             proxy,
             window: None,
@@ -306,6 +312,10 @@ impl App {
         if got_list {
             out.extend(self.start_workspace());
         }
+        for (id, text) in self.state.take_clipboard() {
+            let from = self.state.sessions.get(&id).map(|s| s.info.name.clone());
+            self.copy_text(text, Some(from.unwrap_or_default()));
+        }
         self.after_change(out);
     }
 
@@ -366,11 +376,12 @@ impl App {
         self.clipboard.as_mut()
     }
 
-    fn copy_text(&mut self, text: String) {
+    /// `from` names the session when a program set the clipboard (OSC 52).
+    fn copy_text(&mut self, text: String, from: Option<String>) {
         let lines = text.lines().count();
         if let Some(cb) = self.clipboard() {
             match cb.set_text(text) {
-                Ok(()) => self.banner(format!("Copied {lines} lines")),
+                Ok(()) => self.banner(copied_banner(lines, from.as_deref())),
                 Err(e) => self.banner(format!("copy failed: {e}")),
             }
         }
@@ -382,7 +393,17 @@ impl App {
         match text {
             Some(Ok(t)) if !t.is_empty() => {
                 let modes = self.state.focused_modes().unwrap_or_default();
-                self.send_input(input::encode_paste(&t, modes));
+                let lines = input::paste_needs_confirm(&t, modes);
+                if let (true, Some(n)) = (self.config.warn_multiline_paste, lines) {
+                    self.state.close_search();
+                    self.palette = Some(Palette::confirm_paste(t, n));
+                    self.held = None;
+                    self.last_motion = None;
+                    self.update_hover();
+                    self.redraw();
+                } else {
+                    self.send_input(input::encode_paste(&t, modes));
+                }
             }
             Some(Err(e)) => {
                 self.banner(format!("paste failed: {e}"));
@@ -446,7 +467,7 @@ impl App {
                     .selected_text()
                     .or_else(|| self.state.focused_text())
                 {
-                    self.copy_text(text);
+                    self.copy_text(text, None);
                 }
             }
             Shortcut::Paste => self.paste(),
@@ -479,6 +500,7 @@ impl App {
                 self.palette = Some(Palette::rename(&name));
                 self.held = None;
                 self.last_motion = None;
+                self.update_hover();
             }
         }
         self.redraw();
@@ -537,6 +559,7 @@ impl App {
             self.palette = Some(Palette::new(entries));
             self.held = None;
             self.last_motion = None;
+            self.update_hover();
         }
         self.redraw();
     }
@@ -565,6 +588,10 @@ impl App {
                 Ok(None) => {}
                 Err(e) => self.banner(e),
             },
+            Action::Paste { text } => {
+                let modes = self.state.focused_modes().unwrap_or_default();
+                self.send_input(input::encode_paste(&text, modes));
+            }
         }
     }
 
@@ -760,6 +787,12 @@ impl App {
         if self.state.focus(id) {
             self.after_change(Vec::new());
         }
+        if opens_link(btn, self.mods)
+            && let Some(link) = self.state.link_at(id, col, row)
+        {
+            self.open_link(&link.uri);
+            return;
+        }
         // Shift always selects, whatever the program asked for.
         if modes.mouse_reporting && !self.mods.shift {
             if let Some(bytes) =
@@ -780,7 +813,7 @@ impl App {
             MouseBtn::Right => {
                 if self.state.selection.is_some() {
                     if let Some(text) = self.state.selected_text() {
-                        self.copy_text(text);
+                        self.copy_text(text, None);
                     }
                     self.state.clear_selection();
                     self.redraw();
@@ -792,10 +825,61 @@ impl App {
         }
     }
 
+    fn open_link(&mut self, uri: &str) {
+        let text = if !links::openable(uri) {
+            "MENEL only opens http and https links".to_owned()
+        } else {
+            match menel_proc::open_url(uri) {
+                Ok(()) => format!("Opening {uri}"),
+                Err(e) => format!("cannot open the link: {e}"),
+            }
+        };
+        self.banner(text);
+        self.redraw();
+    }
+
+    /// Highlights the link under the pointer while Ctrl is held (Shift means "select").
+    fn update_hover(&mut self) {
+        let eligible =
+            self.mods.ctrl && !self.mods.shift && self.palette.is_none() && self.held.is_none();
+        let target = if eligible { self.pane_at() } else { None }.map(|(id, _, cell)| (id, cell));
+        // The state drops the link on output or scroll; look again then, even in the same cell.
+        if target == self.hover_probe && self.state.has_hover_link() == self.pointer_cursor {
+            return;
+        }
+        self.hover_probe = target;
+        let link =
+            target.and_then(|(id, (col, row))| self.state.link_at(id, col, row).map(|l| (id, l)));
+        self.apply_hover(link);
+    }
+
+    fn clear_hover(&mut self) {
+        self.hover_probe = None;
+        self.apply_hover(None);
+    }
+
+    fn apply_hover(&mut self, link: Option<(SessionId, menel_core::Link)>) {
+        let hovered = link.is_some();
+        if self.state.set_hover_link(link) {
+            self.redraw();
+        }
+        if hovered != self.pointer_cursor {
+            self.pointer_cursor = hovered;
+            if let Some(w) = &self.window {
+                w.set_cursor(if hovered {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Default
+                });
+            }
+        }
+    }
+
     fn pointer_moved(&mut self) {
         if self.palette.is_some() {
             return;
         }
+        self.update_hover();
         match self.held {
             Some(Held::Select) => self.drag_selection(),
             Some(Held::Report(session, btn)) => self.report_motion(session, Some(btn)),
@@ -1025,6 +1109,22 @@ fn map_key(event: &winit::event::KeyEvent, mods: Mods) -> Option<Key> {
     })
 }
 
+fn opens_link(btn: MouseBtn, mods: Mods) -> bool {
+    btn == MouseBtn::Left && mods.ctrl && !mods.shift
+}
+
+/// `from` is the session whose program set the clipboard; the Ctrl+Shift+C text stays as is.
+fn copied_banner(lines: usize, from: Option<&str>) -> String {
+    match from {
+        None => format!("Copied {lines} lines"),
+        Some(name) => {
+            let n = lines.max(1);
+            let noun = if n == 1 { "line" } else { "lines" };
+            format!("Copied {n} {noun} from {name}")
+        }
+    }
+}
+
 fn mods_from(m: ModifiersState) -> Mods {
     Mods {
         ctrl: m.control_key(),
@@ -1112,7 +1212,9 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         event_loop.set_control_flow(if self.state.needs_tick(now) {
-            ControlFlow::WaitUntil(now + Duration::from_secs(1))
+            let tick = now + Duration::from_secs(1);
+            let wake = self.state.flash_deadline(now).map_or(tick, |d| d.min(tick));
+            ControlFlow::WaitUntil(wake)
         } else {
             ControlFlow::Wait
         });
@@ -1142,7 +1244,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
             }
             WindowEvent::RedrawRequested => self.draw(),
-            WindowEvent::ModifiersChanged(m) => self.mods = mods_from(m.state()),
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = mods_from(m.state());
+                self.update_hover();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
                     return;
@@ -1187,6 +1292,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.clear_hover();
+                }
                 if self
                     .state
                     .focused_modes()
@@ -1203,10 +1311,42 @@ impl ApplicationHandler<UserEvent> for App {
                 self.cursor = (position.x as f32, position.y as f32);
                 self.pointer_moved();
             }
-            WindowEvent::CursorLeft { .. } => self.last_motion = None,
+            WindowEvent::CursorLeft { .. } => {
+                self.last_motion = None;
+                self.clear_hover();
+            }
             WindowEvent::MouseInput { state, button, .. } => self.mouse_button(state, button),
             WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mods(ctrl: bool, shift: bool) -> Mods {
+        Mods {
+            ctrl,
+            shift,
+            ..Mods::default()
+        }
+    }
+
+    #[test]
+    fn ctrl_left_click_opens_links() {
+        assert!(opens_link(MouseBtn::Left, mods(true, false)));
+        assert!(!opens_link(MouseBtn::Left, mods(false, false)));
+        assert!(!opens_link(MouseBtn::Left, mods(true, true)));
+        assert!(!opens_link(MouseBtn::Right, mods(true, false)));
+    }
+
+    #[test]
+    fn copy_banners() {
+        assert_eq!(copied_banner(3, None), "Copied 3 lines");
+        assert_eq!(copied_banner(1, Some("a")), "Copied 1 line from a");
+        assert_eq!(copied_banner(0, Some("a")), "Copied 1 line from a");
+        assert_eq!(copied_banner(4, Some("a")), "Copied 4 lines from a");
     }
 }

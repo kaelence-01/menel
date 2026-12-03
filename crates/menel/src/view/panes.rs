@@ -6,7 +6,7 @@ use menel_render::{GridLayer, Rect};
 
 use super::canvas::{Canvas, Style, rect};
 use super::geometry::PaneGeom;
-use super::theme::{CYAN, NEBULA, NEBULA_2, OBSIDIAN, SILVER, STAR, dot_color};
+use super::theme::{CYAN, NEBULA, NEBULA_2, OBSIDIAN, SILVER, STAR, WAITING, dot_color};
 use super::vm::{Hit, PaneView};
 
 /// Draws one pane at `g`.
@@ -66,6 +66,13 @@ pub(crate) fn draw(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, font_px: f32)
             }
         }
     }
-    c.outline(o, if p.focused { CYAN } else { NEBULA_2 });
+    let border = if p.flash {
+        WAITING
+    } else if p.focused {
+        CYAN
+    } else {
+        NEBULA_2
+    };
+    c.outline(o, border);
     c.hit(o, Hit::Pane(p.session));
 }

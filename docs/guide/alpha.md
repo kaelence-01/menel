@@ -111,6 +111,34 @@ becomes `/home/x`).
 | Ctrl+= (or Ctrl++) / Ctrl+- / Ctrl+0, Ctrl+wheel | Larger / smaller / configured font size |
 | Ctrl+Shift+F | Search the scrollback of the focused session |
 | Ctrl+Shift+R | Rename the focused session |
+| Ctrl+click on a link | Open it in the browser (Ctrl+hover underlines it) |
+
+### Links
+
+Hold Ctrl and move the pointer over a link: it is underlined and the pointer becomes a hand.
+Ctrl+click opens it with your default browser, even inside programs that use the mouse. MENEL
+finds `http://` and `https://` addresses in the output (also when they wrap onto the next row)
+and the links programs mark with OSC 8. Only `http` and `https` links open: `file://` and other
+schemes could start programs, so MENEL leaves them alone and says so on the status line.
+
+### Clipboard from programs
+
+Programs can copy text to your clipboard with OSC 52 (vim, tmux, Neovim over ssh, some agents),
+and the status line says how many lines were copied. They can never read your clipboard.
+
+### Bell
+
+When a program rings the bell, its pane border flashes briefly. If the session is not the
+focused one, its row in the sidebar keeps a yellow mark until you open it. A session rings at
+most once a second.
+
+### Pasting several lines
+
+Pasting text with line breaks into a program that does not use bracketed paste (a plain shell
+prompt, for example) would run each line as a command, so MENEL asks first: **Paste N lines**
+(Enter) or **Cancel** (Esc). Shells with bracketed paste (bash 5.1+, zsh, PowerShell 7 with
+PSReadLine) receive the paste directly. Turn the question off with `warn_multiline = false`
+under `[paste]` in the config file.
 
 ### Search
 
@@ -160,6 +188,9 @@ default = "wsl"            # wsl | wsl:<Distro> | pwsh | powershell | cmd | any 
 name = "menel"
 shell = "wsl"              # optional: the default shell otherwise
 cwd = "~/kaelence/menel"   # optional
+
+[paste]
+warn_multiline = true      # ask before pasting several lines without bracketed paste
 ```
 
 A mistake in the file never keeps the app from opening: MENEL uses the defaults for what it
@@ -193,3 +224,7 @@ Write down anything that gets in the way, for the M4 gate review. In particular:
 - Search is plain text (no regular expressions) and does not match combining accents typed
   as a separate mark.
 - The zoom is saved when the window closes; if the app crashes, the last change is lost.
+- File paths in the output (`src/main.rs:42`) are not clickable yet; only `http` and `https`
+  links are.
+- A program in a session that is not on screen cannot copy to the clipboard (OSC 52): MENEL
+  only reads the output of the sessions it shows.

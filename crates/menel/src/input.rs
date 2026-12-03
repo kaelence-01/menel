@@ -176,6 +176,17 @@ pub fn encode_paste(text: &str, modes: Modes) -> Vec<u8> {
     }
 }
 
+/// The number of lines of `text` when pasting it must be confirmed first: it holds a line break
+/// (`\n` or `\r`, a trailing one included) and the program has not turned bracketed paste on, so
+/// the shell would run each line. `None` when it can be pasted straight away.
+pub fn paste_needs_confirm(text: &str, modes: Modes) -> Option<usize> {
+    if modes.bracketed_paste || !text.contains(['\n', '\r']) {
+        return None;
+    }
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    Some(text.lines().count())
+}
+
 /// Focus report sent to programs that enabled focus reporting (mode 1004).
 pub fn focus_report(focused: bool) -> &'static [u8] {
     if focused { b"\x1b[I" } else { b"\x1b[O" }
@@ -420,6 +431,27 @@ mod tests {
             encode_paste("\x1b[201~", Modes::default()),
             b"\x1b[201~".to_vec()
         );
+    }
+
+    #[test]
+    fn paste_confirm_counts_lines() {
+        let m = Modes::default();
+        assert_eq!(paste_needs_confirm("a\nb", m), Some(2));
+        assert_eq!(paste_needs_confirm("a\n", m), Some(1));
+        assert_eq!(paste_needs_confirm("a\r\nb\r\n", m), Some(2));
+        assert_eq!(paste_needs_confirm("a\rb", m), Some(2));
+        assert_eq!(paste_needs_confirm("\n", m), Some(1));
+    }
+
+    #[test]
+    fn paste_confirm_skips_single_lines_and_bracketed_paste() {
+        assert_eq!(paste_needs_confirm("one line", Modes::default()), None);
+        assert_eq!(paste_needs_confirm("", Modes::default()), None);
+        let bracketed = Modes {
+            bracketed_paste: true,
+            ..Modes::default()
+        };
+        assert_eq!(paste_needs_confirm("a\nb", bracketed), None);
     }
 
     #[test]

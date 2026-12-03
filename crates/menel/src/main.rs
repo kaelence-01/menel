@@ -15,6 +15,7 @@ mod app;
 mod config;
 mod input;
 mod keys;
+mod links;
 mod palette;
 mod search;
 mod selection;
