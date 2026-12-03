@@ -49,6 +49,7 @@ fn session(id: u64, group: &str, focused: bool) -> SessionRow {
         focused,
         visible: true,
         attention: id as u32 - 1,
+        bell: false,
     }
 }
 
@@ -61,6 +62,7 @@ fn pane(id: u64, focused: bool) -> PaneView {
         grid: (id != 3).then(grid),
         note: "Attaching…".into(),
         focused,
+        flash: false,
     }
 }
 
@@ -558,4 +560,29 @@ fn search_for_a_session_without_a_pane_draws_nothing() {
     let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
     assert_eq!(frame.texts.len(), base_frame.texts.len());
     assert!(!frame.texts.iter().any(|t| t.text == "needle"));
+}
+
+fn has_bell_marker(vm: &ViewModel) -> bool {
+    let (frame, _) = build(vm, W, H, &cfg(1.0), &mut measure);
+    frame.texts.iter().any(|t| t.text == "\u{2022}")
+}
+
+#[test]
+fn bell_marker_is_drawn_only_for_a_row_with_the_bell() {
+    let mut vm = sample();
+    assert!(!has_bell_marker(&vm));
+    vm.sessions[1].bell = true;
+    assert!(has_bell_marker(&vm));
+}
+
+#[test]
+fn flash_draws_the_pane_border_in_the_waiting_colour() {
+    let waiting = |vm: &ViewModel| {
+        let (frame, _) = build(vm, W, H, &cfg(1.0), &mut measure);
+        frame.overlay.iter().any(|r| r.color == theme::WAITING)
+    };
+    let mut vm = sample();
+    assert!(!waiting(&vm));
+    vm.panes[1].flash = true;
+    assert!(waiting(&vm));
 }

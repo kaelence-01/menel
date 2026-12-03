@@ -13,7 +13,7 @@ use std::io;
 
 pub mod platform;
 
-pub use platform::{attach_parent_console, detach_background, hide_console_window};
+pub use platform::{attach_parent_console, detach_background, hide_console_window, open_url};
 
 /// Operating-system process identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

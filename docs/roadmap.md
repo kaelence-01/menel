@@ -82,6 +82,7 @@ and input latency per session. Running them is **optional** and never blocks a m
 - [x] Alpha polish: copy with scrollback, selection auto-scroll, mouse drag/motion reports, sidebar and attention scrolling, `menel.exe` console output, `dev-install` requirements check
 - [x] Daily-driver wave 1: `config.toml` (font, size, default shell, profiles), zoom, sessions with another shell or in a folder, command palette (Ctrl+Shift+P)
 - [x] Daily-driver wave 2: rename sessions (UI, host, `menel-cli rename`), scrollback search (Ctrl+Shift+F), remembered zoom
+- [x] Daily-driver wave 3: clickable links (URLs and OSC 8), clipboard from programs (OSC 52, copy only), visual bell with a mark on background sessions, confirmation before a multi-line paste
 - [ ] Terminal usable every day: fix what gets in the way during daily use (rendering, keys, scrollback, copy and paste, resize, sessions), from the owner's notes
 - [ ] Everyday utilities easy to reach from the UI, picked from the owner's daily use
 - [ ] Gate: 2 weeks as the owner's main terminal with nothing blocking; a workspace restores in one command

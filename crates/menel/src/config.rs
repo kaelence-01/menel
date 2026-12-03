@@ -17,6 +17,9 @@
 //! name = "menel"
 //! shell = "wsl"
 //! cwd = "~/kaelence/menel"
+//!
+//! [paste]
+//! warn_multiline = true      # ask before pasting several lines without bracketed paste
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -39,6 +42,9 @@ pub struct Config {
     pub shell: Option<String>,
     /// In file order, names unique.
     pub profiles: Vec<Profile>,
+    /// `[paste] warn_multiline`: ask before pasting several lines into a program without
+    /// bracketed paste, where each line break runs a command.
+    pub warn_multiline_paste: bool,
 }
 
 impl Default for Config {
@@ -48,6 +54,7 @@ impl Default for Config {
             font_size: DEFAULT_FONT_SIZE,
             shell: None,
             profiles: Vec::new(),
+            warn_multiline_paste: true,
         }
     }
 }
@@ -230,7 +237,12 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
     })?;
     let mut warnings = Vec::new();
     let mut config = Config::default();
-    warn_unknown(&root, &["font", "shell", "profile"], "", &mut warnings);
+    warn_unknown(
+        &root,
+        &["font", "shell", "profile", "paste"],
+        "",
+        &mut warnings,
+    );
 
     if let Some(font) = sub_table(&root, "font")? {
         warn_unknown(font, &["family", "size"], "font", &mut warnings);
@@ -244,6 +256,16 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
         config.shell = opt_string(shell, "default", "shell.default")?;
     }
     config.profiles = profiles(&root, &mut warnings)?;
+    if let Some(paste) = sub_table(&root, "paste")? {
+        warn_unknown(paste, &["warn_multiline"], "paste", &mut warnings);
+        match paste.get("warn_multiline") {
+            None => {}
+            Some(toml::Value::Boolean(b)) => config.warn_multiline_paste = *b,
+            Some(_) => warnings.push(msg(
+                "paste.warn_multiline must be true or false, using true",
+            )),
+        }
+    }
     Ok((config, warnings))
 }
 
@@ -542,6 +564,36 @@ cwd = "~/kaelence/menel"
             err("[[profile]]\nname = \"a\"\ncwd = 1\n"),
             "config.toml: profile.cwd must be a string"
         );
+    }
+
+    #[test]
+    fn warn_multiline_defaults_to_true() {
+        assert!(parse("").unwrap().0.warn_multiline_paste);
+        assert!(parse("[paste]\n").unwrap().0.warn_multiline_paste);
+    }
+
+    #[test]
+    fn warn_multiline_false_is_parsed() {
+        let (c, w) = parse("[paste]\nwarn_multiline = false\n").unwrap();
+        assert!(!c.warn_multiline_paste);
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn warn_multiline_wrong_type_warns_and_keeps_true() {
+        let (c, w) = parse("[paste]\nwarn_multiline = \"no\"\n").unwrap();
+        assert!(c.warn_multiline_paste);
+        assert_eq!(
+            w,
+            vec!["config.toml: paste.warn_multiline must be true or false, using true"]
+        );
+    }
+
+    #[test]
+    fn unknown_paste_key_warns() {
+        let (c, w) = parse("[paste]\nconfirm = true\n").unwrap();
+        assert!(c.warn_multiline_paste);
+        assert_eq!(w, vec!["config.toml: unknown key `paste.confirm`"]);
     }
 
     #[test]

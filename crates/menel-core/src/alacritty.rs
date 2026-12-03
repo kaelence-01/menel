@@ -8,11 +8,11 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
 
 use crate::grid::{GridSnapshot, Modes, Theme};
-use crate::{EngineEvent, MAX_TEXT_RANGE_LINES, TerminalEngine};
+use crate::{EngineEvent, Link, MAX_CLIPBOARD_BYTES, MAX_TEXT_RANGE_LINES, TerminalEngine};
 
 mod render;
 
@@ -81,6 +81,12 @@ impl EventListener for Listener {
                 .push(Pending::Ready(EngineEvent::Reply(text.into_bytes()))),
             Event::ColorRequest(index, fmt) => shared.events.push(Pending::Color(index, fmt)),
             Event::TextAreaSizeRequest(fmt) => shared.events.push(Pending::Size(fmt)),
+            Event::ClipboardStore(_, text) if text.len() <= MAX_CLIPBOARD_BYTES => shared
+                .events
+                .push(Pending::Ready(EngineEvent::ClipboardStore(text))),
+            // Answering would leak what the user copied elsewhere to the program (and to a
+            // remote host over SSH); OSC 52 reads stay unanswered.
+            Event::ClipboardLoad(..) => {}
             _ => {}
         }
     }
@@ -179,6 +185,8 @@ impl AlacrittyEngine {
         let listener = Listener::default();
         let config = Config {
             scrolling_history: scrollback,
+            // Copies are surfaced as events; reads are refused by the terminal itself.
+            osc52: Osc52::OnlyCopy,
             ..Config::default()
         };
         let size = Size {
@@ -547,6 +555,106 @@ impl TerminalEngine for AlacrittyEngine {
             }
         }
         matcher.finish()
+    }
+
+    fn link_at(&self, at: (u16, i64)) -> Option<Link> {
+        let grid = self.term.grid();
+        let lo = -(grid.history_size() as i64);
+        let hi = i64::from(self.rows) - 1;
+        if at.1 < lo || at.1 > hi || at.0 >= self.cols {
+            return None;
+        }
+        let max_col = usize::from(self.cols) - 1;
+        let wraps = |line: i64| {
+            grid[Line(line as i32)][Column(max_col)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        };
+
+        let mut col = usize::from(at.0);
+        if col > 0
+            && grid[Line(at.1 as i32)][Column(col)]
+                .flags
+                .contains(Flags::WIDE_CHAR_SPACER)
+        {
+            col -= 1;
+        }
+        let at_cell = (col as u16, at.1);
+
+        // A spacer takes the hyperlink of the wide character it belongs to, so a run never
+        // starts or ends in the middle of one.
+        let hyperlink = |(c, line): (u16, i64)| {
+            let row = &grid[Line(line as i32)];
+            let c = usize::from(c);
+            if c > 0 && row[Column(c)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                row[Column(c - 1)].hyperlink()
+            } else {
+                row[Column(c)].hyperlink()
+            }
+        };
+
+        if let Some(target) = hyperlink(at_cell) {
+            let prev = |(c, line): (u16, i64)| {
+                if c > 0 {
+                    Some((c - 1, line))
+                } else if line > lo && wraps(line - 1) {
+                    Some((max_col as u16, line - 1))
+                } else {
+                    None
+                }
+            };
+            let next = |(c, line): (u16, i64)| {
+                if usize::from(c) < max_col {
+                    Some((c + 1, line))
+                } else if line < hi && wraps(line) {
+                    Some((0, line + 1))
+                } else {
+                    None
+                }
+            };
+            let (mut start, mut end) = (at_cell, at_cell);
+            while let Some(p) = prev(start).filter(|&p| hyperlink(p).as_ref() == Some(&target)) {
+                start = p;
+            }
+            while let Some(n) = next(end).filter(|&n| hyperlink(n).as_ref() == Some(&target)) {
+                end = n;
+            }
+            return Some(Link {
+                uri: target.uri().to_owned(),
+                start,
+                end,
+            });
+        }
+
+        let mut first = at.1;
+        while first > lo && wraps(first - 1) {
+            first -= 1;
+        }
+        let mut last = at.1;
+        while last < hi && wraps(last) {
+            last += 1;
+        }
+        let mut text: Vec<char> = Vec::new();
+        let mut cells: Vec<(u16, i64)> = Vec::new();
+        for line in first..=last {
+            let row = &grid[Line(line as i32)];
+            for c in 0..=max_col {
+                let cell = &row[Column(c)];
+                if !is_spacer(cell) {
+                    text.push(cell.c);
+                    cells.push((c as u16, line));
+                }
+            }
+        }
+        let idx = cells.iter().position(|&p| p == at_cell)?;
+        let (a, b) = crate::links::find_urls(&text)
+            .into_iter()
+            .find(|&(a, b)| (a..=b).contains(&idx))?;
+        Some(Link {
+            uri: text[a..=b].iter().collect(),
+            start: cells[a],
+            end: cells[b],
+        })
     }
 
     fn scroll_display(&mut self, delta: i32) {

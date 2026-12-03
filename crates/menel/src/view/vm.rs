@@ -76,6 +76,9 @@ pub struct SessionRow {
     pub visible: bool,
     /// Open attention items for this session.
     pub attention: u32,
+    /// The program rang the bell while the session did not have the focus; cleared when it
+    /// gets the focus.
+    pub bell: bool,
 }
 
 /// One open attention item.
@@ -112,7 +115,12 @@ pub struct PaneView {
     pub note: String,
     /// The pane has keyboard focus.
     pub focused: bool,
+    /// Draw the bell flash: the program rang the bell less than [`BELL_FLASH`] ago.
+    pub flash: bool,
 }
+
+/// How long a pane shows the bell flash.
+pub const BELL_FLASH: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// One line of the resources panel.
 #[derive(Debug, Clone, PartialEq)]

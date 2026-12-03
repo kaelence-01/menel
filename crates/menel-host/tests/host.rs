@@ -512,6 +512,31 @@ fn rename_broadcasts_and_updates_the_list() {
 }
 
 #[test]
+fn bell_reaches_attached_and_unattached_clients() {
+    let host = Host::start("bell");
+    let mut a = host.client("a");
+    let b = host.client("b");
+    let info = a.spawn_shell("bell");
+    a.send(ClientMsg::Attach {
+        session: info.id,
+        from_seq: None,
+    });
+    // cmd.exe echoes a raw BEL typed into it; sh needs printf to emit one.
+    let ring = if is_windows() {
+        "echo \u{7}\r"
+    } else {
+        "printf '\\a'\r"
+    };
+    a.input(info.id, ring);
+    for c in [&a, &b] {
+        c.expect(|m| match m {
+            HostMsg::Bell { session } if *session == info.id => Some(()),
+            _ => None,
+        });
+    }
+}
+
+#[test]
 fn rename_refusals_answer_errors() {
     let host = Host::start("rename-bad");
     let mut a = host.client("a");

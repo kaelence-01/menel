@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use menel_core::{AlacrittyEngine, EngineEvent, Modes, Rgb, TerminalEngine, Theme};
+use menel_core::{AlacrittyEngine, EngineEvent, Link, Modes, Rgb, TerminalEngine, Theme};
 use menel_ipc::msg::{
     AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, ClientMsg, HostMsg, MetricsScope,
     SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size, check_session_name,
@@ -18,10 +18,12 @@ use menel_ipc::msg::{
 use menel_render::GridSnapshot;
 
 use crate::input::{Key, Mods};
+use crate::links;
 use crate::search::{self, Search, SearchOutcome};
 use crate::selection::{self, Selection};
 use crate::view::vm::{
-    AttentionRow, Dot, HostStatus, LayoutMode, PaneView, ResourceRow, SessionRow, ViewModel,
+    AttentionRow, BELL_FLASH, Dot, HostStatus, LayoutMode, PaneView, ResourceRow, SessionRow,
+    ViewModel,
 };
 
 /// How long a banner stays on the status line.
@@ -53,28 +55,26 @@ struct WorkspaceInfo {
 
 /// One session as the UI knows it.
 pub struct Sess {
-    /// Identity and state from the host.
     pub info: SessionInfo,
-    /// Local copy of the screen; present only while the session is visible and synchronised.
     pub engine: Option<AlacrittyEngine>,
-    /// Last output sequence number fed to the engine.
     pub last_seq: Option<u64>,
-    /// `Attach` was sent and no `Detach` since.
     pub attached: bool,
-    /// Terminal size last requested by the layout (or the host's, before any layout).
     pub size: Size,
     /// Size the layout asked for, if any.
     desired: Option<Size>,
-    /// Window title set by the program.
     pub title: Option<String>,
-    /// CPU usage, percent of one core.
     pub cpu_pct: Option<f32>,
-    /// Resident memory.
     pub rss: Option<u64>,
     /// Previous CPU sample: accumulated milliseconds and when it arrived.
     last_cpu: Option<(u64, Instant)>,
     /// Last grid built from the engine; rebuilt only when the engine reports changes.
     cache: Option<Arc<GridSnapshot>>,
+    /// The program rang the bell while the session was not focused; cleared on focus.
+    bell: bool,
+    /// End of the bell flash, while the session is shown.
+    flash_until: Option<Instant>,
+    /// OSC 52 copies from live output, not yet taken by the app.
+    clipboard: Vec<String>,
 }
 
 impl Sess {
@@ -92,6 +92,9 @@ impl Sess {
             rss: None,
             last_cpu: None,
             cache: None,
+            bell: false,
+            flash_until: None,
+            clipboard: Vec::new(),
         }
     }
 
@@ -137,6 +140,8 @@ pub struct State {
     search: Option<Search>,
     /// Output reached the searched session since the matches were computed.
     search_stale: bool,
+    /// Link under the pointer, painted on its pane.
+    hover_link: Option<(SessionId, Link)>,
 }
 
 impl Default for State {
@@ -305,6 +310,7 @@ impl State {
             attention_scroll: 0,
             search: None,
             search_stale: false,
+            hover_link: None,
         }
     }
 
@@ -376,7 +382,7 @@ impl State {
                 if let Some(s) = self.sessions.get_mut(&session).filter(|s| s.attached) {
                     let mut engine = AlacrittyEngine::new(size.cols, size.rows);
                     engine.feed(&vt);
-                    Self::drain_events(s, &mut engine);
+                    Self::drain_events(s, &mut engine, false);
                     s.size = size;
                     if let Some(d) = s.desired.filter(|d| *d != size) {
                         engine.resize(d.cols, d.rows);
@@ -385,6 +391,7 @@ impl State {
                     s.engine = Some(engine);
                     s.last_seq = Some(seq);
                     s.cache = None;
+                    Self::clear_hover(&mut self.hover_link, session);
                     if self.selection.is_some_and(|sel| sel.session == session) {
                         self.selection = None;
                     }
@@ -404,6 +411,7 @@ impl State {
                         Some(p) if seq <= p => {}
                         Some(p) if seq != p + 1 => {
                             s.drop_engine();
+                            Self::clear_hover(&mut self.hover_link, session);
                             out.push(ClientMsg::Attach {
                                 session,
                                 from_seq: None,
@@ -412,9 +420,10 @@ impl State {
                         Some(_) => {
                             if let Some(mut engine) = s.engine.take() {
                                 engine.feed(&bytes);
-                                Self::drain_events(s, &mut engine);
+                                Self::drain_events(s, &mut engine, true);
                                 s.engine = Some(engine);
                                 s.last_seq = Some(seq);
+                                Self::clear_hover(&mut self.hover_link, session);
                                 self.search_stale |=
                                     self.search.as_ref().is_some_and(|q| q.session() == session);
                                 // Simplification: new output invalidates a selection made on the
@@ -474,19 +483,80 @@ impl State {
                 self.attention.remove(&id);
             }
             HostMsg::Error { message, .. } => self.set_banner(message, at),
+            HostMsg::Bell { session } => {
+                let shown = self.visible().contains(&session);
+                let unfocused = self.focused != Some(session);
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    if shown {
+                        s.flash_until = Some(at + BELL_FLASH);
+                    }
+                    if unfocused {
+                        s.bell = true;
+                    }
+                }
+            }
         }
         self.close_search_if_orphaned();
         out
     }
 
-    /// Keeps the window title; drops the other engine events (the host answers queries).
-    fn drain_events(s: &mut Sess, engine: &mut AlacrittyEngine) {
+    /// Keeps the window title and, when `keep_copies`, the OSC 52 copies; drops the other engine
+    /// events (the host answers queries).
+    fn drain_events(s: &mut Sess, engine: &mut AlacrittyEngine, keep_copies: bool) {
         for ev in engine.drain_events() {
             match ev {
                 EngineEvent::Title(t) => s.title = Some(t),
                 EngineEvent::ResetTitle => s.title = None,
                 EngineEvent::Bell | EngineEvent::Reply(_) => {}
+                EngineEvent::ClipboardStore(text) => {
+                    if keep_copies {
+                        s.clipboard.push(text);
+                    }
+                }
             }
+        }
+    }
+
+    /// Takes the OSC 52 copies received since the last call, oldest first, with their session.
+    /// Copies found while redrawing a `Snapshot` are not kept: they were made before.
+    pub fn take_clipboard(&mut self) -> Vec<(SessionId, String)> {
+        let mut out = Vec::new();
+        for (id, s) in &mut self.sessions {
+            out.extend(s.clipboard.drain(..).map(|t| (*id, t)));
+        }
+        out
+    }
+
+    /// The link under cell `(col, row)` of the shown rows of `session`'s pane, if its engine is
+    /// there (absolute line = `row - display_offset`).
+    pub fn link_at(&self, session: SessionId, col: u16, row: u16) -> Option<Link> {
+        let s = self.sessions.get(&session)?;
+        let engine = s.engine.as_ref()?;
+        let line = i64::from(row) - Self::display_offset(s) as i64;
+        engine.link_at((col, line))
+    }
+
+    /// Sets the link drawn under the pointer (`None` clears it). Returns whether it changed, so
+    /// the app redraws only then. A hovered link is painted on its pane with [`links::paint`]
+    /// and dropped when its session gets output, scrolls, or loses its engine.
+    pub fn set_hover_link(&mut self, link: Option<(SessionId, Link)>) -> bool {
+        let changed = self.hover_link != link;
+        self.hover_link = link;
+        changed
+    }
+
+    pub fn has_hover_link(&self) -> bool {
+        self.hover_link.is_some()
+    }
+
+    fn drop_hover_of(&mut self, session: SessionId) {
+        Self::clear_hover(&mut self.hover_link, session);
+    }
+
+    /// Field form of [`State::drop_hover_of`], for callers that hold a borrow of a session.
+    fn clear_hover(hover: &mut Option<(SessionId, Link)>, session: SessionId) {
+        if hover.as_ref().is_some_and(|(id, _)| *id == session) {
+            *hover = None;
         }
     }
 
@@ -495,6 +565,7 @@ impl State {
             return;
         }
         self.forgotten.push(id.0);
+        self.drop_hover_of(id);
         self.agents.retain(|_, a| a.session != id);
         self.attention.retain(|_, i| i.session != id);
         if self.focused == Some(id) {
@@ -582,9 +653,17 @@ impl State {
             if s.attached && !visible.contains(id) {
                 s.attached = false;
                 s.drop_engine();
+                s.flash_until = None;
                 self.forgotten.push(id.0);
                 out.push(ClientMsg::Detach { session: *id });
             }
+        }
+        if self
+            .hover_link
+            .as_ref()
+            .is_some_and(|(id, _)| !visible.contains(id))
+        {
+            self.hover_link = None;
         }
         out
     }
@@ -1043,6 +1122,7 @@ impl State {
 
     /// Scrolls a session's local view: positive = up into the scrollback.
     pub fn scroll_session(&mut self, id: SessionId, delta: i32) {
+        self.drop_hover_of(id);
         if let Some(e) = self.sessions.get_mut(&id).and_then(|s| s.engine.as_mut()) {
             e.scroll_display(delta);
         }
@@ -1058,6 +1138,9 @@ impl State {
 
     /// Scrolls the focused session's local view: positive = up into the scrollback.
     pub fn scroll_focused(&mut self, delta: i32) {
+        if let Some(id) = self.focused {
+            self.drop_hover_of(id);
+        }
         if let Some(e) = self.focused_engine() {
             e.scroll_display(delta);
         }
@@ -1065,6 +1148,9 @@ impl State {
 
     /// Returns the focused session's view to the live screen.
     pub fn scroll_focused_to_bottom(&mut self) {
+        if let Some(id) = self.focused {
+            self.drop_hover_of(id);
+        }
         if let Some(e) = self.focused_engine() {
             e.scroll_to_bottom();
         }
@@ -1129,6 +1215,9 @@ impl State {
             self.run_search(true);
         }
         let focused = self.focused;
+        if let Some(s) = focused.and_then(|f| self.sessions.get_mut(&f)) {
+            s.bell = false;
+        }
         let visible = self.visible();
 
         let sessions = self
@@ -1154,6 +1243,7 @@ impl State {
                         .values()
                         .filter(|i| i.session == s.info.id)
                         .count() as u32,
+                    bell: s.bell,
                 }
             })
             .collect();
@@ -1201,6 +1291,18 @@ impl State {
                     }
                     (g, _) => g,
                 };
+                let grid = match (grid, self.hover_link.as_ref()) {
+                    (Some(g), Some((hid, link))) if *hid == id => {
+                        let mut painted = (*g).clone();
+                        links::paint(link, &mut painted);
+                        Some(Arc::new(painted))
+                    }
+                    (g, _) => g,
+                };
+                let flash = self
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|s| s.flash_until.is_some_and(|t| t > now));
                 PaneView {
                     session: id,
                     title,
@@ -1209,6 +1311,7 @@ impl State {
                     grid,
                     note,
                     focused: focused == Some(id),
+                    flash,
                 }
             })
             .collect();
@@ -1275,9 +1378,20 @@ impl State {
         }
     }
 
+    /// The earliest end of a bell flash still on screen at `now`, so the app wakes up then to
+    /// draw the frame without it.
+    pub fn flash_deadline(&self, now: Instant) -> Option<Instant> {
+        self.sessions
+            .values()
+            .filter_map(|s| s.flash_until)
+            .filter(|t| *t > now)
+            .min()
+    }
+
     /// Whether something on screen changes with time alone (banner, attention ages).
     pub fn needs_tick(&self, now: Instant) -> bool {
         !self.attention.is_empty()
+            || self.flash_deadline(now).is_some()
             || self
                 .banner
                 .as_ref()
@@ -2189,5 +2303,188 @@ mod tests {
         st.search_insert("needle");
         assert_eq!(counter(&mut st), "1/1");
         assert!(st.session_display_offset(sid(1)) > 0);
+    }
+
+    fn attached(n: u64) -> State {
+        let mut st = with_sessions(n);
+        st.sync_attachments();
+        st
+    }
+
+    fn rings(st: &mut State, id: u64, at: Instant) {
+        st.apply_at(HostMsg::Bell { session: sid(id) }, at);
+    }
+
+    #[test]
+    fn bell_on_the_visible_focused_session_flashes_without_a_mark() {
+        let mut st = attached(2);
+        let at = Instant::now();
+        rings(&mut st, 1, at);
+        let vm = st.view_model(at);
+        assert!(vm.panes[0].flash);
+        assert!(vm.sessions.iter().all(|s| !s.bell));
+    }
+
+    #[test]
+    fn bell_on_a_background_session_marks_without_a_flash() {
+        let mut st = attached(2);
+        let at = Instant::now();
+        rings(&mut st, 2, at);
+        let vm = st.view_model(at);
+        assert!(vm.panes.iter().all(|p| !p.flash));
+        assert!(!vm.sessions[0].bell);
+        assert!(vm.sessions[1].bell);
+        assert_eq!(st.flash_deadline(at), None);
+        // Focusing it clears the mark, whatever gave it the focus.
+        st.focus(sid(2));
+        let vm = st.view_model(at);
+        assert!(vm.sessions.iter().all(|s| !s.bell));
+        assert!(!st.sessions[&sid(2)].bell);
+    }
+
+    #[test]
+    fn bell_on_a_visible_unfocused_pane_flashes_and_marks() {
+        let mut st = attached(2);
+        st.layout = LayoutMode::Grid;
+        let at = Instant::now();
+        rings(&mut st, 2, at);
+        let vm = st.view_model(at);
+        assert!(vm.panes[1].flash);
+        assert!(vm.sessions[1].bell);
+    }
+
+    #[test]
+    fn bell_of_an_unknown_session_is_ignored() {
+        let mut st = attached(1);
+        let at = Instant::now();
+        rings(&mut st, 9, at);
+        assert!(!st.needs_tick(at));
+    }
+
+    #[test]
+    fn flash_ends_after_bell_flash_and_keeps_the_tick_alive_until_then() {
+        let mut st = attached(1);
+        let at = Instant::now();
+        assert!(!st.needs_tick(at));
+        rings(&mut st, 1, at);
+        let before = at + BELL_FLASH - Duration::from_millis(1);
+        assert!(st.needs_tick(before));
+        assert!(st.view_model(before).panes[0].flash);
+        let end = at + BELL_FLASH;
+        assert!(!st.needs_tick(end));
+        assert!(!st.view_model(end).panes[0].flash);
+    }
+
+    #[test]
+    fn flash_deadline_is_the_earliest_flash_still_on_screen() {
+        let mut st = attached(2);
+        st.layout = LayoutMode::Grid;
+        let at = Instant::now();
+        assert_eq!(st.flash_deadline(at), None);
+        rings(&mut st, 2, at + Duration::from_millis(50));
+        rings(&mut st, 1, at);
+        assert_eq!(st.flash_deadline(at), Some(at + BELL_FLASH));
+        let later = at + BELL_FLASH;
+        assert_eq!(
+            st.flash_deadline(later),
+            Some(at + Duration::from_millis(50) + BELL_FLASH)
+        );
+        assert_eq!(st.flash_deadline(at + Duration::from_secs(1)), None);
+    }
+
+    const OSC52: &str = "\x1b]52;c;aG9sYQ==\x07";
+
+    #[test]
+    fn osc52_in_output_is_taken_once() {
+        let mut st = attached(1);
+        st.apply(snapshot(1, 1, "x"));
+        st.apply(output(1, 2, OSC52));
+        assert_eq!(st.take_clipboard(), vec![(sid(1), "hola".to_string())]);
+        assert!(st.take_clipboard().is_empty());
+    }
+
+    #[test]
+    fn osc52_inside_a_snapshot_is_not_kept() {
+        let mut st = attached(1);
+        st.apply(snapshot(1, 1, OSC52));
+        assert!(st.take_clipboard().is_empty());
+    }
+
+    const URL: &str = "https://example.com";
+
+    fn link_state() -> State {
+        let mut st = attached(1);
+        // The URL is on absolute line 0; the newlines leave it on row 0.
+        st.apply(snapshot(1, 1, &format!("{URL}\r\n\r\n\r\n")));
+        st
+    }
+
+    #[test]
+    fn link_at_honours_the_display_offset() {
+        let mut st = attached(1);
+        // 30 line feeds on a 24-row screen push the URL 7 lines into the scrollback (line -7).
+        st.apply(snapshot(1, 1, &format!("{URL}{}", "\n".repeat(30))));
+        assert!(st.link_at(sid(1), 3, 0).is_none());
+        st.scroll_session(sid(1), 7);
+        assert_eq!(st.session_display_offset(sid(1)), 7);
+        assert_eq!(st.link_at(sid(1), 3, 0).map(|l| l.uri), Some(URL.into()));
+        assert_eq!(st.link_at(sid(1), 3, 1), None);
+        assert_eq!(st.link_at(sid(1), 3, 7), None);
+    }
+
+    #[test]
+    fn link_at_without_an_engine_is_none() {
+        let st = attached(1);
+        assert!(st.link_at(sid(1), 0, 0).is_none());
+        assert!(st.link_at(sid(7), 0, 0).is_none());
+    }
+
+    fn a_link() -> Link {
+        Link {
+            uri: URL.into(),
+            start: (0, 0),
+            end: (18, 0),
+        }
+    }
+
+    #[test]
+    fn set_hover_link_reports_changes_and_paints_the_link() {
+        let mut st = link_state();
+        assert!(!st.set_hover_link(None));
+        assert!(st.set_hover_link(Some((sid(1), a_link()))));
+        assert!(!st.set_hover_link(Some((sid(1), a_link()))));
+        let vm = st.view_model(Instant::now());
+        let grid = vm.panes[0].grid.as_ref().expect("grid");
+        assert_eq!(grid.cells[0].fg, links::LINK_FG);
+        assert!(grid.cells[0].flags.has(menel_core::CellFlags::UNDERLINE));
+        assert!(st.set_hover_link(None));
+    }
+
+    #[test]
+    fn hovered_link_is_dropped_by_output_and_by_scrolling() {
+        let mut st = link_state();
+        st.set_hover_link(Some((sid(1), a_link())));
+        st.apply(output(1, 2, "x"));
+        assert!(st.hover_link.is_none());
+
+        st.set_hover_link(Some((sid(1), a_link())));
+        st.scroll_focused(1);
+        assert!(st.hover_link.is_none());
+
+        st.set_hover_link(Some((sid(1), a_link())));
+        st.scroll_session(sid(1), 1);
+        assert!(st.hover_link.is_none());
+
+        st.set_hover_link(Some((sid(1), a_link())));
+        st.scroll_focused_to_bottom();
+        assert!(st.hover_link.is_none());
+    }
+
+    #[test]
+    fn hovered_link_is_dropped_when_its_session_goes() {
+        let mut st = link_state();
+        st.set_hover_link(Some((sid(1), a_link())));
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        assert!(st.hover_link.is_none());
     }
 }

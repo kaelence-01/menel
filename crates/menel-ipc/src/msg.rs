@@ -381,7 +381,14 @@ pub enum HostMsg {
     },
     /// A session got a new name (`Rename`).
     SessionRenamed { session: SessionId, name: String },
+    /// The program of a session rang the bell (BEL), whether or not the session is attached.
+    /// At most one per session every [`BELL_MIN_INTERVAL_MS`]; the bells in between are dropped.
+    /// Appended last to keep the wire encoding of the earlier variants.
+    Bell { session: SessionId },
 }
+
+/// Shortest time between two [`HostMsg::Bell`] of the same session, in milliseconds.
+pub const BELL_MIN_INTERVAL_MS: u64 = 1_000;
 
 /// Longest session name accepted by `Rename`, in characters.
 pub const MAX_SESSION_NAME: usize = 64;
@@ -592,6 +599,21 @@ mod tests {
             bytes[0], 14,
             "SessionRemoved must stay appended after Error"
         );
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+    }
+
+    #[test]
+    fn bell_round_trips_and_is_appended_after_session_renamed() {
+        let rename = HostMsg::SessionRenamed {
+            session: SessionId(3),
+            name: "x".into(),
+        };
+        let m = HostMsg::Bell {
+            session: SessionId(3),
+        };
+        let idx = |m: &HostMsg| postcard::to_stdvec(m).unwrap()[0];
+        assert_eq!(idx(&m), idx(&rename) + 1);
+        let bytes = postcard::to_stdvec(&m).unwrap();
         assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
     }
 }

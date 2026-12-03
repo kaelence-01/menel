@@ -23,6 +23,8 @@ pub enum Action {
     ReloadConfig,
     /// Rename the focused session to `name`, trimmed (the app checks it).
     Rename { name: String },
+    /// Paste `text` into the focused session; the user already confirmed it.
+    Paste { text: String },
 }
 
 /// Result of a key press or click while the palette is open.
@@ -149,6 +151,7 @@ enum Mode {
     Commands,
     Folder { shell: String },
     Rename,
+    ConfirmPaste { text: String, lines: usize },
 }
 
 /// Open palette state.
@@ -172,6 +175,18 @@ impl Palette {
         }
     }
 
+    /// The palette opened on a paste confirmation for `text` (`lines` lines), with two items:
+    /// `"Paste <lines> lines"` (selected) and `"Cancel"`. Enter or a click on the first runs
+    /// `Action::Paste`; on `"Cancel"`, or Esc, it closes. Typing does nothing.
+    pub fn confirm_paste(text: String, lines: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            query: String::new(),
+            selected: 0,
+            mode: Mode::ConfirmPaste { text, lines },
+        }
+    }
+
     pub fn new(entries: Vec<Entry>) -> Self {
         Self {
             entries,
@@ -192,7 +207,7 @@ impl Palette {
                     self.back_to_commands();
                     Outcome::Stay
                 }
-                Mode::Commands | Mode::Rename => Outcome::Close,
+                Mode::Commands | Mode::Rename | Mode::ConfirmPaste { .. } => Outcome::Close,
             },
             Key::Enter => match &self.mode {
                 Mode::Commands => self.choose(self.selected_index()),
@@ -205,6 +220,7 @@ impl Palette {
                         name: name.to_owned(),
                     })
                 }
+                Mode::ConfirmPaste { .. } => self.choose_paste(self.selected),
                 Mode::Folder { shell } => {
                     let cwd = self.query.trim();
                     if cwd.is_empty() {
@@ -219,6 +235,9 @@ impl Palette {
             },
             Key::Up => self.step(false),
             Key::Down => self.step(true),
+            Key::Backspace | Key::Char(_) if matches!(self.mode, Mode::ConfirmPaste { .. }) => {
+                Outcome::Stay
+            }
             Key::Backspace => {
                 self.query.pop();
                 self.selected = 0;
@@ -235,16 +254,20 @@ impl Palette {
 
     /// Appends committed text (IME, paste) to the query.
     pub fn insert_text(&mut self, text: &str) {
+        if matches!(self.mode, Mode::ConfirmPaste { .. }) {
+            return;
+        }
         self.query.extend(text.chars().filter(|c| !c.is_control()));
         self.selected = 0;
     }
 
     /// A click on item `index` of the last [`Palette::view`].
     pub fn click(&mut self, index: usize) -> Outcome {
-        if !matches!(self.mode, Mode::Commands) {
-            return Outcome::Stay;
+        match self.mode {
+            Mode::Commands => self.choose(Some(index)),
+            Mode::ConfirmPaste { .. } => self.choose_paste(index),
+            Mode::Folder { .. } | Mode::Rename => Outcome::Stay,
         }
-        self.choose(Some(index))
     }
 
     pub fn view(&self) -> PaletteView {
@@ -273,6 +296,26 @@ impl Palette {
                 placeholder: "Type a new name · Enter renames · Esc cancels".to_owned(),
                 items: Vec::new(),
                 selected: None,
+            },
+            Mode::ConfirmPaste { lines, .. } => PaletteView {
+                prompt: "Paste".to_owned(),
+                query: String::new(),
+                placeholder: "The shell runs each line · Enter pastes · Esc cancels".to_owned(),
+                items: vec![
+                    PaletteItem {
+                        label: if lines == 1 {
+                            "Paste 1 line".to_owned()
+                        } else {
+                            format!("Paste {lines} lines")
+                        },
+                        hint: "Enter".to_owned(),
+                    },
+                    PaletteItem {
+                        label: "Cancel".to_owned(),
+                        hint: "Esc".to_owned(),
+                    },
+                ],
+                selected: Some(self.selected.min(1)),
             },
             Mode::Folder { .. } => PaletteView {
                 prompt: "Folder".to_owned(),
@@ -311,6 +354,10 @@ impl Palette {
     }
 
     fn step(&mut self, down: bool) -> Outcome {
+        if matches!(self.mode, Mode::ConfirmPaste { .. }) {
+            self.selected = 1 - self.selected.min(1);
+            return Outcome::Stay;
+        }
         if let (Mode::Commands, Some(current)) = (&self.mode, self.selected_index()) {
             let len = self.matching().len();
             self.selected = if down {
@@ -320,6 +367,16 @@ impl Palette {
             };
         }
         Outcome::Stay
+    }
+
+    /// Item 0 pastes, any other closes.
+    fn choose_paste(&self, index: usize) -> Outcome {
+        match &self.mode {
+            Mode::ConfirmPaste { text, .. } if index == 0 => {
+                Outcome::Run(Action::Paste { text: text.clone() })
+            }
+            _ => Outcome::Close,
+        }
     }
 
     /// Chooses the item at `position` of the current matches.
@@ -602,6 +659,88 @@ mod tests {
         let ctrl = Mods { ctrl: true, ..NONE };
         assert_eq!(p.key(&Key::Char("x".into()), ctrl), Outcome::Stay);
         assert_eq!(p.view().query, "");
+    }
+
+    fn paste_palette(lines: usize) -> Palette {
+        Palette::confirm_paste("a\nb\n".to_owned(), lines)
+    }
+
+    fn pasted() -> Outcome {
+        Outcome::Run(Action::Paste {
+            text: "a\nb\n".into(),
+        })
+    }
+
+    #[test]
+    fn confirm_paste_view() {
+        let v = paste_palette(3).view();
+        assert_eq!((v.prompt.as_str(), v.query.as_str()), ("Paste", ""));
+        assert_eq!(
+            v.placeholder,
+            "The shell runs each line · Enter pastes · Esc cancels"
+        );
+        let items: Vec<(&str, &str)> = v
+            .items
+            .iter()
+            .map(|i| (i.label.as_str(), i.hint.as_str()))
+            .collect();
+        assert_eq!(items, [("Paste 3 lines", "Enter"), ("Cancel", "Esc")]);
+        assert_eq!(v.selected, Some(0));
+        assert_eq!(paste_palette(1).view().items[0].label, "Paste 1 line");
+    }
+
+    #[test]
+    fn confirm_paste_enter_and_escape() {
+        assert_eq!(paste_palette(2).key(&Key::Enter, NONE), pasted());
+        assert_eq!(paste_palette(2).key(&Key::Escape, NONE), Outcome::Close);
+        let mut p = paste_palette(2);
+        assert_eq!(p.key(&Key::Down, NONE), Outcome::Stay);
+        assert_eq!(p.view().selected, Some(1));
+        assert_eq!(p.key(&Key::Enter, NONE), Outcome::Close);
+    }
+
+    #[test]
+    fn confirm_paste_selection_wraps() {
+        let mut p = paste_palette(2);
+        p.key(&Key::Up, NONE);
+        assert_eq!(p.view().selected, Some(1));
+        p.key(&Key::Up, NONE);
+        assert_eq!(p.view().selected, Some(0));
+        p.key(&Key::Down, NONE);
+        p.key(&Key::Down, NONE);
+        assert_eq!(p.view().selected, Some(0));
+        assert_eq!(p.key(&Key::Enter, NONE), pasted());
+    }
+
+    #[test]
+    fn confirm_paste_ignores_typing() {
+        let mut p = paste_palette(2);
+        assert_eq!(p.key(&Key::Char("x".into()), NONE), Outcome::Stay);
+        assert_eq!(p.key(&Key::Backspace, NONE), Outcome::Stay);
+        p.insert_text("abc");
+        let v = p.view();
+        assert_eq!(v.query, "");
+        assert_eq!((v.items.len(), v.selected), (2, Some(0)));
+        assert_eq!(p.key(&Key::Enter, NONE), pasted());
+    }
+
+    #[test]
+    fn confirm_paste_clicks() {
+        assert_eq!(paste_palette(2).click(0), pasted());
+        assert_eq!(paste_palette(2).click(1), Outcome::Close);
+    }
+
+    #[test]
+    fn confirm_paste_palette_shortcut_closes() {
+        let mods = Mods {
+            ctrl: true,
+            alt: false,
+            shift: true,
+        };
+        assert_eq!(
+            paste_palette(2).key(&Key::Char("P".into()), mods),
+            Outcome::Close
+        );
     }
 
     #[test]
