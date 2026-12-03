@@ -1,7 +1,7 @@
 //! [`Renderer`] (window surface) and [`OffscreenRenderer`] (texture) over the shared engine.
 
 use crate::engine::Engine;
-use crate::types::{FontRole, Frame, RenderError};
+use crate::types::{FontRole, FontWeight, Frame, RenderError};
 
 fn instance() -> wgpu::Instance {
     wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -96,9 +96,16 @@ impl Renderer {
         self.engine.cell_size(font_size)
     }
 
-    /// Width in pixels of `text` on one line.
-    pub fn measure(&mut self, text: &str, size: f32, role: FontRole, bold: bool) -> f32 {
-        self.engine.measure(text, size, role, bold)
+    /// Width in pixels of `text` on one line, `tracking` included (see [`crate::TextRun`]).
+    pub fn measure(
+        &mut self,
+        text: &str,
+        size: f32,
+        role: FontRole,
+        weight: FontWeight,
+        tracking: f32,
+    ) -> f32 {
+        self.engine.measure(text, size, role, weight, tracking)
     }
 
     /// Sets the monospace family by name (ASCII case-insensitive); `None` restores the built-in
@@ -195,9 +202,16 @@ impl OffscreenRenderer {
         self.engine.cell_size(font_size)
     }
 
-    /// Width in pixels of `text` on one line.
-    pub fn measure(&mut self, text: &str, size: f32, role: FontRole, bold: bool) -> f32 {
-        self.engine.measure(text, size, role, bold)
+    /// Width in pixels of `text` on one line, `tracking` included (see [`crate::TextRun`]).
+    pub fn measure(
+        &mut self,
+        text: &str,
+        size: f32,
+        role: FontRole,
+        weight: FontWeight,
+        tracking: f32,
+    ) -> f32 {
+        self.engine.measure(text, size, role, weight, tracking)
     }
 
     /// Draws a frame and returns `width * height * 4` RGBA bytes, rows without padding.

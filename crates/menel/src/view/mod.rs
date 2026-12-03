@@ -11,12 +11,15 @@ mod right;
 mod search;
 mod sidebar;
 pub mod theme;
+mod ui;
 pub mod vm;
 
 #[cfg(test)]
+mod lint;
+#[cfg(test)]
 mod tests;
 
-use menel_render::{FontRole, Frame, Rect};
+use menel_render::{FontRole, FontWeight, Frame, Rect};
 
 use canvas::{Canvas, Style, rect};
 use theme::{CYAN, DONE, FAILED, NEBULA, NEBULA_2, SILVER, STAR, VOID, WAITING};
@@ -76,7 +79,7 @@ pub fn build(
     width: f32,
     height: f32,
     cfg: &ViewConfig,
-    measure: &mut dyn FnMut(&str, f32, FontRole, bool) -> f32,
+    measure: &mut dyn FnMut(&str, f32, FontRole, FontWeight, f32) -> f32,
 ) -> (Frame, Vec<HitRegion>) {
     let reg = geometry::regions(width, height, vm.show_right_panel, cfg);
     let mut c = Canvas::new(cfg.scale, VOID, measure);
@@ -124,6 +127,18 @@ pub fn build(
         palette::draw(&mut c, p, width, height);
     }
     (c.frame, c.hits)
+}
+
+/// The component catalogue of the design system on a VOID background, for the UI gallery.
+pub fn build_catalogue(
+    width: f32,
+    height: f32,
+    scale: f32,
+    measure: &mut dyn FnMut(&str, f32, FontRole, FontWeight, f32) -> f32,
+) -> Frame {
+    let mut c = Canvas::new(scale, VOID, measure);
+    ui::catalogue(&mut c, rect(0.0, 0.0, width, height));
+    c.frame
 }
 
 fn header(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {

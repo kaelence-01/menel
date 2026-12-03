@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use crate::types::RectPrim;
+use crate::types::{RectPrim, Rgba};
 
 const SHADER: &str = r#"
 struct Screen {
@@ -20,6 +20,8 @@ struct Instance {
     @location(1) size: vec2<f32>,
     @location(2) color: vec4<f32>,
     @location(3) radius: f32,
+    @location(4) border_color: vec4<f32>,
+    @location(5) border_width: f32,
 }
 
 struct VsOut {
@@ -28,6 +30,8 @@ struct VsOut {
     @location(1) size: vec2<f32>,
     @location(2) color: vec4<f32>,
     @location(3) radius: f32,
+    @location(4) border_color: vec4<f32>,
+    @location(5) border_width: f32,
 }
 
 @vertex
@@ -41,6 +45,8 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
     out.size = inst.size;
     out.color = inst.color;
     out.radius = inst.radius;
+    out.border_color = inst.border_color;
+    out.border_width = inst.border_width;
     return out;
 }
 
@@ -53,17 +59,29 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var alpha = in.color.a;
-    if in.radius > 0.0 {
+    var band = 0.0;
+    if in.radius > 0.0 || in.border_width > 0.0 {
         let half = in.size * 0.5;
         let q = abs(in.local - half) - (half - vec2<f32>(in.radius));
         let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - in.radius;
-        alpha = alpha * clamp(0.5 - d, 0.0, 1.0);
+        let cover = clamp(0.5 - d, 0.0, 1.0);
+        alpha = alpha * cover;
+        // The band is the part of the shape within border_width of its edge.
+        band = in.border_color.a * cover * clamp(d + in.border_width + 0.5, 0.0, 1.0);
     }
     var rgb = in.color.rgb;
+    var border_rgb = in.border_color.rgb;
     if screen.srgb > 0.5 {
         rgb = srgb_to_linear(rgb);
+        border_rgb = srgb_to_linear(border_rgb);
     }
-    return vec4<f32>(rgb, alpha);
+    if band <= 0.0 {
+        return vec4<f32>(rgb, alpha);
+    }
+    // Border over fill, in straight alpha.
+    let out_a = band + alpha * (1.0 - band);
+    let out_rgb = (border_rgb * band + rgb * alpha * (1.0 - band)) / out_a;
+    return vec4<f32>(out_rgb, out_a);
 }
 "#;
 
@@ -75,20 +93,39 @@ pub(crate) struct RectInstance {
     size: [f32; 2],
     color: [u8; 4],
     radius: f32,
+    border_color: [u8; 4],
+    /// 0 when there is no visible border.
+    border_width: f32,
 }
 
 impl RectInstance {
-    /// Converts a primitive; `None` when it would draw nothing.
+    /// Converts a primitive; `None` when it would draw nothing (a transparent fill with a
+    /// visible border still draws).
     pub(crate) fn from_prim(p: &RectPrim) -> Option<Self> {
         let r = p.rect;
-        if r.w <= 0.0 || r.h <= 0.0 || p.color.a == 0 {
+        if r.w <= 0.0 || r.h <= 0.0 {
             return None;
         }
+        let border = p
+            .border
+            .filter(|b| b.width > 0.0 && b.color.a > 0)
+            .map(|b| (b.width.min(r.w.min(r.h) / 2.0), b.color));
+        if p.color.a == 0 && border.is_none() {
+            return None;
+        }
+        let (border_width, border_color) = border.unwrap_or((0.0, Rgba::hex(0).with_alpha(0)));
         Some(Self {
             pos: [r.x, r.y],
             size: [r.w, r.h],
             color: [p.color.r, p.color.g, p.color.b, p.color.a],
             radius: p.radius.clamp(0.0, r.w.min(r.h) / 2.0),
+            border_color: [
+                border_color.r,
+                border_color.g,
+                border_color.b,
+                border_color.a,
+            ],
+            border_width,
         })
     }
 }
@@ -145,6 +182,8 @@ impl RectPipeline {
             1 => Float32x2,
             2 => Unorm8x4,
             3 => Float32,
+            4 => Unorm8x4,
+            5 => Float32,
         ];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("menel rects pipeline"),
@@ -234,5 +273,70 @@ impl RectPipeline {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..));
         pass.draw(0..4, range);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Border, Rect};
+
+    fn prim(fill: Rgba, border: Option<Border>) -> RectPrim {
+        RectPrim {
+            rect: Rect {
+                x: 1.0,
+                y: 2.0,
+                w: 40.0,
+                h: 20.0,
+            },
+            color: fill,
+            radius: 4.0,
+            border,
+        }
+    }
+
+    fn border(width: f32, a: u8) -> Option<Border> {
+        Some(Border {
+            width,
+            color: Rgba::hex(0x64C7D8).with_alpha(a),
+        })
+    }
+
+    #[test]
+    fn no_border_keeps_zero_width() {
+        let i = RectInstance::from_prim(&prim(Rgba::hex(0x112233), None)).unwrap();
+        assert_eq!(i.border_width, 0.0);
+        assert_eq!(i.border_color, [0, 0, 0, 0]);
+        assert_eq!(i.color, [0x11, 0x22, 0x33, 255]);
+    }
+
+    #[test]
+    fn visible_border_is_encoded() {
+        let i = RectInstance::from_prim(&prim(Rgba::hex(0x112233), border(2.0, 255))).unwrap();
+        assert_eq!(i.border_width, 2.0);
+        assert_eq!(i.border_color, [0x64, 0xC7, 0xD8, 255]);
+    }
+
+    #[test]
+    fn transparent_fill_with_border_is_kept() {
+        let clear = Rgba::hex(0).with_alpha(0);
+        let i = RectInstance::from_prim(&prim(clear, border(1.0, 200))).unwrap();
+        assert_eq!(i.color[3], 0);
+        assert_eq!(i.border_width, 1.0);
+    }
+
+    #[test]
+    fn invisible_borders_are_dropped() {
+        let clear = Rgba::hex(0).with_alpha(0);
+        assert!(RectInstance::from_prim(&prim(clear, border(1.0, 0))).is_none());
+        assert!(RectInstance::from_prim(&prim(clear, border(0.0, 255))).is_none());
+        let i = RectInstance::from_prim(&prim(Rgba::hex(1), border(0.0, 255))).unwrap();
+        assert_eq!(i.border_width, 0.0);
+    }
+
+    #[test]
+    fn border_width_is_capped_at_half_the_short_side() {
+        let i = RectInstance::from_prim(&prim(Rgba::hex(1), border(50.0, 255))).unwrap();
+        assert_eq!(i.border_width, 10.0);
     }
 }

@@ -1047,8 +1047,8 @@ impl App {
             return;
         };
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
-        let (frame, hits) = view::build(&vm, w, h, &self.cfg, &mut |t, s, r, b| {
-            renderer.measure(t, s, r, b)
+        let (frame, hits) = view::build(&vm, w, h, &self.cfg, &mut |t, s, r, wt, tr| {
+            renderer.measure(t, s, r, wt, tr)
         });
         self.hits = hits;
         if let Err(e) = renderer.render(&frame) {
@@ -1138,10 +1138,14 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title("MENEL")
             .with_inner_size(LogicalSize::new(1440.0, 900.0))
             .with_min_inner_size(LogicalSize::new(900.0, 560.0));
+        match winit::window::Icon::from_rgba(menel_render::icons::app_icon(64), 64, 64) {
+            Ok(icon) => attrs = attrs.with_window_icon(Some(icon)),
+            Err(e) => eprintln!("menel: cannot build the window icon: {e}"),
+        }
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {

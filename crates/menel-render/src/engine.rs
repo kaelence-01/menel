@@ -22,15 +22,17 @@ use std::ops::Range;
 
 use glyphon::{
     Attrs, Buffer, Cache, Color, ColorMode, Family, FamilyOwned, FontSystem, Metrics, Resolution,
-    Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight,
-    Wrap,
+    Shaping, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
 };
 
+use crate::fonts::{self, LINE_HEIGHT};
+use crate::icon_pipeline::IconPipeline;
 use crate::layout::{cursor_fg_override, fit_with_ellipsis, grid_rects, row_hash, text_spans_with};
 use crate::rect_pipeline::{RectInstance, RectPipeline};
-use crate::types::{FontRole, Frame, GridLayer, RenderError, Rgba};
+use crate::types::{FontRole, FontWeight, Frame, GridLayer, RenderError, Rgba};
 use menel_core::grid::Rgb;
 
+// The bundled family leads each list; the system names only matter if a bundled face fails to parse.
 const MONO_PREFERENCE: [&str; 5] = [
     "JetBrains Mono",
     "Cascadia Mono",
@@ -45,19 +47,25 @@ const UI_PREFERENCE: [&str; 5] = [
     "DejaVu Sans",
     "Helvetica Neue",
 ];
+const BRAND_PREFERENCE: [&str; 6] = [
+    "Space Grotesk",
+    "Inter",
+    "Segoe UI",
+    "Ubuntu",
+    "DejaVu Sans",
+    "Helvetica Neue",
+];
 
 /// Cached chrome buffers are dropped all at once past this many entries.
 const CHROME_CACHE_LIMIT: usize = 512;
-
-/// Line height as a multiple of the font size.
-const LINE_HEIGHT: f32 = 1.2;
 
 #[derive(Hash, PartialEq, Eq)]
 struct ChromeKey {
     text: String,
     size: u32,
     role: FontRole,
-    bold: bool,
+    weight: FontWeight,
+    tracking: u32,
     max_width: Option<u32>,
 }
 
@@ -77,6 +85,7 @@ pub(crate) struct Engine {
     format: wgpu::TextureFormat,
     pub(crate) size: (u32, u32),
     rects: RectPipeline,
+    icons: IconPipeline,
     font_system: FontSystem,
     swash: SwashCache,
     viewport: Viewport,
@@ -85,6 +94,7 @@ pub(crate) struct Engine {
     chrome_text: TextRenderer,
     mono: FamilyOwned,
     ui: FamilyOwned,
+    brand: FamilyOwned,
     cell_sizes: HashMap<u32, (f32, f32)>,
     grids: HashMap<u64, GridCache>,
     chrome: HashMap<ChromeKey, Buffer>,
@@ -131,27 +141,13 @@ fn pick_family(
     (family, found)
 }
 
-/// Width of the widest line of `text` shaped with `family`.
-fn shaped_width(
-    fs: &mut FontSystem,
-    family: &FamilyOwned,
-    text: &str,
-    size: f32,
-    bold: bool,
-) -> f32 {
-    let mut buffer = Buffer::new(fs, Metrics::new(size, size * LINE_HEIGHT));
-    buffer.set_wrap(Wrap::None);
-    buffer.set_size(None, None);
-    buffer.set_text(text, &attrs(family, bold, false), Shaping::Advanced, None);
-    buffer.shape_until_scroll(fs, false);
-    buffer.layout_runs().map(|r| r.line_w).fold(0.0, f32::max)
-}
-
-fn attrs(family: &FamilyOwned, bold: bool, italic: bool) -> Attrs<'_> {
-    Attrs::new()
-        .family(family.as_family())
-        .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
-        .style(if italic { Style::Italic } else { Style::Normal })
+fn mono_attrs(family: &FamilyOwned, bold: bool, italic: bool) -> Attrs<'_> {
+    let w = if bold {
+        FontWeight::Bold
+    } else {
+        FontWeight::Regular
+    };
+    fonts::attrs(family, fonts::weight(FontRole::Mono, w), italic, 0.0)
 }
 
 fn build_row_buffer(
@@ -173,11 +169,16 @@ fn build_row_buffer(
         .map(|(text, fg, bold, italic)| {
             (
                 text.as_str(),
-                attrs(mono, *bold, *italic).color(Color::rgb(fg.r, fg.g, fg.b)),
+                mono_attrs(mono, *bold, *italic).color(Color::rgb(fg.r, fg.g, fg.b)),
             )
         })
         .collect();
-    buffer.set_rich_text(rich, &attrs(mono, false, false), Shaping::Advanced, None);
+    buffer.set_rich_text(
+        rich,
+        &mono_attrs(mono, false, false),
+        Shaping::Advanced,
+        None,
+    );
     buffer.shape_until_scroll(fs, false);
     buffer
 }
@@ -231,9 +232,10 @@ impl Engine {
         }))
         .map_err(|e| RenderError::Device(e.to_string()))?;
 
-        let font_system = FontSystem::new();
+        let font_system = fonts::new_font_system();
         let (mono, _) = pick_family(&font_system, None, &MONO_PREFERENCE, Family::Monospace);
         let (ui, _) = pick_family(&font_system, None, &UI_PREFERENCE, Family::SansSerif);
+        let (brand, _) = pick_family(&font_system, None, &BRAND_PREFERENCE, Family::SansSerif);
 
         let cache = Cache::new(&device);
         let viewport = Viewport::new(&device, &cache);
@@ -243,6 +245,7 @@ impl Engine {
         let chrome_text =
             TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
         let rects = RectPipeline::new(&device, format);
+        let icons = IconPipeline::new(&device, format);
 
         Ok(Self {
             device,
@@ -251,6 +254,7 @@ impl Engine {
             format,
             size,
             rects,
+            icons,
             font_system,
             swash: SwashCache::new(),
             viewport,
@@ -259,6 +263,7 @@ impl Engine {
             chrome_text,
             mono,
             ui,
+            brand,
             cell_sizes: HashMap::new(),
             grids: HashMap::new(),
             chrome: HashMap::new(),
@@ -306,7 +311,14 @@ impl Engine {
         if let Some(c) = self.cell_sizes.get(&font_size.to_bits()) {
             return *c;
         }
-        let mut width = shaped_width(&mut self.font_system, &self.mono, "M", font_size, false);
+        let mut width = fonts::shaped_width(
+            &mut self.font_system,
+            &self.mono,
+            "M",
+            font_size,
+            Weight::NORMAL,
+            0.0,
+        );
         if width <= 0.0 {
             // No usable font at all: fall back to a typical monospace advance.
             width = font_size * 0.6;
@@ -316,12 +328,27 @@ impl Engine {
         cell
     }
 
-    pub(crate) fn measure(&mut self, text: &str, size: f32, role: FontRole, bold: bool) -> f32 {
+    pub(crate) fn measure(
+        &mut self,
+        text: &str,
+        size: f32,
+        role: FontRole,
+        weight: FontWeight,
+        tracking: f32,
+    ) -> f32 {
         let family = match role {
             FontRole::Mono => &self.mono,
             FontRole::Ui => &self.ui,
+            FontRole::Brand => &self.brand,
         };
-        shaped_width(&mut self.font_system, family, text, size, bold)
+        fonts::shaped_width(
+            &mut self.font_system,
+            family,
+            text,
+            size,
+            fonts::weight(role, weight),
+            tracking,
+        )
     }
 
     fn ensure_chrome(&mut self, frame: &Frame) {
@@ -333,7 +360,8 @@ impl Engine {
                 text: run.text.clone(),
                 size: run.size.to_bits(),
                 role: run.role,
-                bold: run.bold,
+                weight: run.weight,
+                tracking: run.tracking.to_bits(),
                 max_width: run.max_width.map(f32::to_bits),
             };
             if self.chrome.contains_key(&key) {
@@ -342,26 +370,30 @@ impl Engine {
             let family = match run.role {
                 FontRole::Mono => &self.mono,
                 FontRole::Ui => &self.ui,
+                FontRole::Brand => &self.brand,
             };
+            let weight = fonts::weight(run.role, run.weight);
             let text = match run.max_width {
                 Some(max) => fit_with_ellipsis(&run.text, max, |s| {
-                    shaped_width(&mut self.font_system, family, s, run.size, run.bold)
+                    fonts::shaped_width(
+                        &mut self.font_system,
+                        family,
+                        s,
+                        run.size,
+                        weight,
+                        run.tracking,
+                    )
                 }),
                 None => run.text.clone(),
             };
-            let mut buffer = Buffer::new(
+            let buffer = fonts::shaped_buffer(
                 &mut self.font_system,
-                Metrics::new(run.size, run.size * LINE_HEIGHT),
-            );
-            buffer.set_wrap(Wrap::None);
-            buffer.set_size(None, None);
-            buffer.set_text(
+                family,
                 &text,
-                &attrs(family, run.bold, false),
-                Shaping::Advanced,
-                None,
+                run.size,
+                weight,
+                run.tracking,
             );
-            buffer.shape_until_scroll(&mut self.font_system, false);
             self.chrome.insert(key, buffer);
         }
     }
@@ -437,6 +469,9 @@ impl Engine {
         let c_end = behind.len() as u32;
         self.rects
             .upload(&self.device, &self.queue, (w, h), &behind);
+        self.icons
+            .prepare(&self.device, &self.queue, (w, h), &frame.icons);
+        self.icons.trim();
 
         // Text.
         for (layer, cell) in frame.grids.iter().zip(&cells) {
@@ -483,7 +518,8 @@ impl Engine {
                 text: run.text.clone(),
                 size: run.size.to_bits(),
                 role: run.role,
-                bold: run.bold,
+                weight: run.weight,
+                tracking: run.tracking.to_bits(),
                 max_width: run.max_width.map(f32::to_bits),
             };
             if let Some(buffer) = self.chrome.get(&key) {
@@ -548,6 +584,7 @@ impl Engine {
                 .render(&self.atlas, &self.viewport, &mut pass)
                 .map_err(|e| RenderError::Device(e.to_string()))?;
             self.rects.draw(&mut pass, a_end..b_end);
+            self.icons.render(&mut pass);
             self.chrome_text
                 .render(&self.atlas, &self.viewport, &mut pass)
                 .map_err(|e| RenderError::Device(e.to_string()))?;
@@ -559,7 +596,21 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::choose_family;
+    use super::{BRAND_PREFERENCE, MONO_PREFERENCE, UI_PREFERENCE, choose_family, pick_family};
+    use crate::fonts;
+    use glyphon::Family;
+
+    #[test]
+    fn roles_resolve_to_bundled_families() {
+        let fs = fonts::new_font_system();
+        let name = |pref: &[&str]| match pick_family(&fs, None, pref, Family::SansSerif).0 {
+            glyphon::FamilyOwned::Name(n) => n.to_string(),
+            other => panic!("generic family {other:?}"),
+        };
+        assert_eq!(name(&MONO_PREFERENCE), "JetBrains Mono");
+        assert_eq!(name(&UI_PREFERENCE), "Inter");
+        assert_eq!(name(&BRAND_PREFERENCE), "Space Grotesk");
+    }
 
     fn lookup(installed: &'static [&'static str]) -> impl Fn(&str) -> Option<String> {
         move |name| {

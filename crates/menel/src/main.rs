@@ -13,6 +13,7 @@
 
 mod app;
 mod config;
+mod gallery;
 mod input;
 mod keys;
 mod links;
@@ -30,7 +31,7 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 MENEL - The Developer Terminal
 
-Usage: menel [--host NAME] [--workspace PATH] [--selftest] [--help] [--version]
+Usage: menel [--host NAME] [--workspace PATH] [--selftest] [--gallery DIR] [--help] [--version]
 
 Options:
   --host NAME   Session host to connect to (started when not running). Default: default
@@ -38,6 +39,8 @@ Options:
                 Start the sessions of a workspace (a directory or a menel.toml) that are
                 not running yet, and show its name in the header
   --selftest    Render a test frame off-screen and exit (no window, no host)
+  --gallery DIR Render the UI scenes off-screen as PNG files into DIR and exit
+                (no window, no host)
   -h, --help    Show this help
   -V, --version Show the version
 ";
@@ -54,6 +57,8 @@ enum Command {
     },
     /// Off-screen self-test.
     Selftest,
+    /// Off-screen render of the UI scenes into a directory.
+    Gallery(PathBuf),
     /// Print the help.
     Help,
     /// Print the version.
@@ -65,12 +70,21 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String
     let mut host = "default".to_string();
     let mut workspace = None;
     let mut selftest = false;
+    let mut gallery = None;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--help" | "-h" => return Ok(Command::Help),
             "--version" | "-V" => return Ok(Command::Version),
             "--selftest" => selftest = true,
+            "--gallery" => {
+                gallery = Some(
+                    it.next()
+                        .filter(|p| !p.is_empty())
+                        .map(PathBuf::from)
+                        .ok_or("--gallery needs a directory")?,
+                );
+            }
             "--host" => {
                 host = it
                     .next()
@@ -90,6 +104,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String
     }
     Ok(if selftest {
         Command::Selftest
+    } else if let Some(dir) = gallery {
+        Command::Gallery(dir)
     } else {
         Command::Run { host, workspace }
     })
@@ -110,6 +126,10 @@ fn main() -> ExitCode {
         Ok(Command::Selftest) => {
             menel_proc::attach_parent_console();
             selftest::run()
+        }
+        Ok(Command::Gallery(dir)) => {
+            menel_proc::attach_parent_console();
+            gallery::run(&dir)
         }
         Ok(Command::Run { host, workspace }) => app::run(host, workspace),
         Err(e) => {
@@ -159,6 +179,10 @@ mod tests {
             })
         );
         assert_eq!(parse(&["--selftest"]), Ok(Command::Selftest));
+        assert_eq!(
+            parse(&["--gallery", "out"]),
+            Ok(Command::Gallery("out".into()))
+        );
         assert_eq!(parse(&["--version"]), Ok(Command::Version));
         assert_eq!(parse(&["--host", "x", "--help"]), Ok(Command::Help));
     }
@@ -169,5 +193,7 @@ mod tests {
         assert!(parse(&["--workspace"]).is_err());
         assert!(parse(&["-w", ""]).is_err());
         assert!(parse(&["--nope"]).is_err());
+        assert!(parse(&["--gallery"]).is_err());
+        assert!(parse(&["--gallery", ""]).is_err());
     }
 }
