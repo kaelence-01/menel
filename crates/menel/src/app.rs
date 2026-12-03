@@ -132,6 +132,9 @@ enum Held {
     Report(SessionId, MouseBtn),
 }
 
+/// Minimum time between samples of MENEL's own CPU and memory.
+const OVERHEAD_EVERY: Duration = Duration::from_secs(2);
+
 struct App {
     host: String,
     /// `--workspace` still to start (taken once, with the first session list).
@@ -161,6 +164,8 @@ struct App {
     /// Current terminal font size in logical px: the config's, moved by zoom.
     font_px: f32,
     palette: Option<Palette>,
+    /// When MENEL's own processes were last sampled.
+    last_overhead: Option<Instant>,
     /// Surface size in physical pixels.
     size: (u32, u32),
     /// Startup or fatal render failure: exit with an error code.
@@ -207,6 +212,7 @@ impl App {
             font_px: zoom,
             config,
             palette: None,
+            last_overhead: None,
             size: (1, 1),
             failed: false,
         }
@@ -316,7 +322,34 @@ impl App {
             let from = self.state.sessions.get(&id).map(|s| s.info.name.clone());
             self.copy_text(text, Some(from.unwrap_or_default()));
         }
+        self.sample_overhead();
         self.after_change(out);
+    }
+
+    /// Samples this process and the host at most every [`OVERHEAD_EVERY`]. A failed sample
+    /// (process gone, unsupported platform) keeps the previous value.
+    fn sample_overhead(&mut self) {
+        let now = Instant::now();
+        let Some(host_pid) = self.state.host_pid() else {
+            return;
+        };
+        if self
+            .last_overhead
+            .is_some_and(|t| now.saturating_duration_since(t) < OVERHEAD_EVERY)
+        {
+            return;
+        }
+        self.last_overhead = Some(now);
+        if let (Ok(ui), Ok(host)) = (
+            menel_proc::sample(std::process::id()),
+            menel_proc::sample(host_pid),
+        ) {
+            self.state.set_overhead(
+                ui.cpu_ms.saturating_add(host.cpu_ms),
+                ui.rss_bytes.saturating_add(host.rss_bytes),
+                now,
+            );
+        }
     }
 
     /// Loads `--workspace` (once) and returns the `Spawn` of its sessions that are not running.
@@ -693,6 +726,11 @@ impl App {
             Hit::AttentionDismiss(id) => {
                 let msg = self.state.ack(id);
                 self.send(vec![msg]);
+            }
+            Hit::OpenPalette => {
+                if self.palette.is_none() {
+                    self.toggle_palette();
+                }
             }
             // Handled by `palette_click` before a click gets here.
             Hit::PaletteItem(_) | Hit::PaletteDismiss => {}

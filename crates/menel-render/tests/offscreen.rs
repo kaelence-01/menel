@@ -89,6 +89,7 @@ fn draws_rect_grid_background_and_text() {
         icons: vec![],
         texts: vec![],
         overlay: vec![],
+        popup: Default::default(),
     };
     let buf = r.render_to_rgba(&frame).expect("render");
     assert_eq!(buf.len(), (W * H * 4) as usize);

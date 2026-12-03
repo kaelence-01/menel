@@ -24,6 +24,6 @@ pub use layout::{bg_runs, fit_with_ellipsis, text_spans};
 pub use menel_core::grid::{GridSnapshot, Rgb};
 pub use renderer::{OffscreenRenderer, Renderer};
 pub use types::{
-    Border, FontRole, FontWeight, Frame, GridLayer, Icon, IconPrim, Rect, RectPrim, RenderError,
-    Rgba, TextRun,
+    Border, FontRole, FontWeight, Frame, GridLayer, Icon, IconPrim, Layer, Rect, RectPrim,
+    RenderError, Rgba, TextRun,
 };

@@ -29,7 +29,7 @@ use crate::fonts::{self, LINE_HEIGHT};
 use crate::icon_pipeline::IconPipeline;
 use crate::layout::{cursor_fg_override, fit_with_ellipsis, grid_rects, row_hash, text_spans_with};
 use crate::rect_pipeline::{RectInstance, RectPipeline};
-use crate::types::{FontRole, FontWeight, Frame, GridLayer, RenderError, Rgba};
+use crate::types::{FontRole, FontWeight, Frame, GridLayer, RenderError, Rgba, TextRun};
 use menel_core::grid::Rgb;
 
 // The bundled family leads each list; the system names only matter if a bundled face fails to parse.
@@ -86,12 +86,14 @@ pub(crate) struct Engine {
     pub(crate) size: (u32, u32),
     rects: RectPipeline,
     icons: IconPipeline,
+    popup_icons: IconPipeline,
     font_system: FontSystem,
     swash: SwashCache,
     viewport: Viewport,
     atlas: TextAtlas,
     grid_text: TextRenderer,
     chrome_text: TextRenderer,
+    popup_text: TextRenderer,
     mono: FamilyOwned,
     ui: FamilyOwned,
     brand: FamilyOwned,
@@ -246,6 +248,9 @@ impl Engine {
             TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
         let rects = RectPipeline::new(&device, format);
         let icons = IconPipeline::new(&device, format);
+        let popup_icons = IconPipeline::new(&device, format);
+        let popup_text =
+            TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
 
         Ok(Self {
             device,
@@ -255,12 +260,14 @@ impl Engine {
             size,
             rects,
             icons,
+            popup_icons,
             font_system,
             swash: SwashCache::new(),
             viewport,
             atlas,
             grid_text,
             chrome_text,
+            popup_text,
             mono,
             ui,
             brand,
@@ -352,18 +359,12 @@ impl Engine {
     }
 
     fn ensure_chrome(&mut self, frame: &Frame) {
-        if self.chrome.len() + frame.texts.len() > CHROME_CACHE_LIMIT {
+        let runs = frame.texts.len() + frame.popup.texts.len();
+        if self.chrome.len() + runs > CHROME_CACHE_LIMIT {
             self.chrome.clear();
         }
-        for run in &frame.texts {
-            let key = ChromeKey {
-                text: run.text.clone(),
-                size: run.size.to_bits(),
-                role: run.role,
-                weight: run.weight,
-                tracking: run.tracking.to_bits(),
-                max_width: run.max_width.map(f32::to_bits),
-            };
+        for run in frame.texts.iter().chain(&frame.popup.texts) {
+            let key = chrome_key(run);
             if self.chrome.contains_key(&key) {
                 continue;
             }
@@ -467,11 +468,16 @@ impl Engine {
         behind.extend(above);
         behind.extend(frame.overlay.iter().filter_map(RectInstance::from_prim));
         let c_end = behind.len() as u32;
+        behind.extend(frame.popup.rects.iter().filter_map(RectInstance::from_prim));
+        let d_end = behind.len() as u32;
         self.rects
             .upload(&self.device, &self.queue, (w, h), &behind);
         self.icons
             .prepare(&self.device, &self.queue, (w, h), &frame.icons);
         self.icons.trim();
+        self.popup_icons
+            .prepare(&self.device, &self.queue, (w, h), &frame.popup.icons);
+        self.popup_icons.trim();
 
         // Text.
         for (layer, cell) in frame.grids.iter().zip(&cells) {
@@ -512,28 +518,8 @@ impl Engine {
                 }
             }
         }
-        let mut chrome_areas: Vec<TextArea<'_>> = Vec::new();
-        for run in &frame.texts {
-            let key = ChromeKey {
-                text: run.text.clone(),
-                size: run.size.to_bits(),
-                role: run.role,
-                weight: run.weight,
-                tracking: run.tracking.to_bits(),
-                max_width: run.max_width.map(f32::to_bits),
-            };
-            if let Some(buffer) = self.chrome.get(&key) {
-                chrome_areas.push(TextArea {
-                    buffer,
-                    left: run.x,
-                    top: run.y,
-                    scale: 1.0,
-                    bounds: TextBounds::default(),
-                    default_color: Color::rgba(run.color.r, run.color.g, run.color.b, run.color.a),
-                    custom_glyphs: &[],
-                });
-            }
-        }
+        let chrome_areas = text_areas(&self.chrome, &frame.texts);
+        let popup_areas = text_areas(&self.chrome, &frame.popup.texts);
         self.grid_text
             .prepare(
                 &self.device,
@@ -553,6 +539,17 @@ impl Engine {
                 &mut self.atlas,
                 &self.viewport,
                 chrome_areas,
+                &mut self.swash,
+            )
+            .map_err(|e| RenderError::Device(e.to_string()))?;
+        self.popup_text
+            .prepare(
+                &self.device,
+                &self.queue,
+                &mut self.font_system,
+                &mut self.atlas,
+                &self.viewport,
+                popup_areas,
                 &mut self.swash,
             )
             .map_err(|e| RenderError::Device(e.to_string()))?;
@@ -589,9 +586,43 @@ impl Engine {
                 .render(&self.atlas, &self.viewport, &mut pass)
                 .map_err(|e| RenderError::Device(e.to_string()))?;
             self.rects.draw(&mut pass, b_end..c_end);
+            self.rects.draw(&mut pass, c_end..d_end);
+            self.popup_icons.render(&mut pass);
+            self.popup_text
+                .render(&self.atlas, &self.viewport, &mut pass)
+                .map_err(|e| RenderError::Device(e.to_string()))?;
         }
         Ok(encoder)
     }
+}
+
+fn chrome_key(run: &TextRun) -> ChromeKey {
+    ChromeKey {
+        text: run.text.clone(),
+        size: run.size.to_bits(),
+        role: run.role,
+        weight: run.weight,
+        tracking: run.tracking.to_bits(),
+        max_width: run.max_width.map(f32::to_bits),
+    }
+}
+
+/// Text areas of `runs` already shaped into `chrome` by `Engine::ensure_chrome`.
+fn text_areas<'a>(chrome: &'a HashMap<ChromeKey, Buffer>, runs: &[TextRun]) -> Vec<TextArea<'a>> {
+    runs.iter()
+        .filter_map(|run| {
+            let buffer = chrome.get(&chrome_key(run))?;
+            Some(TextArea {
+                buffer,
+                left: run.x,
+                top: run.y,
+                scale: 1.0,
+                bounds: TextBounds::default(),
+                default_color: Color::rgba(run.color.r, run.color.g, run.color.b, run.color.a),
+                custom_glyphs: &[],
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

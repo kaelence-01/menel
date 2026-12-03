@@ -4,36 +4,119 @@ use std::sync::Arc;
 
 use menel_render::{GridLayer, Rect};
 
-use super::canvas::{Canvas, Style, rect};
+use super::canvas::{Canvas, rect};
 use super::geometry::PaneGeom;
-use super::theme::{CYAN, NEBULA, NEBULA_2, OBSIDIAN, SILVER, STAR, WAITING, dot_color};
+use super::theme::{
+    CYAN, NEBULA, OBSIDIAN, SILVER, VOID, WAITING, format_mem, radius, size, space, text,
+};
+use super::ui::{status_chip, status_chip_width};
 use super::vm::{Hit, PaneView};
+
+/// Share of the header the title may take before it is ellipsized.
+const TITLE_SHARE: f32 = 0.4;
 
 /// Draws one pane at `g`.
 pub(crate) fn draw(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, font_px: f32) {
     let o = g.outer;
-    c.fill(o, OBSIDIAN, 8.0);
-    let hh = c.px(28.0);
-    // Rounded header with a square lower half so only the top corners are rounded.
-    c.fill(rect(o.x, o.y, o.w, hh), NEBULA, 8.0);
-    c.fill(rect(o.x, o.y + hh / 2.0, o.w, hh - hh / 2.0), NEBULA, 0.0);
-    let cy = o.y + hh / 2.0;
-    let dot = c.px(8.0);
+    c.fill_bordered(o, OBSIDIAN, radius::CARD, NEBULA);
+    let hh = header(c, p, o);
+    let body = body_rect(c, o, hh);
+    draw_body(c, p, g, body, font_px);
+
+    if p.flash || p.focused {
+        let ring = if p.flash { WAITING } else { CYAN };
+        c.ring(o, ring, radius::CARD, size::FOCUS_RING);
+    }
+    c.hit(o, Hit::Pane(p.session));
+}
+
+/// Draws the header band and its divider; returns the band height in physical px.
+fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect) -> f32 {
+    let hh = c.px(size::PANE_HEADER_H).min(o.h);
+    let line = c.px(size::BORDER);
     c.fill(
-        rect(o.x + c.px(10.0), cy - dot / 2.0, dot, dot),
-        dot_color(p.dot),
-        4.0,
+        rect(
+            o.x + line,
+            o.y + hh - line,
+            (o.w - 2.0 * line).max(0.0),
+            line,
+        ),
+        NEBULA,
+        0.0,
     );
-    let right = o.x + o.w - c.px(10.0);
-    let status_left = c.text_right(right, cy, &p.status, Style::ui(SILVER, 11.0));
-    let tx = o.x + c.px(26.0);
-    c.text(
-        tx,
-        cy,
-        &p.title,
-        Style::ui(STAR, 12.0),
-        Some(status_left - c.px(8.0) - tx),
-    );
+
+    let pad = c.px(space::L);
+    let gap = c.px(space::M);
+    let cy = o.y + hh / 2.0;
+    let avail = (o.w - 2.0 * pad).max(0.0);
+
+    let chip_w = status_chip_width(c, &p.status);
+    let title_w = c
+        .width(&p.title, text::TITLE)
+        .min(avail * TITLE_SHARE)
+        .min((avail - gap - chip_w).max(0.0));
+    let kind = (!p.kind_label.is_empty()).then_some(p.kind_label.as_str());
+    let agent = p.agent.as_deref();
+    let metrics = metrics_text(p);
+
+    // Optional items are kept in priority order and dropped from the end, so a narrow pane
+    // loses the metrics first and never shows an item without the ones before it.
+    let data = text::DATA.color(SILVER);
+    let widths = [
+        kind.map(|k| c.width(k, data)),
+        agent.map(|a| c.width(a, text::META)),
+        metrics.as_deref().map(|m| c.width(m, data)),
+    ];
+    let mut used = title_w + gap + chip_w;
+    let mut keep = [false; 3];
+    for (slot, w) in keep.iter_mut().zip(widths) {
+        match w {
+            Some(w) if used + gap + w <= avail => {
+                used += gap + w;
+                *slot = true;
+            }
+            Some(_) => break,
+            None => {}
+        }
+    }
+
+    let mut x = o.x + pad;
+    if title_w > 0.0 {
+        x += c.text(x, cy, &p.title, text::TITLE, Some(title_w)) + gap;
+    }
+    if let (true, Some(k)) = (keep[0], kind) {
+        x += c.text(x, cy, k, data, None) + gap;
+    }
+    x += status_chip(c, x, cy, p.dot, &p.status).w + gap;
+    if let (true, Some(a)) = (keep[1], agent) {
+        c.text(x, cy, a, text::META, None);
+    }
+    if let (true, Some(m)) = (keep[2], metrics.as_deref()) {
+        c.text_right(o.x + o.w - pad, cy, m, data);
+    }
+    hh
+}
+
+fn metrics_text(p: &PaneView) -> Option<String> {
+    let (cpu, rss) = (p.cpu_pct?, p.rss_bytes?);
+    Some(format!("CPU {cpu:.0}% · {}", format_mem(rss)))
+}
+
+/// The terminal area under the header, inside the card border.
+fn body_rect(c: &Canvas<'_>, o: Rect, hh: f32) -> Rect {
+    let line = c.px(size::BORDER);
+    rect(
+        o.x + line,
+        o.y + hh,
+        (o.w - 2.0 * line).max(0.0),
+        (o.h - hh - line).max(0.0),
+    )
+}
+
+fn draw_body(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, body: Rect, font_px: f32) {
+    // Only the bottom corners follow the card: the top half is a square strip over the rounded fill.
+    c.fill(body, VOID, radius::CARD);
+    c.fill(rect(body.x, body.y, body.w, body.h / 2.0), VOID, 0.0);
 
     match &p.grid {
         Some(grid) => c.frame.grids.push(GridLayer {
@@ -46,11 +129,6 @@ pub(crate) fn draw(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, font_px: f32)
             clip: g.content,
         }),
         None => {
-            let body = Rect {
-                y: o.y + hh,
-                h: o.h - hh,
-                ..o
-            };
             // A note is either one line, or what happened plus a hint, joined by " · ". On its
             // own line the hint survives a narrow grid pane, where one long line is ellipsized
             // exactly where it stops being useful.
@@ -58,21 +136,139 @@ pub(crate) fn draw(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, font_px: f32)
                 Some((a, b)) => (a, Some(b)),
                 None => (p.note.as_str(), None),
             };
-            let step = c.px(16.0);
+            let step = c.px(space::XL);
             let cy = body.y + body.h / 2.0 - if hint.is_some() { step / 2.0 } else { 0.0 };
-            c.text_centred(body.x, body.w, cy, head, Style::ui(SILVER, 12.0));
+            c.text_centred(body.x, body.w, cy, head, text::META);
             if let Some(h) = hint {
-                c.text_centred(body.x, body.w, cy + step, h, Style::ui(SILVER, 11.0));
+                c.text_centred(body.x, body.w, cy + step, h, text::META);
             }
         }
     }
-    let border = if p.flash {
-        WAITING
-    } else if p.focused {
-        CYAN
-    } else {
-        NEBULA_2
-    };
-    c.outline(o, border);
-    c.hit(o, Hit::Pane(p.session));
+}
+
+#[cfg(test)]
+mod tests {
+    use menel_ipc::msg::SessionId;
+    use menel_render::{FontRole, FontWeight, GridSnapshot, Rgb};
+
+    use super::*;
+    use crate::view::theme::status_icon;
+    use crate::view::vm::Dot;
+
+    fn measure(t: &str, s: f32, _: FontRole, _: FontWeight, _: f32) -> f32 {
+        t.chars().count() as f32 * s * 0.6
+    }
+
+    fn pane() -> PaneView {
+        PaneView {
+            session: SessionId(7),
+            title: "build".into(),
+            dot: Dot::Working,
+            status: "working".into(),
+            kind_label: "native".into(),
+            agent: None,
+            cpu_pct: Some(12.4),
+            rss_bytes: Some(145 << 20),
+            grid: None,
+            note: "Attaching…".into(),
+            focused: false,
+            flash: false,
+        }
+    }
+
+    fn geom(w: f32) -> PaneGeom {
+        PaneGeom {
+            outer: rect(10.0, 20.0, w, 300.0),
+            content: rect(16.0, 56.0, (w - 12.0).max(0.0), 200.0),
+        }
+    }
+
+    fn drawn(p: &PaneView, w: f32) -> menel_render::Frame {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, VOID, &mut m);
+        draw(&mut c, p, &geom(w), 16.0);
+        c.frame.clone()
+    }
+
+    fn has_text(f: &menel_render::Frame, s: &str) -> bool {
+        f.texts.iter().any(|t| t.text.contains(s))
+    }
+
+    #[test]
+    fn card_has_a_nebula_border() {
+        let f = drawn(&pane(), 600.0);
+        let card = &f.rects[0];
+        assert_eq!(card.color, OBSIDIAN);
+        assert_eq!(card.border.map(|b| b.color), Some(NEBULA));
+    }
+
+    #[test]
+    fn ring_follows_focus_and_bell() {
+        let mut p = pane();
+        assert!(drawn(&p, 600.0).overlay.is_empty());
+        p.focused = true;
+        assert_eq!(drawn(&p, 600.0).overlay[0].border.unwrap().color, CYAN);
+        p.flash = true;
+        let f = drawn(&p, 600.0);
+        assert_eq!(f.overlay.len(), 1);
+        assert_eq!(f.overlay[0].border.unwrap().color, WAITING);
+    }
+
+    #[test]
+    fn chip_icon_matches_status() {
+        let mut p = pane();
+        p.dot = Dot::Waiting;
+        let f = drawn(&p, 600.0);
+        assert_eq!(f.icons.len(), 1);
+        assert_eq!(f.icons[0].icon, status_icon(Dot::Waiting));
+    }
+
+    #[test]
+    fn metrics_need_both_values() {
+        let mut p = pane();
+        assert!(has_text(&drawn(&p, 600.0), "CPU 12% · 145 MB"));
+        p.rss_bytes = None;
+        assert!(!has_text(&drawn(&p, 600.0), "CPU"));
+        p.rss_bytes = Some(1 << 20);
+        p.cpu_pct = None;
+        assert!(!has_text(&drawn(&p, 600.0), "CPU"));
+    }
+
+    #[test]
+    fn narrow_pane_drops_the_metrics_first() {
+        let mut p = pane();
+        p.agent = Some("claude".into());
+        let wide = drawn(&p, 600.0);
+        assert!(has_text(&wide, "CPU") && has_text(&wide, "claude"));
+        let f = drawn(&p, 330.0);
+        assert!(!has_text(&f, "CPU"));
+        assert!(has_text(&f, "working"));
+        let tiny = drawn(&p, 20.0);
+        assert!(!has_text(&tiny, "CPU"));
+    }
+
+    #[test]
+    fn note_shows_without_a_grid() {
+        let f = drawn(&pane(), 600.0);
+        assert!(has_text(&f, "Attaching"));
+        assert!(f.grids.is_empty());
+    }
+
+    #[test]
+    fn grid_layer_starts_at_the_content_corner() {
+        let mut p = pane();
+        p.grid = Some(Arc::new(GridSnapshot {
+            cols: 1,
+            rows: 1,
+            cells: Vec::new(),
+            cursor: None,
+            display_offset: 0,
+            history: 0,
+            background: Rgb::hex(0),
+        }));
+        let g = geom(600.0);
+        let f = drawn(&p, 600.0);
+        assert_eq!(f.grids[0].origin, (g.content.x, g.content.y));
+        assert!(!has_text(&f, "Attaching"));
+    }
 }

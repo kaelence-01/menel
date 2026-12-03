@@ -5,9 +5,6 @@
 //! parameter says logical; text is vertically centred on `cy`; a component returns the rectangle
 //! it covered, so callers can place the next one and register hit regions.
 
-// Screens adopt these components in wave 2 of the UI work; until then only the catalogue uses them.
-#![allow(dead_code)]
-
 use menel_render::{Icon, Rect, Rgba};
 
 use super::canvas::{Canvas, Style, rect};
@@ -86,18 +83,28 @@ pub(crate) fn status_chip(c: &mut Canvas<'_>, x: f32, cy: f32, dot: Dot, label: 
     } else {
         color
     };
-    let st = Style {
-        size: text::META.size,
-        ..text::LABEL.color(label_color)
-    };
+    let st = chip_label_style().color(label_color);
     let (pad, gap, mark) = (c.px(space::S), c.px(space::XS), c.px(size::STATUS_MARK));
     let h = c.px(size::CHIP_H);
-    let w = pad + mark + gap + c.width(label, st) + pad;
+    let w = status_chip_width(c, label);
     let r = rect(x, cy - h / 2.0, w, h);
     c.fill_bordered(r, transparent(), radius::CONTROL, NEBULA_2);
     status_mark(c, r.x + pad + mark / 2.0, cy, dot);
     c.text(r.x + pad + mark + gap, cy, label, st, None);
     r
+}
+
+/// The width [`status_chip`] takes for `label`, to lay out a row before drawing it.
+pub(crate) fn status_chip_width(c: &mut Canvas<'_>, label: &str) -> f32 {
+    let (pad, gap, mark) = (c.px(space::S), c.px(space::XS), c.px(size::STATUS_MARK));
+    pad + mark + gap + c.width(label, chip_label_style()) + pad
+}
+
+fn chip_label_style() -> Style {
+    Style {
+        size: text::META.size,
+        ..text::LABEL
+    }
 }
 
 /// A button whose right edge is `right` and top is `top`, `size::CONTROL_H` high, label in

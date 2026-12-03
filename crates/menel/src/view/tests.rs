@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use menel_ipc::msg::{AttentionId, AttentionKind, SessionId};
-use menel_render::{FontRole, FontWeight, GridSnapshot, Rect, Rgb};
+use menel_render::{FontRole, FontWeight, GridSnapshot, Icon, Rect, Rgb};
 
+use super::geometry::{self, regions};
 use super::theme::{self, CYAN, format_cpu, format_mem};
 use super::vm::*;
 use super::{Panel, build, pane_rects, panel_at};
@@ -38,6 +39,8 @@ fn grid() -> Arc<GridSnapshot> {
 
 fn session(id: u64, group: &str, focused: bool) -> SessionRow {
     SessionRow {
+        status: String::new(),
+        cpu_history: Vec::new(),
         id: SessionId(id),
         group: group.into(),
         name: format!("s{id}"),
@@ -55,6 +58,10 @@ fn session(id: u64, group: &str, focused: bool) -> SessionRow {
 
 fn pane(id: u64, focused: bool) -> PaneView {
     PaneView {
+        kind_label: String::new(),
+        agent: None,
+        cpu_pct: None,
+        rss_bytes: None,
         session: SessionId(id),
         title: format!("s{id}"),
         dot: Dot::Shell,
@@ -76,6 +83,7 @@ fn sample() -> ViewModel {
         age: "12s".into(),
     };
     ViewModel {
+        overhead: None,
         title: "MENEL".into(),
         host: HostStatus::Connected,
         layout: LayoutMode::Grid,
@@ -90,11 +98,13 @@ fn sample() -> ViewModel {
             item(11, AttentionKind::Done),
         ],
         resources: vec![ResourceRow {
+            cpu_share: 0.0,
             label: "s1".into(),
             cpu_pct: 40.0,
             rss_bytes: 1 << 30,
         }],
         total: ResourceRow {
+            cpu_share: 0.0,
             label: "Total".into(),
             cpu_pct: 52.3,
             rss_bytes: 2 << 30,
@@ -121,18 +131,7 @@ fn pane_rects_are_disjoint_aligned_and_inside_centre() {
     for scale in [1.0, 1.5] {
         let cfg = cfg(scale);
         for right in [true, false] {
-            let left = (248.0_f32 * scale).round();
-            let rw = if right {
-                (300.0_f32 * scale).round()
-            } else {
-                0.0
-            };
-            let centre = Rect {
-                x: left,
-                y: (40.0_f32 * scale).round(),
-                w: W - left - rw,
-                h: H - (40.0_f32 * scale).round() - (24.0_f32 * scale).round(),
-            };
+            let centre = regions(W, H, right, &cfg).centre;
             for (layout, count, expect) in [
                 (LayoutMode::Focus, 0, 0),
                 (LayoutMode::Focus, 3, 1),
@@ -154,6 +153,53 @@ fn pane_rects_are_disjoint_aligned_and_inside_centre() {
                         assert!(!overlaps(r, o));
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn regions_add_up_with_the_gaps() {
+    for scale in [1.0, 1.5] {
+        let cfg = cfg(scale);
+        let gap = geometry::px(theme::size::GAP, scale);
+        for show_right in [true, false] {
+            let r = regions(W, H, show_right, &cfg);
+            assert_eq!(r.header.h, geometry::px(theme::size::HEADER_H, scale));
+            assert_eq!(r.status.h, geometry::px(theme::size::STATUS_H, scale));
+            assert_eq!(r.header.y + r.header.h + gap, r.sidebar.y);
+            assert_eq!(r.sidebar.y + r.sidebar.h + gap, r.status.y);
+            assert_eq!(r.sidebar.x, gap);
+            assert_eq!(r.sidebar.x + r.sidebar.w + gap, r.centre.x);
+            let right_edge = match r.right {
+                Some(rr) => {
+                    assert_eq!(r.centre.x + r.centre.w + gap, rr.x);
+                    assert_eq!(rr.w, geometry::px(theme::size::RIGHT_W, scale));
+                    rr.x + rr.w
+                }
+                None => r.centre.x + r.centre.w,
+            };
+            assert_eq!(right_edge + gap, W);
+            assert_eq!(r.right.is_some(), show_right);
+        }
+    }
+}
+
+#[test]
+fn pane_contents_sit_below_the_pane_header_in_whole_cells() {
+    for scale in [1.0, 1.5] {
+        let cfg = cfg(scale);
+        let (header, inset) = (
+            geometry::px(theme::size::PANE_HEADER_H, scale),
+            geometry::px(theme::size::PANE_INSET, scale),
+        );
+        for count in 1..=4 {
+            for g in geometry::pane_geoms(W, H, LayoutMode::Grid, count, true, &cfg) {
+                assert_eq!(g.content.x, g.outer.x + inset);
+                assert_eq!(g.content.y, g.outer.y + header + inset);
+                assert!(inside(&g.content, &g.outer));
+                assert_eq!(g.content.w % cfg.cell.0, 0.0);
+                assert_eq!(g.content.h % cfg.cell.1, 0.0);
             }
         }
     }
@@ -201,6 +247,7 @@ fn hits_cover_sessions_attention_and_buttons() {
     assert!(has(Hit::NewSession));
     assert!(has(Hit::ToggleLayout));
     assert!(has(Hit::ToggleRightPanel));
+    assert!(has(Hit::OpenPalette));
     for p in &vm.panes {
         assert!(has(Hit::Pane(p.session)));
     }
@@ -233,9 +280,14 @@ fn empty_state_messages() {
 fn focused_pane_has_cyan_border_and_labels() {
     let vm = sample();
     let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
-    assert!(frame.overlay.iter().any(|r| r.color == CYAN));
-    assert!(frame.overlay.iter().any(|r| r.color == theme::NEBULA_2));
-    assert!(frame.texts.iter().any(|t| t.text == "Local"));
+    let ring = |c| {
+        frame
+            .overlay
+            .iter()
+            .any(|r| r.border.map(|b| b.color) == Some(c))
+    };
+    assert!(ring(CYAN));
+    assert!(frame.texts.iter().any(|t| t.text == "SESSIONS"));
     assert!(frame.texts.iter().any(|t| t.text == "Attaching…"));
     assert!(frame.texts.iter().any(|t| t.text == "claude · working"));
     assert!(frame.texts.iter().any(|t| t.text == "Focus"));
@@ -247,12 +299,83 @@ fn banner_replaces_shortcuts() {
     vm.banner = Some("oops".into());
     let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
     assert!(frame.texts.iter().any(|t| t.text == "oops"));
+    assert!(!frame.texts.iter().any(|t| t.text.contains("Ctrl+Shift+T")));
+}
+
+#[test]
+fn command_button_opens_the_palette_from_the_bottom_line() {
+    let (frame, hits) = build(&sample(), W, H, &cfg(1.0), &mut measure);
+    let status = regions(W, H, true, &cfg(1.0)).status;
+    let open: Vec<_> = hits.iter().filter(|r| r.hit == Hit::OpenPalette).collect();
+    assert_eq!(open.len(), 1);
+    assert!(inside(&open[0].rect, &status));
+    assert!(frame.texts.iter().any(|t| t.text == "Run a command…"));
+    assert!(frame.texts.iter().any(|t| t.text == "Ctrl+Shift+P"));
     assert!(
-        !frame
+        frame
             .texts
             .iter()
-            .any(|t| t.text.starts_with("Ctrl+Shift+P"))
+            .any(|t| t.text.contains("Ctrl+Shift+F find"))
     );
+}
+
+#[test]
+fn header_draws_the_lockup_and_the_title_only_when_set() {
+    let header = regions(W, H, true, &cfg(1.0)).header;
+    let drawn = |title: &str| {
+        let mut vm = sample();
+        vm.title = title.into();
+        let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
+        let symbol = frame
+            .icons
+            .iter()
+            .any(|i| i.icon == Icon::Symbol && inside(&i.rect, &header));
+        let in_header = |s: &str| {
+            frame
+                .texts
+                .iter()
+                .any(|t| t.text == s && t.y < header.y + header.h)
+        };
+        (symbol, in_header("MENEL"), in_header("web"))
+    };
+    assert_eq!(drawn(""), (true, true, false));
+    assert_eq!(drawn("web"), (true, true, true));
+}
+
+#[test]
+fn overhead_is_shown_only_when_sampled() {
+    let usage = |vm: &ViewModel| {
+        let (frame, _) = build(vm, W, H, &cfg(1.0), &mut measure);
+        text_with(&frame, "0.6% CPU")
+    };
+    let mut vm = sample();
+    assert_eq!(usage(&vm), None);
+    vm.overhead = Some(ResourceRow {
+        label: "MENEL".into(),
+        cpu_pct: 0.6,
+        rss_bytes: 71 << 20,
+        cpu_share: 0.0,
+    });
+    assert_eq!(usage(&vm).as_deref(), Some("0.6% CPU · 71 MB"));
+}
+
+#[test]
+fn long_host_message_is_cut_before_the_buttons() {
+    let mut vm = sample();
+    vm.host = HostStatus::Disconnected("x".repeat(400));
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let layout = hits
+        .iter()
+        .find(|r| r.hit == Hit::ToggleLayout)
+        .unwrap()
+        .rect;
+    let msg = frame
+        .texts
+        .iter()
+        .find(|t| t.text.starts_with("host offline"))
+        .unwrap();
+    let max = msg.max_width.expect("message is bounded");
+    assert!(msg.x + max <= layout.x);
 }
 
 #[test]
@@ -353,7 +476,7 @@ fn sidebar_scrolled_shows_both_markers_and_starts_at_offset() {
         text_with(&frame, "▼"),
         Some(format!("▼ {} more", 40 - 10 - shown.len()))
     );
-    assert!(frame.texts.iter().any(|t| t.text == "Local"));
+    assert!(frame.texts.iter().any(|t| t.text == "SESSIONS"));
 }
 
 #[test]
@@ -490,6 +613,37 @@ fn palette_items_are_hit_regions_clear_of_dismiss_strips() {
 }
 
 #[test]
+fn palette_card_is_centred_and_clamped_to_narrow_windows() {
+    let mut vm = sample();
+    vm.palette = Some(palette(3, "", Some(0)));
+    let card_in = |w: f32| {
+        let (frame, _) = build(&vm, w, H, &cfg(1.0), &mut measure);
+        let scrim = frame.popup.rects.iter().any(|r| r.color == theme::SCRIM);
+        let card = frame
+            .popup
+            .rects
+            .iter()
+            .find(|r| {
+                r.color == theme::OBSIDIAN
+                    && r.border.is_some_and(|b| b.color == theme::NEBULA_2)
+                    && r.rect.y == theme::size::PALETTE_TOP
+            })
+            .expect("palette card")
+            .rect;
+        (card, scrim)
+    };
+    let (wide, scrim) = card_in(W);
+    assert!(scrim);
+    assert_eq!(wide.w, theme::size::PALETTE_W);
+    assert_eq!(wide.x, (W - wide.w) / 2.0);
+    let narrow_w = 400.0;
+    let (narrow, _) = card_in(narrow_w);
+    assert!(narrow.w < theme::size::PALETTE_W);
+    assert!(narrow.x > 0.0);
+    assert_eq!(narrow.x, narrow_w - narrow.x - narrow.w);
+}
+
+#[test]
 fn palette_scrolls_to_keep_the_selection_visible() {
     let mut vm = sample();
     vm.palette = Some(palette(40, "", Some(30)));
@@ -505,7 +659,13 @@ fn palette_without_matches_has_no_rows() {
     let (items, _) = palette_hits(&vm);
     assert!(items.is_empty());
     let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
-    assert!(frame.texts.iter().any(|t| t.text == "No matching command"));
+    assert!(
+        frame
+            .popup
+            .texts
+            .iter()
+            .any(|t| t.text == "No matching command")
+    );
 }
 
 #[test]
@@ -529,10 +689,11 @@ fn search_bar_shows_query_and_counter_without_hits() {
     let mut vm = sample();
     vm.search = Some(search_view(2));
     let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
-    assert!(frame.texts.iter().any(|t| t.text == "needle"));
-    assert!(frame.texts.iter().any(|t| t.text == "3/17"));
+    assert!(frame.popup.texts.iter().any(|t| t.text == "needle"));
+    assert!(frame.popup.texts.iter().any(|t| t.text == "3/17"));
     assert_eq!(hits.len(), base_hits.len());
-    assert!(frame.texts.len() > base_frame.texts.len());
+    assert!(base_frame.popup.texts.is_empty());
+    assert_eq!(frame.texts.len(), base_frame.texts.len());
 }
 
 #[test]
@@ -544,12 +705,7 @@ fn empty_search_shows_the_placeholder() {
         ..search_view(1)
     });
     let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
-    assert!(
-        frame
-            .texts
-            .iter()
-            .any(|t| t.text == "Search the scrollback")
-    );
+    assert!(frame.popup.texts.iter().any(|t| t.text == "Find"));
 }
 
 #[test]
@@ -562,24 +718,31 @@ fn search_for_a_session_without_a_pane_draws_nothing() {
     assert!(!frame.texts.iter().any(|t| t.text == "needle"));
 }
 
-fn has_bell_marker(vm: &ViewModel) -> bool {
+fn bell_marks(vm: &ViewModel) -> usize {
     let (frame, _) = build(vm, W, H, &cfg(1.0), &mut measure);
-    frame.texts.iter().any(|t| t.text == "\u{2022}")
+    frame
+        .icons
+        .iter()
+        .filter(|i| i.icon == Icon::Square && i.color == theme::WAITING)
+        .count()
 }
 
 #[test]
 fn bell_marker_is_drawn_only_for_a_row_with_the_bell() {
     let mut vm = sample();
-    assert!(!has_bell_marker(&vm));
+    let base = bell_marks(&vm);
     vm.sessions[1].bell = true;
-    assert!(has_bell_marker(&vm));
+    assert_eq!(bell_marks(&vm), base + 1);
 }
 
 #[test]
 fn flash_draws_the_pane_border_in_the_waiting_colour() {
     let waiting = |vm: &ViewModel| {
         let (frame, _) = build(vm, W, H, &cfg(1.0), &mut measure);
-        frame.overlay.iter().any(|r| r.color == theme::WAITING)
+        frame
+            .overlay
+            .iter()
+            .any(|r| r.border.map(|b| b.color) == Some(theme::WAITING))
     };
     let mut vm = sample();
     assert!(!waiting(&vm));

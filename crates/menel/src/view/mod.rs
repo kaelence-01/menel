@@ -21,9 +21,15 @@ mod tests;
 
 use menel_render::{FontRole, FontWeight, Frame, Rect};
 
-use canvas::{Canvas, Style, rect};
-use theme::{CYAN, DONE, FAILED, NEBULA, NEBULA_2, SILVER, STAR, VOID, WAITING};
-use vm::{HitRegion, HostStatus, LayoutMode, ViewConfig, ViewModel};
+use canvas::{Canvas, rect};
+use theme::{
+    CYAN, NEBULA, NEBULA_2, OBSIDIAN, VOID, WAITING, format_cpu, format_mem, radius, size, space,
+    text,
+};
+use ui::ButtonKind;
+use vm::{Dot, Hit, HitRegion, HostStatus, LayoutMode, ViewConfig, ViewModel};
+
+const COMMAND_HINT: &str = "Ctrl+Shift+P";
 
 /// Terminal content rects (inside each pane's header and padding) for `count` panes, in the order
 /// panes are drawn. Focus: at most 1. Grid: at most 4. Each rect is a whole number of cells.
@@ -100,20 +106,14 @@ pub fn build(
     if geoms.is_empty() {
         let msg = "No sessions yet — press Ctrl+Shift+T, or Ctrl+Shift+P for commands";
         let ctr = reg.centre;
-        c.text_centred(
-            ctr.x,
-            ctr.w,
-            ctr.y + ctr.h / 2.0,
-            msg,
-            Style::ui(SILVER, 13.0),
-        );
+        c.text_centred(ctr.x, ctr.w, ctr.y + ctr.h / 2.0, msg, text::META);
     }
     for (pane, geom) in vm.panes.iter().zip(&geoms) {
         panes::draw(&mut c, pane, geom, cfg.term_font_px);
     }
 
     header(&mut c, vm, reg.header);
-    status_line(&mut c, vm, reg.status);
+    command_line(&mut c, vm, reg.status);
     if let Some(s) = &vm.search
         && let Some((_, geom)) = vm
             .panes
@@ -121,9 +121,13 @@ pub fn build(
             .zip(&geoms)
             .find(|(p, _)| p.session == s.session)
     {
+        c.set_popup(true);
         search::draw(&mut c, s, geom.outer);
     }
+    // The palette and the search bar sit on top of terminal grids, which the chrome layer is
+    // drawn under.
     if let Some(p) = &vm.palette {
+        c.set_popup(true);
         palette::draw(&mut c, p, width, height);
     }
     (c.frame, c.hits)
@@ -142,72 +146,104 @@ pub fn build_catalogue(
 }
 
 fn header(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
-    c.fill(area, NEBULA, 0.0);
-    let border = c.px(1.0);
+    c.fill(area, VOID, 0.0);
+    let line = c.px(size::BORDER);
     c.fill(
-        rect(area.x, area.y + area.h - border, area.w, border),
-        NEBULA_2,
+        rect(area.x, area.y + area.h - line, area.w, line),
+        NEBULA,
         0.0,
     );
-    let cy = area.y + (area.h - border) / 2.0;
+    let cy = area.y + (area.h - line) / 2.0;
 
-    let mut x = area.x + c.px(16.0);
-    let w = c.text(x, cy, "MENEL", Style::ui(CYAN, 15.0).bold(), None);
-    x += w + c.px(12.0);
-    let sep = c.px(16.0);
-    c.fill(rect(x, cy - sep / 2.0, c.px(1.0), sep), NEBULA_2, 0.0);
-    x += c.px(12.0);
+    let mut x = area.x + c.px(space::XL);
+    x += ui::lockup(c, x, cy).w;
+    let has_title = !vm.title.is_empty();
+    if has_title {
+        x += c.px(space::XL);
+        let sep = c.px(space::XL);
+        c.fill(rect(x, cy - sep / 2.0, line, sep), NEBULA_2, 0.0);
+        x += line + c.px(space::XL);
+    }
 
     // Right side, from the edge inwards.
-    let mut right = area.x + area.w - c.px(12.0);
-    let top = cy - c.px(13.0);
-    let panel = c.button(right, top, "Panel", NEBULA_2, STAR);
-    c.hit(panel, vm::Hit::ToggleRightPanel);
-    right = panel.x - c.px(8.0);
+    let mut right = area.x + area.w - c.px(space::XL);
+    let top = cy - c.px(size::CONTROL_H) / 2.0;
+    let panel = ui::button(c, right, top, "Panel", ButtonKind::Secondary);
+    c.hit(panel, Hit::ToggleRightPanel);
+    right = panel.x - c.px(space::M);
     let label = match vm.layout {
         LayoutMode::Focus => "Grid",
         LayoutMode::Grid => "Focus",
     };
-    let layout = c.button(right, top, label, NEBULA_2, STAR);
-    c.hit(layout, vm::Hit::ToggleLayout);
-    right = layout.x - c.px(16.0);
+    let layout = ui::button(c, right, top, label, ButtonKind::Secondary);
+    c.hit(layout, Hit::ToggleLayout);
+    right = layout.x - c.px(space::XL);
 
-    let (color, text) = match &vm.host {
-        HostStatus::Connected => (DONE, "host connected".to_string()),
-        HostStatus::Connecting => (WAITING, "connecting…".to_string()),
-        HostStatus::Disconnected(why) => (FAILED, format!("host offline: {why}")),
+    if let Some(o) = &vm.overhead {
+        let usage = format!(
+            "{} CPU · {}",
+            format_cpu(o.cpu_pct),
+            format_mem(o.rss_bytes)
+        );
+        let left = c.text_right(right, cy, &usage, text::DATA);
+        let left = c.text_right(left - c.px(space::S), cy, "MENEL", text::META);
+        right = left - c.px(space::XL);
+    }
+
+    let (dot, message) = match &vm.host {
+        HostStatus::Connected => (Dot::Done, "host connected".to_string()),
+        HostStatus::Connecting => (Dot::Waiting, "connecting…".to_string()),
+        HostStatus::Disconnected(why) => (Dot::Failed, format!("host offline: {why}")),
     };
-    let st = Style::ui(SILVER, 12.0);
-    let max_text = (right - x - c.px(40.0) - c.px(120.0)).max(0.0);
-    let tw = c.width(&text, st).min(max_text);
+    let (mark, gap) = (c.px(size::STATUS_MARK), c.px(space::S));
+    // The host message takes at most half of what is left, so the title always keeps a share.
+    let max_text = ((right - x) / 2.0 - mark - gap).max(0.0);
+    let tw = c.width(&message, text::META).min(max_text);
     let tx = right - tw;
-    c.text(tx, cy, &text, st, Some(max_text));
-    let dot = c.px(8.0);
-    c.fill(
-        rect(tx - c.px(8.0) - dot, cy - dot / 2.0, dot, dot),
-        color,
-        4.0,
-    );
-    right = tx - c.px(24.0);
+    c.text(tx, cy, &message, text::META, Some(max_text));
+    ui::status_mark(c, tx - gap - mark / 2.0, cy, dot);
 
-    c.text(x, cy, &vm.title, Style::ui(STAR, 13.0), Some(right - x));
+    if has_title {
+        let room = (tx - gap - mark - c.px(space::XL) - x).max(0.0);
+        c.text(x, cy, &vm.title, text::DATA, Some(room));
+    }
 }
 
-fn status_line(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
-    c.fill(area, NEBULA, 0.0);
-    let (text, color) = match &vm.banner {
-        Some(b) => (b.as_str(), WAITING),
+fn command_line(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
+    c.fill(area, VOID, 0.0);
+    let line = c.px(size::BORDER);
+    c.fill(rect(area.x, area.y, area.w, line), NEBULA, 0.0);
+    let cy = area.y + line + (area.h - line) / 2.0;
+
+    let (pad, h) = (c.px(space::M), c.px(size::CONTROL_H));
+    let button = rect(area.x + pad, cy - h / 2.0, c.px(size::COMMAND_W), h);
+    c.fill_bordered(button, OBSIDIAN, radius::CONTROL, NEBULA_2);
+    let prompt = c.text(
+        button.x + pad,
+        cy,
+        "›",
+        text::DATA.color(CYAN),
+        Some(button.w),
+    );
+    let label_x = button.x + pad + prompt + c.px(space::S);
+    c.text(label_x, cy, "Run a command…", text::META, Some(button.w));
+    let keys_w = c.width(COMMAND_HINT, text::DATA) + 2.0 * c.px(space::S);
+    ui::kbd(c, button.x + button.w - pad - keys_w, cy, COMMAND_HINT);
+    c.hit(button, Hit::OpenPalette);
+
+    let (hints, style) = match &vm.banner {
+        Some(b) => (b.as_str(), text::META.color(WAITING)),
         None => (
-            "Ctrl+Shift+P commands · Ctrl+Shift+T new · Ctrl+Tab next · Ctrl+= zoom",
-            SILVER,
+            "Ctrl+Shift+P commands · Ctrl+Shift+T new · Ctrl+Shift+F find · Ctrl+Tab next · Ctrl+= zoom",
+            text::META,
         ),
     };
-    let pad = c.px(12.0);
+    let x = button.x + button.w + c.px(space::XL);
     c.text(
-        area.x + pad,
-        area.y + area.h / 2.0,
-        text,
-        Style::ui(color, 11.0),
-        Some(area.w - 2.0 * pad),
+        x,
+        cy,
+        hints,
+        style,
+        Some((area.x + area.w - pad - x).max(0.0)),
     );
 }

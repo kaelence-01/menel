@@ -172,7 +172,16 @@ pub struct GridLayer {
     pub clip: Rect,
 }
 
-/// Everything to draw in one frame, back to front: `rects`, `grids`, `icons`, `texts`, `overlay`.
+/// Rectangles, icons and text drawn together, in that order.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Layer {
+    pub rects: Vec<RectPrim>,
+    pub icons: Vec<IconPrim>,
+    pub texts: Vec<TextRun>,
+}
+
+/// Everything to draw in one frame, back to front: `rects`, `grids`, `icons`, `texts`, `overlay`,
+/// `popup`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Frame {
     /// Clear colour.
@@ -184,8 +193,10 @@ pub struct Frame {
     pub icons: Vec<IconPrim>,
     /// Chrome text.
     pub texts: Vec<TextRun>,
-    /// On top of everything (focus borders, badges).
+    /// On top of the chrome (focus borders, badges).
     pub overlay: Vec<RectPrim>,
+    /// Over everything else, terminals included: dialogs and bars that sit on a pane.
+    pub popup: Layer,
 }
 
 impl Default for Rgba {
