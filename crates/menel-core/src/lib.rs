@@ -2,7 +2,8 @@
 //!
 //! Responsibility: the [`TerminalEngine`] trait, the seam over `alacritty_terminal` (ADR-003) so
 //! the rest of MENEL never depends on the VT parser directly, plus [`signals::Scanner`], a pure
-//! stream scanner for the notification sequences Alacritty ignores (OSC 9 / OSC 777).
+//! stream scanner for the notification (OSC 9 / OSC 777) and working-directory (OSC 7 / OSC 9;9)
+//! sequences Alacritty ignores.
 //!
 //! `menel-host` keeps one engine per session. On attach or reattach it sends
 //! [`TerminalEngine::snapshot_vt`] (a byte stream that redraws the current screen) followed by
@@ -67,6 +68,10 @@ pub enum EngineEvent {
     /// selection). Copies over [`MAX_CLIPBOARD_BYTES`] are dropped. Requests to read the
     /// clipboard are never answered: a program must not see what the user copied elsewhere.
     ClipboardStore(String),
+    /// The shell reported its working directory (OSC 7 or OSC 9;9), as a path in the session's
+    /// own system (a Linux path for WSL). Reported on every report, changed or not; see
+    /// [`signals::Signal::WorkingDir`] for the accepted forms.
+    WorkingDir(String),
 }
 
 /// A terminal emulation engine: consumes PTY output and exposes the resulting screen.

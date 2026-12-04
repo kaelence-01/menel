@@ -145,6 +145,39 @@ fn title_and_bell_events() {
 }
 
 #[test]
+fn osc7_split_across_feeds_emits_one_working_dir() {
+    let mut e = AlacrittyEngine::new(20, 2);
+    e.feed(b"\x1b]7;file://host/ho");
+    assert!(e.drain_events().is_empty());
+    e.feed(b"me/a%20b\x07");
+    assert_eq!(
+        e.drain_events(),
+        [EngineEvent::WorkingDir("/home/a b".into())]
+    );
+    assert_eq!(e.snapshot_text()[0], "");
+}
+
+#[test]
+fn osc7_terminator_is_not_a_bell_but_plain_bel_is() {
+    let mut e = AlacrittyEngine::new(20, 2);
+    e.feed(b"\x1b]7;file:///tmp\x07");
+    assert_eq!(e.drain_events(), [EngineEvent::WorkingDir("/tmp".into())]);
+    e.feed(b"\x07");
+    assert_eq!(e.drain_events(), [EngineEvent::Bell]);
+}
+
+#[test]
+fn osc9_9_emits_working_dir() {
+    let mut e = AlacrittyEngine::new(20, 2);
+    e.feed(b"\x1b]9;9;\"C:\\work\"\x1b\\");
+    assert_eq!(
+        e.drain_events(),
+        [EngineEvent::WorkingDir("C:\\work".into())]
+    );
+    assert_eq!(e.snapshot_text()[0], "");
+}
+
+#[test]
 fn osc_title_split_across_feeds() {
     let mut e = AlacrittyEngine::new(10, 2);
     e.feed(b"\x1b]0;spl");

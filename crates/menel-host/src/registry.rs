@@ -673,6 +673,7 @@ impl Core {
             created_ms: now_ms(),
             pid: None,
             last_seq: 0,
+            cwd: None,
         };
         self.sessions.insert(
             id,
@@ -949,6 +950,7 @@ impl Core {
         let now = now_ms();
         let mut out = self.agents.on_output(id, &bytes, now);
         let mut ring_bell = false;
+        let mut cwd_reports = Vec::new();
         for ev in events {
             match ev {
                 EngineEvent::Bell => {
@@ -964,10 +966,25 @@ impl Core {
                         let _ = tx.send(IoCmd::Write(reply));
                     }
                 }
+                EngineEvent::WorkingDir(path) => cwd_reports.push(path),
                 other => out.extend(self.agents.on_engine_event(id, &other, now)),
             }
         }
         self.broadcast_agent_msgs(out);
+        for path in cwd_reports {
+            let Some(s) = self.sessions.get_mut(&id) else {
+                break;
+            };
+            if s.info.cwd.as_ref() == Some(&path) {
+                continue;
+            }
+            s.info.cwd = Some(path.clone());
+            self.dirty = true;
+            self.broadcast(HostMsg::SessionCwd {
+                session: id,
+                cwd: path,
+            });
+        }
         if ring_bell {
             if let Some(s) = self.sessions.get_mut(&id) {
                 s.last_bell_ms = Some(now);

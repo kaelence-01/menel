@@ -186,6 +186,7 @@ impl Agents {
                 let s = match s {
                     VtSignal::Bell => Signal::Bell,
                     VtSignal::Notify { title, body } => Signal::Notify { title, body },
+                    VtSignal::WorkingDir(_) => continue,
                 };
                 let more = self.detector.on_signal(session, s.clone(), now_ms);
                 let rec = TraceRecord::Signal { signal: s };

@@ -156,6 +156,49 @@ it survives a reconnection. Names are up to 64 characters, cannot contain `/` an
 Sessions of a `menel.toml` workspace keep their name, because `menel-cli up`, `down` and `status`
 find them by it. From a shell: `menel-cli rename <id> <name>`.
 
+### Session folder
+
+The pane header shows the folder the shell is in (`~/kaelence/menel`), and the palette offers
+**New session here** to open another session with the same kind of shell in that folder. MENEL
+learns the folder from the shell itself, which reports it at every prompt (OSC 7, or OSC 9;9 on
+Windows). Until a shell reports one, the header shows the session kind (`wsl`, `native`) as
+before. `menel-cli ls` shows the folder too, and `menel-cli watch` prints `session_cwd` when it
+changes.
+
+fish reports the folder on its own. The other shells need one addition to their startup file:
+
+- **bash** (`~/.bashrc`, in WSL or Linux):
+
+  ```bash
+  __menel_cwd() { local p=${PWD//\%/%25}; printf '\e]7;file://%s%s\e\\' "$HOSTNAME" "${p// /%20}"; }
+  PROMPT_COMMAND="__menel_cwd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+  ```
+
+- **zsh** (`~/.zshrc`):
+
+  ```zsh
+  __menel_cwd() { local p=${PWD//\%/%25}; printf '\e]7;file://%s%s\e\\' "$HOST" "${p// /%20}"; }
+  autoload -Uz add-zsh-hook && add-zsh-hook precmd __menel_cwd
+  ```
+
+- **PowerShell** (5.1 or 7; at the end of the file `$PROFILE` names, after any prompt theme
+  such as oh-my-posh, because it wraps the prompt that is already there):
+
+  ```powershell
+  $__menelPrompt = $function:prompt
+  function prompt {
+    $loc = $executionContext.SessionState.Path.CurrentLocation
+    $osc = if ($loc.Provider.Name -eq 'FileSystem') { "$([char]27)]9;9;`"$($loc.ProviderPath)`"$([char]27)\" } else { '' }
+    $osc + (& $__menelPrompt)
+  }
+  ```
+
+- **Command Prompt**: `setx PROMPT "$e]9;9;$P$e\$P$G"` (applies to new windows).
+
+The same lines work in Windows Terminal, which reads the same sequences. A folder reported from
+an `ssh` session belongs to the remote machine, but MENEL treats it as local: **New session
+here** then opens a local session in a folder that may not exist.
+
 ### Command palette
 
 Ctrl+Shift+P opens a list of every action. Type to filter it (all the words you type must appear
@@ -164,6 +207,9 @@ Besides the shortcuts above it has:
 
 - **New session: WSL / PowerShell / PowerShell 7 / Command Prompt** (Windows): a session with
   that shell, whatever the default is.
+- **New session here**: a session with the focused session's kind of shell (the same WSL
+  distribution, or a Windows shell) in its folder. Only there once the shell reports its folder
+  (see [Session folder](#session-folder)).
 - **Profile: \<name\>**: one per `[[profile]]` in the config file.
 - **New session in folder…**: asks for a folder and opens a session with the default shell
   there. Windows paths work in WSL sessions too (`C:\src` becomes `/mnt/c/src`). `~` is your

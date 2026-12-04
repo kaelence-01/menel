@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 pub mod guest;
 
 /// Version of the client/host protocol announced in the `Hello` messages.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Version 2 added `SessionInfo::cwd`, which changes the wire encoding of `SessionInfo`.
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Identifier of a terminal session, unique within a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -97,6 +98,12 @@ pub struct SessionInfo {
     pub pid: Option<u32>,
     /// Sequence number of the last output chunk produced.
     pub last_seq: u64,
+    /// Working directory as last reported by the shell (OSC 7 / OSC 9;9), as a path in the
+    /// session's own system. `None` until the first report: the spawn's `cwd` is not used, since
+    /// it goes stale after the first `cd` in a shell that never reports. Defaults to `None` in
+    /// `state.json` files written before it existed.
+    #[serde(default)]
+    pub cwd: Option<String>,
 }
 
 /// Kind of agent, named after its detection template (for example `"claude"`).
@@ -385,6 +392,9 @@ pub enum HostMsg {
     /// At most one per session every [`BELL_MIN_INTERVAL_MS`]; the bells in between are dropped.
     /// Appended last to keep the wire encoding of the earlier variants.
     Bell { session: SessionId },
+    /// A session's working directory changed (see [`SessionInfo::cwd`]). Sent only on a change,
+    /// not on every prompt. Appended last to keep the wire encoding of the earlier variants.
+    SessionCwd { session: SessionId, cwd: String },
 }
 
 /// Shortest time between two [`HostMsg::Bell`] of the same session, in milliseconds.
@@ -613,6 +623,21 @@ mod tests {
         };
         let idx = |m: &HostMsg| postcard::to_stdvec(m).unwrap()[0];
         assert_eq!(idx(&m), idx(&rename) + 1);
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+    }
+
+    #[test]
+    fn session_cwd_round_trips_and_is_appended_after_bell() {
+        let bell = HostMsg::Bell {
+            session: SessionId(3),
+        };
+        let m = HostMsg::SessionCwd {
+            session: SessionId(3),
+            cwd: "/home/u/src".into(),
+        };
+        let idx = |m: &HostMsg| postcard::to_stdvec(m).unwrap()[0];
+        assert_eq!(idx(&m), idx(&bell) + 1);
         let bytes = postcard::to_stdvec(&m).unwrap();
         assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
     }

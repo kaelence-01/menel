@@ -117,6 +117,9 @@ pub struct PaneView {
     pub kind_label: String,
     /// The agent's kind when an agent runs in the session.
     pub agent: Option<String>,
+    /// The session's working directory, shortened for display (`~/src/api`); `None` when the
+    /// host does not know it. The header then shows `kind_label`.
+    pub folder: Option<String>,
     pub cpu_pct: Option<f32>,
     pub rss_bytes: Option<u64>,
     /// The screen to draw; `None` while the snapshot is on its way (draw a placeholder).

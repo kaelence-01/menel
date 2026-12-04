@@ -55,7 +55,11 @@ fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect) -> f32 {
         .width(&p.title, text::TITLE)
         .min(avail * TITLE_SHARE)
         .min((avail - gap - chip_w).max(0.0));
-    let kind = (!p.kind_label.is_empty()).then_some(p.kind_label.as_str());
+    let kind = p
+        .folder
+        .as_deref()
+        .or(Some(p.kind_label.as_str()))
+        .filter(|k| !k.is_empty());
     let agent = p.agent.as_deref();
     let metrics = metrics_text(p);
 
@@ -167,6 +171,7 @@ mod tests {
             status: "working".into(),
             kind_label: "native".into(),
             agent: None,
+            folder: None,
             cpu_pct: Some(12.4),
             rss_bytes: Some(145 << 20),
             grid: None,

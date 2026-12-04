@@ -214,6 +214,7 @@ pub fn session_json(s: &SessionInfo) -> Value {
         "cols": s.size.cols,
         "rows": s.size.rows,
         "pid": s.pid,
+        "cwd": s.cwd,
     })
 }
 

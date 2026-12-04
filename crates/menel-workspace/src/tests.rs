@@ -282,6 +282,7 @@ fn info(id: u64, name: &str, state: SessionState) -> SessionInfo {
         created_ms: 0,
         pid: None,
         last_seq: 0,
+        cwd: None,
     }
 }
 

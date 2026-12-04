@@ -119,3 +119,57 @@ pub fn save(dir: &Path, state: &StateFile) -> io::Result<()> {
     fs::write(&tmp, json)?;
     fs::rename(&tmp, path(dir))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use menel_ipc::msg::{SessionId, SessionKind, Size};
+
+    fn info(cwd: Option<&str>) -> SessionInfo {
+        SessionInfo {
+            id: SessionId(1),
+            name: "s".into(),
+            kind: SessionKind::Native,
+            state: SessionState::Exited(Some(0)),
+            size: Size { cols: 80, rows: 24 },
+            created_ms: 0,
+            pid: None,
+            last_seq: 0,
+            cwd: cwd.map(Into::into),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mh-state-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn state_without_cwd_still_loads() {
+        let dir = temp_dir("old");
+        let mut value = serde_json::to_value(StateFile {
+            sessions: vec![info(Some("/x"))],
+            ..StateFile::default()
+        })
+        .unwrap();
+        value["sessions"][0].as_object_mut().unwrap().remove("cwd");
+        fs::write(path(&dir), value.to_string()).unwrap();
+        let loaded = load(&dir).unwrap();
+        assert_eq!(loaded.sessions.len(), 1);
+        assert_eq!(loaded.sessions[0].cwd, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cwd_round_trips() {
+        let dir = temp_dir("rt");
+        let state = StateFile {
+            sessions: vec![info(Some("/tmp/a b"))],
+            ..StateFile::default()
+        };
+        save(&dir, &state).unwrap();
+        assert_eq!(load(&dir).unwrap(), state);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

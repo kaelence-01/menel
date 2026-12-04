@@ -181,6 +181,7 @@ impl App {
     ) -> Self {
         let zoom = config::load_zoom(std::env::consts::OS).unwrap_or(config.font_size);
         let mut state = State::new();
+        state.set_home(user_home());
         if !messages.is_empty() {
             state.set_banner(messages.join("; "), Instant::now());
         }
@@ -571,9 +572,7 @@ impl App {
     }
 
     fn spawn(&mut self, shell: &str, cwd: Option<&str>, name: Option<&str>) {
-        let home = std::env::var("USERPROFILE")
-            .or_else(|_| std::env::var("HOME"))
-            .ok();
+        let home = user_home();
         let spec =
             self.state
                 .new_session_spec(std::env::consts::OS, shell, cwd, name, home.as_deref());
@@ -584,10 +583,17 @@ impl App {
 
     fn toggle_palette(&mut self) {
         if self.palette.take().is_none() {
+            let env_shell = std::env::var("SHELL").ok();
+            let here = self.state.here(
+                &self.default_shell(),
+                env_shell.as_deref(),
+                std::env::consts::OS,
+            );
             let entries = palette::entries(
                 &self.default_shell(),
                 &self.config.profiles,
                 std::env::consts::OS,
+                here,
             );
             self.palette = Some(Palette::new(entries));
             self.held = None;
@@ -1362,6 +1368,12 @@ impl ApplicationHandler<UserEvent> for App {
             _ => {}
         }
     }
+}
+
+fn user_home() -> Option<String> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
 }
 
 #[cfg(test)]

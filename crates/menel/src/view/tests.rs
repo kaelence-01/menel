@@ -60,6 +60,7 @@ fn pane(id: u64, focused: bool) -> PaneView {
     PaneView {
         kind_label: String::new(),
         agent: None,
+        folder: None,
         cpu_pct: None,
         rss_bytes: None,
         session: SessionId(id),
@@ -340,6 +341,24 @@ fn header_draws_the_lockup_and_the_title_only_when_set() {
     };
     assert_eq!(drawn(""), (true, true, false));
     assert_eq!(drawn("web"), (true, true, true));
+}
+
+#[test]
+fn pane_header_shows_the_folder_in_place_of_the_kind() {
+    let shown = |folder: Option<&str>| {
+        let mut vm = sample();
+        for p in &mut vm.panes {
+            p.kind_label = "wsl".into();
+            p.folder = folder.map(str::to_owned);
+        }
+        let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
+        (
+            text_with(&frame, "~/src/api").is_some(),
+            text_with(&frame, "wsl").is_some(),
+        )
+    };
+    assert_eq!(shown(Some("~/src/api")), (true, false));
+    assert_eq!(shown(None), (false, true));
 }
 
 #[test]

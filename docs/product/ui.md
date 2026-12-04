@@ -72,5 +72,3 @@ de diseño*.
 - **Light theme.** Tokens are named by role, so a second palette can replace the values.
 - **The `.exe` icon resource.** It comes with the installer (ADR-0008). The window icon is
   already drawn from the symbol.
-- **The session's folder in pane headers.** It needs OSC 7; until then the header shows the
-  session kind.

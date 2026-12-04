@@ -12,6 +12,7 @@ use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
 
 use crate::grid::{GridSnapshot, Modes, Theme};
+use crate::signals;
 use crate::{EngineEvent, Link, MAX_CLIPBOARD_BYTES, MAX_TEXT_RANGE_LINES, TerminalEngine};
 
 mod render;
@@ -157,6 +158,9 @@ pub struct AlacrittyEngine {
     listener: Listener,
     /// Events already resolved, in order.
     ready: Vec<EngineEvent>,
+    /// Alacritty ignores OSC 7 and OSC 9;9, so working-directory reports are read from the raw
+    /// stream.
+    cwd_scanner: signals::Scanner,
     cols: u16,
     rows: u16,
     /// Shown content may have changed since the last `take_dirty`.
@@ -198,6 +202,7 @@ impl AlacrittyEngine {
             parser: Processor::new(),
             listener,
             ready: Vec::new(),
+            cwd_scanner: signals::Scanner::new(),
             cols,
             rows,
             dirty: true,
@@ -381,6 +386,12 @@ impl TerminalEngine for AlacrittyEngine {
     fn feed(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
         self.resolve_pending();
+        // Bell comes from Alacritty and notifications belong to the host's agent detector.
+        for signal in self.cwd_scanner.push(bytes) {
+            if let signals::Signal::WorkingDir(path) = signal {
+                self.ready.push(EngineEvent::WorkingDir(path));
+            }
+        }
         self.dirty |= !bytes.is_empty();
     }
 
