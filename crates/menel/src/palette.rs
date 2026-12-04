@@ -71,13 +71,27 @@ fn shortcut_entry(label: &str, hint: &str, shortcut: Shortcut) -> Entry {
 }
 
 /// The command list for this machine. `default_shell` is the resolved default `shell` value;
-/// `os` is `std::env::consts::OS`.
-pub fn entries(default_shell: &str, profiles: &[Profile], os: &str) -> Vec<Entry> {
+/// `os` is `std::env::consts::OS`. `here` is the focused session's `(shell, cwd, display folder)`
+/// and adds "New session here".
+pub fn entries(
+    default_shell: &str,
+    profiles: &[Profile],
+    os: &str,
+    here: Option<(String, String, String)>,
+) -> Vec<Entry> {
     let mut list = vec![shortcut_entry(
         "New session",
         "Ctrl+Shift+T",
         Shortcut::NewSession,
     )];
+    if let Some((shell, cwd, shown)) = here {
+        let action = Action::NewSession {
+            shell,
+            cwd: Some(cwd),
+            name: None,
+        };
+        list.push(entry("New session here", &shown, EntryKind::Run(action)));
+    }
     if os == "windows" {
         for (label, shell) in [
             ("New session: WSL", "wsl"),
@@ -417,13 +431,13 @@ mod tests {
     }
 
     fn palette() -> Palette {
-        Palette::new(entries("wsl", &[], "windows"))
+        Palette::new(entries("wsl", &[], "windows", None))
     }
 
     #[test]
     fn windows_and_linux_lists() {
-        let win = entries("wsl", &[], "windows");
-        let lin = entries("bash", &[], "linux");
+        let win = entries("wsl", &[], "windows", None);
+        let lin = entries("bash", &[], "linux", None);
         assert_eq!(win.len(), 20);
         assert_eq!(lin.len(), 16);
         assert_eq!(win[0].label, "New session");
@@ -444,6 +458,30 @@ mod tests {
     }
 
     #[test]
+    fn new_session_here_follows_the_focused_folder() {
+        let here = (
+            "wsl:Ubuntu".to_owned(),
+            "/home/u/src".to_owned(),
+            "~/src".to_owned(),
+        );
+        let list = entries("bash", &[], "linux", Some(here));
+        assert_eq!(list[0].label, "New session");
+        assert_eq!(list[1].label, "New session here");
+        assert_eq!(list[1].hint, "~/src");
+        assert_eq!(
+            list[1].what,
+            EntryKind::Run(Action::NewSession {
+                shell: "wsl:Ubuntu".into(),
+                cwd: Some("/home/u/src".into()),
+                name: None
+            })
+        );
+        let without = entries("bash", &[], "linux", None);
+        assert!(without.iter().all(|e| e.label != "New session here"));
+        assert_eq!(without.len() + 1, list.len());
+    }
+
+    #[test]
     fn profiles_map_to_sessions() {
         let profiles = [
             Profile {
@@ -457,7 +495,7 @@ mod tests {
                 cwd: None,
             },
         ];
-        let list = entries("bash", &profiles, "linux");
+        let list = entries("bash", &profiles, "linux", None);
         assert_eq!(list[1].label, "Profile: api");
         assert_eq!(list[1].hint, "~/api");
         assert_eq!(

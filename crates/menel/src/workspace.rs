@@ -92,6 +92,7 @@ mod tests {
             created_ms: id,
             pid: None,
             last_seq: 0,
+            cwd: None,
         }
     }
 

@@ -301,6 +301,16 @@ fn sessions() -> Vec<SessionRow> {
     s
 }
 
+/// Folders for the sample sessions; the others show the kind label.
+fn gallery_folder(id: u64) -> Option<String> {
+    match id {
+        1 => Some("~/kaelence/menel".into()),
+        2 => Some("~/src/shop-api".into()),
+        3 => Some(r"…\shop\web\dist".into()),
+        _ => None,
+    }
+}
+
 fn pane(row: &SessionRow, grid: Arc<GridSnapshot>, focused: bool) -> PaneView {
     PaneView {
         session: row.id,
@@ -309,6 +319,7 @@ fn pane(row: &SessionRow, grid: Arc<GridSnapshot>, focused: bool) -> PaneView {
         status: row.status.clone(),
         kind_label: row.kind_label.clone(),
         agent: row.agent.clone(),
+        folder: gallery_folder(row.id.0),
         cpu_pct: row.cpu_pct,
         rss_bytes: row.rss_bytes,
         grid: Some(grid),

@@ -537,6 +537,42 @@ fn bell_reaches_attached_and_unattached_clients() {
 }
 
 #[test]
+fn working_dir_reports_broadcast_only_on_change() {
+    if is_windows() {
+        return;
+    }
+    let host = Host::start("cwd");
+    let mut a = host.client("a");
+    let script = concat!(
+        r"printf '\033]7;file://h/tmp/a%%20b\007'; ",
+        r"printf '\033]7;file://h/tmp/a%%20b\007'; ",
+        r"printf '\033]7;file://h/tmp/c\007'; ",
+        "sleep 2",
+    );
+    let mut spec = shell_spec("cwd");
+    spec.args = vec!["-c".into(), script.into()];
+    spec.cwd = Some("/".into());
+    a.send(ClientMsg::Spawn(spec));
+    let info = a.expect(|m| match m {
+        HostMsg::SessionCreated(i) => Some(i.clone()),
+        HostMsg::Error { message, .. } => panic!("spawn failed: {message}"),
+        _ => None,
+    });
+    assert_eq!(info.cwd, None);
+    let next_cwd = |a: &Client| {
+        a.expect(|m| match m {
+            HostMsg::SessionCwd { session, cwd } if *session == info.id => Some(cwd.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(next_cwd(&a), "/tmp/a b");
+    assert_eq!(next_cwd(&a), "/tmp/c");
+    let listed = a.list();
+    let s = listed.iter().find(|s| s.id == info.id).unwrap();
+    assert_eq!(s.cwd.as_deref(), Some("/tmp/c"));
+}
+
+#[test]
 fn rename_refusals_answer_errors() {
     let host = Host::start("rename-bad");
     let mut a = host.client("a");
@@ -784,6 +820,7 @@ fn restart_marks_running_sessions_lost() {
         created_ms: 1,
         pid: Some(4242),
         last_seq: 10,
+        cwd: None,
     };
     let file = StateFile {
         version: 1,

@@ -546,6 +546,7 @@ fn cmd_ls(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
                 ag,
                 metrics.cpu(s.id).map_or("-".into(), |x| format!("{x:.1}")),
                 metrics.rss(s.id).map_or("-".into(), format::bytes_str),
+                s.cwd.clone().unwrap_or_else(|| "-".into()),
             ]
         })
         .collect();
@@ -553,7 +554,7 @@ fn cmd_ls(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
         io.out,
         &format::render_table(
             &[
-                "ID", "NAME", "KIND", "STATE", "SIZE", "PID", "AGENTS", "CPU%", "RSS",
+                "ID", "NAME", "KIND", "STATE", "SIZE", "PID", "AGENTS", "CPU%", "RSS", "CWD",
             ],
             &rows,
         ),
@@ -979,6 +980,11 @@ fn event_of(m: &HostMsg, metrics: bool, now: u64) -> Option<(&'static str, Value
             json!({"session": session.0, "name": name}),
             format!("session={} name={name}", session.0),
         ),
+        HostMsg::SessionCwd { session, cwd } => (
+            "session_cwd",
+            json!({"session": session.0, "cwd": cwd}),
+            format!("session={} cwd={cwd}", session.0),
+        ),
         HostMsg::Bell { session } => (
             "bell",
             json!({"session": session.0}),
@@ -1103,5 +1109,13 @@ mod tests {
         let (name, _, text) = event_of(&renamed, false, 0).unwrap();
         assert_eq!(name, "session_renamed");
         assert_eq!(text, "session=7 name=n");
+        let cwd = HostMsg::SessionCwd {
+            session,
+            cwd: "/tmp/a b".into(),
+        };
+        let (name, json, text) = event_of(&cwd, false, 0).unwrap();
+        assert_eq!(name, "session_cwd");
+        assert_eq!(json["cwd"], "/tmp/a b");
+        assert_eq!(text, "session=7 cwd=/tmp/a b");
     }
 }

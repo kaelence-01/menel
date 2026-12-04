@@ -163,6 +163,8 @@ pub struct State {
     cores: u32,
     host_pid: Option<u32>,
     overhead: Overhead,
+    /// The user's home on this machine, to show a native session's folder as `~`.
+    home: Option<String>,
 }
 
 impl Default for State {
@@ -199,6 +201,86 @@ fn is_relative_path(cwd: &str) -> bool {
     let b = cwd.as_bytes();
     let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
     !(cwd.starts_with(['/', '~', '\\']) || drive)
+}
+
+/// A path split into its root (`/`, `C:\`, `\\`, or empty for a relative path) and components.
+fn split_path(path: &str) -> (&str, Vec<&str>) {
+    let is_sep = |c: char| c == '/' || c == '\\';
+    let b = path.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    let after_drive = if drive { 2 } else { 0 };
+    let lead = path[after_drive..]
+        .find(|c| !is_sep(c))
+        .unwrap_or(path.len() - after_drive);
+    // A drive keeps only one separator; a rooted Unix path is just `/`, a UNC path `\\`.
+    let root_len = match (drive, path[after_drive..].starts_with("\\\\")) {
+        (true, _) => after_drive + lead.min(1),
+        (false, true) => 2,
+        (false, false) => lead.min(1),
+    };
+    let rest = path[root_len..].trim_start_matches(is_sep);
+    (
+        &path[..root_len],
+        rest.split(is_sep).filter(|c| !c.is_empty()).collect(),
+    )
+}
+
+fn is_windows_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.contains('\\') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
+/// Folder as shown in a pane header: the home as `~`, and only the last three components when
+/// the path is deeper. `cwd` is a path in the session's own system and keeps its separators;
+/// `home` is the app's home, which only a native session shares.
+fn display_folder(cwd: &str, kind: &SessionKind, home: Option<&str>) -> String {
+    const KEEP: usize = 3;
+    let sep = cwd.chars().find(|c| matches!(c, '/' | '\\')).unwrap_or('/');
+    let (root, comps) = split_path(cwd);
+    let mut under_home = None;
+    match kind {
+        SessionKind::Wsl { .. } if root == "/" => match comps.as_slice() {
+            ["home", _, rest @ ..] | ["root", rest @ ..] => under_home = Some(rest.to_vec()),
+            _ => {}
+        },
+        SessionKind::Wsl { .. } => {}
+        SessionKind::Native => {
+            if let Some(home) = home.filter(|h| !h.is_empty()) {
+                let fold = is_windows_path(cwd) || is_windows_path(home);
+                let same = |a: &str, b: &str| {
+                    if fold {
+                        a.replace('\\', "/")
+                            .eq_ignore_ascii_case(&b.replace('\\', "/"))
+                    } else {
+                        a == b
+                    }
+                };
+                let (home_root, home_comps) = split_path(home);
+                if !home_comps.is_empty()
+                    && same(root, home_root)
+                    && comps.len() >= home_comps.len()
+                    && home_comps.iter().zip(&comps).all(|(h, c)| same(h, c))
+                {
+                    under_home = Some(comps[home_comps.len()..].to_vec());
+                }
+            }
+        }
+    }
+    let (head, comps) = match under_home {
+        Some(rest) => ("~", rest),
+        None => (root, comps),
+    };
+    let tail = |parts: &[&str]| parts.join(&sep.to_string());
+    if comps.len() > KEEP {
+        return format!("…{sep}{}", tail(&comps[comps.len() - KEEP..]));
+    }
+    match (head, comps.is_empty()) {
+        ("~", true) => "~".into(),
+        ("~", false) => format!("~{sep}{}", tail(&comps)),
+        (root, true) => root.to_owned(),
+        (root, false) if root.ends_with(['/', '\\']) => format!("{root}{}", tail(&comps)),
+        (root, false) => format!("{root}{sep}{}", tail(&comps)),
+    }
 }
 
 /// New offset after moving `delta` items towards the top, clamped to `0 ..= len - 1`, and whether
@@ -336,6 +418,7 @@ impl State {
             cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
             host_pid: None,
             overhead: Overhead::default(),
+            home: None,
         }
     }
 
@@ -523,6 +606,11 @@ impl State {
                     }
                 }
             }
+            HostMsg::SessionCwd { session, cwd } => {
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    s.info.cwd = Some(cwd);
+                }
+            }
         }
         self.close_search_if_orphaned();
         out
@@ -535,7 +623,8 @@ impl State {
             match ev {
                 EngineEvent::Title(t) => s.title = Some(t),
                 EngineEvent::ResetTitle => s.title = None,
-                EngineEvent::Bell | EngineEvent::Reply(_) => {}
+                // The host tracks the folder and sends `SessionCwd`.
+                EngineEvent::Bell | EngineEvent::Reply(_) | EngineEvent::WorkingDir(_) => {}
                 EngineEvent::ClipboardStore(text) => {
                     if keep_copies {
                         s.clipboard.push(text);
@@ -860,6 +949,42 @@ impl State {
             env: Vec::new(),
             size: NEW_SESSION_SIZE,
         }
+    }
+
+    pub fn set_home(&mut self, home: Option<String>) {
+        self.home = home;
+    }
+
+    /// What "New session here" needs, from the focused session: the shell that gives the same
+    /// kind of session, its folder and the folder as displayed. `None` while the session is
+    /// finished or has not reported a folder. `env_shell` is the `SHELL` value, read by the app.
+    pub fn here(
+        &self,
+        default_shell: &str,
+        env_shell: Option<&str>,
+        os: &str,
+    ) -> Option<(String, String, String)> {
+        let s = self.sessions.get(&self.focused?)?;
+        let cwd = s.info.cwd.as_deref().filter(|c| !c.is_empty())?;
+        if !is_active(s.info.state) {
+            return None;
+        }
+        let shell = match &s.info.kind {
+            SessionKind::Wsl { distro } if distro.is_empty() => "wsl".to_owned(),
+            SessionKind::Wsl { distro } => format!("wsl:{distro}"),
+            SessionKind::Native => {
+                if matches!(
+                    menel_workspace::resolve_shell(default_shell, os).0,
+                    SessionKind::Native
+                ) {
+                    default_shell.to_owned()
+                } else {
+                    menel_workspace::default_shell_for(os, env_shell)
+                }
+            }
+        };
+        let shown = display_folder(cwd, &s.info.kind, self.home.as_deref());
+        Some((shell, cwd.to_owned(), shown))
     }
 
     /// Whether the focused session is still running, so closing it destroys work and needs the
@@ -1331,6 +1456,10 @@ impl State {
                     .get(&id)
                     .map(|s| (kind_label(&s.info.kind), s.cpu_pct, s.rss))
                     .unwrap_or_default();
+                let folder = self.sessions.get(&id).and_then(|s| {
+                    let cwd = s.info.cwd.as_deref()?;
+                    Some(display_folder(cwd, &s.info.kind, self.home.as_deref()))
+                });
                 let note = self
                     .sessions
                     .get(&id)
@@ -1373,6 +1502,7 @@ impl State {
                 PaneView {
                     kind_label: kind,
                     agent,
+                    folder,
                     cpu_pct,
                     rss_bytes,
                     session: id,
@@ -1495,11 +1625,152 @@ mod tests {
             created_ms: id,
             pid: None,
             last_seq: 0,
+            cwd: None,
         }
     }
 
     fn sid(n: u64) -> SessionId {
         SessionId(n)
+    }
+
+    fn wsl() -> SessionKind {
+        SessionKind::Wsl {
+            distro: "Ubuntu".into(),
+        }
+    }
+
+    #[test]
+    fn wsl_folders_fold_any_linux_home_into_a_tilde() {
+        let f = |p: &str| display_folder(p, &wsl(), Some(r"C:\Users\dev"));
+        assert_eq!(f("/home/ramosmg/src/api"), "~/src/api");
+        assert_eq!(f("/home/ramosmg"), "~");
+        assert_eq!(f("/home/ramosmg/"), "~");
+        assert_eq!(f("/root"), "~");
+        assert_eq!(f("/root/x"), "~/x");
+        assert_eq!(f("/home"), "/home");
+        assert_eq!(f("/srv/data"), "/srv/data");
+        assert_eq!(f("/"), "/");
+    }
+
+    #[test]
+    fn native_folders_fold_the_home_at_a_component_boundary() {
+        let win = |p: &str| display_folder(p, &SessionKind::Native, Some(r"C:\Users\dev"));
+        assert_eq!(win(r"C:\Users\dev"), "~");
+        assert_eq!(win(r"C:\Users\dev\src"), r"~\src");
+        assert_eq!(win("c:/users/DEV/src"), "~/src");
+        assert_eq!(win(r"C:\Users\developer\src"), r"C:\Users\developer\src");
+        assert_eq!(win(r"D:\Users\dev"), r"D:\Users\dev");
+        let unix = |p: &str| display_folder(p, &SessionKind::Native, Some("/home/u"));
+        assert_eq!(unix("/home/u/x"), "~/x");
+        assert_eq!(unix("/home/U/x"), "/home/U/x");
+        assert_eq!(unix("/home/ux"), "/home/ux");
+        assert_eq!(
+            display_folder("/home/u/x", &SessionKind::Native, None),
+            "/home/u/x"
+        );
+    }
+
+    #[test]
+    fn deep_folders_keep_the_last_three_components() {
+        let n = SessionKind::Native;
+        assert_eq!(display_folder("/home/u/a/b/c", &wsl(), None), "~/a/b/c");
+        assert_eq!(display_folder("/home/u/a/b/c/d/e", &wsl(), None), "…/c/d/e");
+        assert_eq!(display_folder(r"C:\a\b\c\d", &n, None), r"…\b\c\d");
+        assert_eq!(display_folder(r"C:\a\b\c", &n, None), r"C:\a\b\c");
+        assert_eq!(display_folder("/a/b/c/d", &n, None), "…/b/c/d");
+    }
+
+    #[test]
+    fn trailing_separators_go_but_a_bare_root_stays() {
+        let n = SessionKind::Native;
+        assert_eq!(display_folder("/srv/x/", &n, None), "/srv/x");
+        assert_eq!(display_folder(r"C:\src\", &n, None), r"C:\src");
+        assert_eq!(display_folder(r"C:\", &n, None), r"C:\");
+        assert_eq!(display_folder("/", &n, None), "/");
+    }
+
+    fn focused_with(kind: SessionKind, state: SessionState, cwd: Option<&str>) -> State {
+        let mut st = State::new();
+        let mut i = info(1, "s1");
+        i.kind = kind;
+        i.state = state;
+        i.cwd = cwd.map(str::to_owned);
+        st.apply(HostMsg::Sessions(vec![i]));
+        st.focused = Some(sid(1));
+        st.set_home(Some(r"C:\Users\dev".into()));
+        st
+    }
+
+    #[test]
+    fn here_follows_the_focused_session() {
+        let run = SessionState::Running;
+        let st = focused_with(wsl(), run, Some("/home/u/src"));
+        assert_eq!(
+            st.here("powershell", None, "windows"),
+            Some(("wsl:Ubuntu".into(), "/home/u/src".into(), "~/src".into()))
+        );
+        let st = focused_with(SessionKind::Native, run, Some(r"C:\Users\dev\x"));
+        assert_eq!(
+            st.here("pwsh", None, "windows"),
+            Some(("pwsh".into(), r"C:\Users\dev\x".into(), r"~\x".into()))
+        );
+        // A WSL default cannot open a native folder: fall back to the platform shell.
+        assert_eq!(
+            st.here("wsl", None, "windows").map(|h| h.0),
+            Some("powershell".into())
+        );
+        assert_eq!(
+            st.here("wsl", Some("/bin/zsh"), "linux").map(|h| h.0),
+            Some("/bin/zsh".into())
+        );
+    }
+
+    #[test]
+    fn here_needs_a_folder_and_a_live_session() {
+        let st = focused_with(SessionKind::Native, SessionState::Running, None);
+        assert_eq!(st.here("pwsh", None, "windows"), None);
+        let st = focused_with(
+            SessionKind::Native,
+            SessionState::Exited(Some(0)),
+            Some(r"C:\x"),
+        );
+        assert_eq!(st.here("pwsh", None, "windows"), None);
+        assert_eq!(State::new().here("pwsh", None, "windows"), None);
+    }
+
+    #[test]
+    fn pane_folder_comes_from_the_reported_cwd() {
+        let mut st = focused_with(wsl(), SessionState::Running, None);
+        assert_eq!(st.view_model(Instant::now()).panes[0].folder, None);
+        st.apply(HostMsg::SessionCwd {
+            session: sid(1),
+            cwd: "/home/u/src/api".into(),
+        });
+        let vm = st.view_model(Instant::now());
+        assert_eq!(vm.panes[0].folder.as_deref(), Some("~/src/api"));
+    }
+
+    #[test]
+    fn absolute_paths_reach_the_spec_unchanged() {
+        let mut st = State::new();
+        let w = st.new_session_spec(
+            "windows",
+            "wsl:Ubuntu",
+            Some("/home/u/src/api"),
+            None,
+            Some(r"C:\Users\dev"),
+        );
+        assert_eq!(w.cwd.as_deref(), Some("/home/u/src/api"));
+        let n = st.new_session_spec(
+            "windows",
+            "powershell",
+            Some(r"C:\Users\dev\src"),
+            None,
+            Some(r"C:\Users\dev"),
+        );
+        assert_eq!(n.cwd.as_deref(), Some(r"C:\Users\dev\src"));
+        let n = st.new_session_spec("windows", "powershell", Some("C:/src"), None, None);
+        assert_eq!(n.cwd.as_deref(), Some("C:/src"));
     }
 
     fn with_sessions(n: u64) -> State {

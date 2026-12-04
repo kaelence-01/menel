@@ -1,5 +1,6 @@
 //! Streaming scanner for terminal signals that `alacritty_terminal` does not surface: BEL and the
-//! desktop-notification sequences OSC 9 and OSC 777.
+//! desktop-notification sequences OSC 9 and OSC 777, and the working-directory reports OSC 7 and
+//! OSC 9;9.
 //!
 //! The scanner only observes bytes; it never alters or drops them. It is pure and bounded: each
 //! OSC string is capped at [`MAX_SEQUENCE_LEN`] bytes, longer ones are discarded without a signal.
@@ -24,6 +25,9 @@ pub enum Signal {
         /// Notification body.
         body: String,
     },
+    /// The shell's working directory: OSC 7 (`file://host/path`, percent-decoded, host ignored)
+    /// or ConEmu's OSC 9;9 (`9;9;"C:\path"`, quotes optional).
+    WorkingDir(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,10 +52,12 @@ enum State {
 /// (ST); CAN and SUB abort a sequence.
 ///
 /// - OSC 9 is `ESC ] 9 ; text ST`. ConEmu/Windows Terminal reuse OSC 9 for non-notification
-///   subcommands (`9;4;` progress, `9;9;` working directory, and others numbered 1 to 12); these
-///   are ignored so they do not show up as notifications.
+///   subcommands (`9;4;` progress and others numbered 1 to 12); these are ignored so they do not
+///   show up as notifications, except `9;9;` (working directory, see below).
 /// - OSC 777 is `ESC ] 777 ; notify ; title ; body ST`; the body may contain `;`. Other OSC 777
 ///   extensions are ignored.
+/// - OSC 7 is `ESC ] 7 ; file://host/path ST`; OSC 9;9 is `ESC ] 9 ; 9 ; path ST`. Both yield
+///   [`Signal::WorkingDir`].
 #[derive(Debug, Default)]
 pub struct Scanner {
     state: State,
@@ -156,6 +162,9 @@ fn parse_osc(payload: &[u8]) -> Option<Signal> {
     if let Some(rest) = payload.strip_prefix(b"9;") {
         return parse_osc9(rest);
     }
+    if let Some(rest) = payload.strip_prefix(b"7;file://") {
+        return parse_osc7(rest);
+    }
     let rest = payload.strip_prefix(b"777;notify;")?;
     let text = String::from_utf8_lossy(rest);
     let (title, body) = match text.split_once(';') {
@@ -168,7 +177,69 @@ fn parse_osc(payload: &[u8]) -> Option<Signal> {
     })
 }
 
+/// `rest` is what follows `7;file://`: `<host>/<path>` with an optional (ignored) host.
+fn parse_osc7(rest: &[u8]) -> Option<Signal> {
+    let path = &rest[rest.iter().position(|&b| b == b'/')?..];
+    let decoded = percent_decode(path);
+    let mut path = String::from_utf8_lossy(&decoded).into_owned();
+    // `file:///C:/Users/x` carries the drive after the URL's root slash.
+    let b = path.as_bytes();
+    if b.len() >= 3
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && b[2] == b':'
+        && b.get(3).is_none_or(|&c| c == b'/')
+    {
+        path.remove(0);
+        // A bare `C:` means the drive's current folder on Windows, not its root.
+        if path.len() == 2 {
+            path.push('/');
+        }
+    }
+    (!path.is_empty()).then_some(Signal::WorkingDir(path))
+}
+
+/// Decodes `%XX` escapes; a malformed escape is kept literally.
+fn percent_decode(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let escaped = (input[i] == b'%')
+            .then(|| input.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| Some(hex_digit(h[0])? << 4 | hex_digit(h[1])?));
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(input[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    char::from(b).to_digit(16).map(|d| d as u8)
+}
+
+/// `rest` is what follows `9;9;`; ConEmu may wrap the path in double quotes.
+fn parse_conemu_cwd(rest: &[u8]) -> Option<Signal> {
+    let path = String::from_utf8_lossy(rest);
+    let path = path
+        .strip_prefix('"')
+        .and_then(|p| p.strip_suffix('"'))
+        .unwrap_or(&path);
+    (!path.is_empty()).then(|| Signal::WorkingDir(path.to_owned()))
+}
+
 fn parse_osc9(rest: &[u8]) -> Option<Signal> {
+    if let Some(path) = rest.strip_prefix(b"9;") {
+        return parse_conemu_cwd(path);
+    }
     // ConEmu subcommands: a number 1..=12 followed by `;` or the end of the payload.
     let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
     if (1..=2).contains(&digits)
@@ -230,10 +301,55 @@ mod tests {
     fn osc9_progress_and_conemu_subcommands_are_ignored() {
         assert_eq!(scan(b"\x1b]9;4;1;50\x07"), []);
         assert_eq!(scan(b"\x1b]9;4\x07"), []);
-        assert_eq!(scan(b"\x1b]9;9;C:\\work\x1b\\"), []);
+        assert_eq!(
+            scan(b"\x1b]9;9;C:\\work\x1b\\"),
+            [Signal::WorkingDir("C:\\work".into())]
+        );
         // Not a subcommand: text that merely starts with digits.
         assert_eq!(scan(b"\x1b]9;42 files\x07"), [notify(None, "42 files")]);
         assert_eq!(scan(b"\x1b]9;\x07"), []);
+    }
+
+    fn cwd(path: &str) -> Signal {
+        Signal::WorkingDir(path.to_owned())
+    }
+
+    #[test]
+    fn osc7_with_both_terminators_and_empty_host() {
+        assert_eq!(scan(b"\x1b]7;file://host/home/u\x07"), [cwd("/home/u")]);
+        assert_eq!(scan(b"\x1b]7;file://host/home/u\x1b\\"), [cwd("/home/u")]);
+        assert_eq!(scan(b"\x1b]7;file:///tmp\x07"), [cwd("/tmp")]);
+    }
+
+    #[test]
+    fn osc7_percent_decoding() {
+        assert_eq!(scan(b"\x1b]7;file:///a%20b\x07"), [cwd("/a b")]);
+        assert_eq!(scan(b"\x1b]7;file:///a/%C3%B1\x07"), [cwd("/a/\u{f1}")]);
+        assert_eq!(scan(b"\x1b]7;file:///a%zz%4\x07"), [cwd("/a%zz%4")]);
+    }
+
+    #[test]
+    fn osc7_windows_drive_loses_the_leading_slash() {
+        assert_eq!(scan(b"\x1b]7;file:///C:/Users/a\x07"), [cwd("C:/Users/a")]);
+        assert_eq!(scan(b"\x1b]7;file:///C:\x07"), [cwd("C:/")]);
+        assert_eq!(scan(b"\x1b]7;file:///Cx/a\x07"), [cwd("/Cx/a")]);
+    }
+
+    #[test]
+    fn osc7_ignores_other_schemes_and_empty_paths() {
+        assert_eq!(scan(b"\x1b]7;kitty-shell-cwd://host/tmp\x07"), []);
+        assert_eq!(scan(b"\x1b]7;file://host\x07"), []);
+        assert_eq!(scan(b"\x1b]7;file://\x07"), []);
+        assert_eq!(scan(b"\x1b]7;\x07"), []);
+    }
+
+    #[test]
+    fn osc9_9_quoted_and_unquoted() {
+        assert_eq!(scan(b"\x1b]9;9;\"C:\\work\"\x07"), [cwd("C:\\work")]);
+        assert_eq!(scan(b"\x1b]9;9;/home/u\x07"), [cwd("/home/u")]);
+        assert_eq!(scan(b"\x1b]9;9;\"C:\\half\x07"), [cwd("\"C:\\half")]);
+        assert_eq!(scan(b"\x1b]9;9;\x07"), []);
+        assert_eq!(scan(b"\x1b]9;9\x07"), []);
     }
 
     #[test]
@@ -248,11 +364,12 @@ mod tests {
 
     #[test]
     fn split_at_every_position() {
-        let input = b"x\x07\x1b]777;notify;T;B\x1b\\y\x1b]9;hello\x07\x1b]9;4;3\x07\x07";
+        let input = b"x\x07\x1b]777;notify;T;B\x1b\\y\x1b]9;hello\x07\x1b]9;4;3\x07\x1b]7;file://h/a%20b\x1b\\\x07";
         let expected = [
             Signal::Bell,
             notify(Some("T"), "B"),
             notify(None, "hello"),
+            cwd("/a b"),
             Signal::Bell,
         ];
         assert_eq!(scan(input), expected);
