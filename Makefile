@@ -12,7 +12,8 @@ TARGETS := x86_64-pc-windows-gnu x86_64-unknown-linux-gnu x86_64-apple-darwin
 DEVLOG_VERIFY := .claude/skills/devlog/scripts/verify.sh
 
 .PHONY: help sync start check push pr merge finish push-pr push-pr-merge merge-finish ship prune \
-	fmt fmt-check lint test check-targets portability devlog ci dev-install dev-install-check dev-build run
+	fmt fmt-check lint test check-targets portability devlog ci dev-install dev-install-check dev-build run \
+	release-prep promote release
 
 ##@ Git (develop is the integration branch; main only receives develop)
 
@@ -76,6 +77,17 @@ prune: ## Delete local branches already merged into develop (never main, develop
 		[ "$$(git rev-parse "$$b")" = "$$tip" ] && continue; \
 		git branch -d "$$b"; \
 	done
+
+##@ Release (docs/guide/releasing.md)
+
+release-prep: ## Branch chore/release-vX.Y.Z with the version set and the devlog closed: make release-prep bump=patch|minor|major | ver=vX.Y.Z [notes=file.md]
+	@bash scripts/release-prep.sh "$(bump)" "$(ver)" "$(notes)"
+
+promote: ## Bring develop into main (run by the author): PR with a merge commit, CI waited for, main and develop up to date
+	@PROMOTE_YES=$(yes) bash scripts/promote.sh
+
+release: ## Tag main with the workspace version and wait for GitHub Actions to publish it (run by the author)
+	@RELEASE_YES=$(yes) bash scripts/release.sh
 
 ##@ Rust
 
@@ -198,8 +210,16 @@ run: ## Install and open the app; trace=1 also records agent traces (docs/guide/
 
 ##@ Change log
 
+# A release branch (make release-prep) is documented by its release card, not by an entry: closing
+# the log marks every unreleased entry, so an entry written there could never pass verify.sh.
 devlog: ## Check the current branch's devlog entry against develop
 	@case "$(BRANCH)" in main|$(BASE)|"") echo "devlog: on '$(BRANCH)', nothing to check"; exit 0;; esac; \
+	case "$(BRANCH)" in chore/release-v*) \
+		card=docs/devlog/releases/$(patsubst chore/release-%,%,$(BRANCH)).md; \
+		git diff --name-only --diff-filter=A $(BASE)...HEAD -- "$$card" | grep -q . || { \
+			echo "release branch $(BRANCH): $$card must be added (make release-prep writes it)"; exit 1; }; \
+		echo "✓ release branch $(BRANCH): $$card"; exit 0;; \
+	esac; \
 	bash $(DEVLOG_VERIFY) --base $(BASE)
 
 help: ## Show this help
@@ -207,4 +227,4 @@ help: ## Show this help
 	/^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) } \
 	/^[a-z-]+:.*## / { printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 	@echo
-	@echo "Options: name= type=feature|fix|docs|chore  force=1  web=1  yes=1  nowait=1"
+	@echo "Options: name= type=feature|fix|docs|chore  force=1  web=1  yes=1  nowait=1  bump=patch|minor|major  ver=vX.Y.Z  notes="

@@ -44,16 +44,17 @@ sessions: open it again and they are still there. `menel-cli ls` lists them.
 
 ## Updating
 
+Download the newer archive from the repository's Releases page and unpack it. Then stop the
+host — **this ends the running sessions**, because Windows cannot replace a program while it
+runs — and repeat the copy steps of [First install](#first-install) from the new folder:
+
 ```powershell
-menel-cli update
+menel-cli shutdown
 ```
 
-It fetches the newest release, checks it, and replaces these files. **It stops the host first,
-which ends the running sessions** — Windows cannot replace a program while it runs. It asks
-before doing that.
+`menel-cli --version` prints the installed version.
 
-MENEL is distributed from a private repository, so updating needs a GitHub token with access to
-it: either `MENEL_UPDATE_TOKEN`, or being logged in with the `gh` CLI (`gh auth login`).
+A `menel-cli update` command that does all of this by itself is planned, not yet available.
 
 ## If Windows warns about the download
 
