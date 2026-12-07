@@ -115,7 +115,6 @@ pub fn build(
         panes::draw(&mut c, pane, geom, cfg.term_font_px);
     }
 
-    header(&mut c, vm, reg.header);
     command_line(&mut c, vm, reg.status);
     if let Some(s) = &vm.search
         && let Some((_, geom)) = vm
@@ -157,105 +156,40 @@ pub fn build_catalogue(
     c.frame
 }
 
-fn header(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
-    c.fill(area, VOID, 0.0);
-    let line = c.px(size::BORDER);
-    c.fill(
-        rect(area.x, area.y + area.h - line, area.w, line),
-        NEBULA,
-        0.0,
-    );
-    let cy = area.y + (area.h - line) / 2.0;
-
-    let mut x = area.x + c.px(space::XL);
-    x += ui::lockup(c, x, cy).w;
-    if !vm.update.current.is_empty() {
-        x += c.px(space::M);
-        x = version_mark(c, &vm.update, x, cy);
-    }
-    let has_title = !vm.title.is_empty();
-    if has_title {
-        x += c.px(space::XL);
-        let sep = c.px(space::XL);
-        c.fill(rect(x, cy - sep / 2.0, line, sep), NEBULA_2, 0.0);
-        x += line + c.px(space::XL);
-    }
-
-    // Right side, from the edge inwards.
-    let mut right = area.x + area.w - c.px(space::XL);
-    let top = cy - c.px(size::CONTROL_H) / 2.0;
-    let panel = ui::button(c, right, top, "Panel", ButtonKind::Secondary);
-    c.hit(panel, Hit::ToggleRightPanel);
-    right = panel.x - c.px(space::M);
-    let label = match vm.layout {
-        LayoutMode::Focus => "Grid",
-        LayoutMode::Grid => "Focus",
-    };
-    let layout = ui::button(c, right, top, label, ButtonKind::Secondary);
-    c.hit(layout, Hit::ToggleLayout);
-    right = layout.x - c.px(space::XL);
-
-    if let Some(o) = &vm.overhead {
-        let usage = format!(
-            "{} CPU · {}",
-            format_cpu(o.cpu_pct),
-            format_mem(o.rss_bytes)
-        );
-        let left = c.text_right(right, cy, &usage, text::DATA);
-        let left = c.text_right(left - c.px(space::S), cy, "MENEL", text::META);
-        right = left - c.px(space::XL);
-    }
-
-    let (dot, message) = match &vm.host {
-        HostStatus::Connected => (Dot::Done, "host connected".to_string()),
-        HostStatus::Connecting => (Dot::Waiting, "connecting…".to_string()),
-        HostStatus::Disconnected(why) => (Dot::Failed, format!("host offline: {why}")),
-    };
-    let (mark, gap) = (c.px(size::STATUS_MARK), c.px(space::S));
-    // The host message takes at most half of what is left, so the title always keeps a share.
-    let max_text = ((right - x) / 2.0 - mark - gap).max(0.0);
-    let tw = c.width(&message, text::META).min(max_text);
-    let tx = right - tw;
-    c.text(tx, cy, &message, text::META, Some(max_text));
-    ui::status_mark(c, tx - gap - mark / 2.0, cy, dot);
-
-    if has_title {
-        let room = (tx - gap - mark - c.px(space::XL) - x).max(0.0);
-        c.text(x, cy, &vm.title, text::DATA, Some(room));
-    }
-}
-
-/// Draws the version mark with its left edge at `x`; returns its right edge.
-fn version_mark(c: &mut Canvas<'_>, u: &UpdateView, x: f32, cy: f32) -> f32 {
+/// Draws the version mark with its left edge at `x`, ellipsized before `right`; returns its
+/// right edge.
+fn version_mark(c: &mut Canvas<'_>, u: &UpdateView, x: f32, cy: f32, right: f32) -> f32 {
     let start = x;
+    let room = |x: f32| Some((right - x).max(0.0));
     let current = format!("v{}", u.current);
     let clickable = match &u.state {
         UpdateState::Idle => {
-            return x + c.text(x, cy, &current, text::META.color(DIM), None);
+            return x + c.text(x, cy, &current, text::META.color(DIM), room(x));
         }
         UpdateState::Downloading { version, fraction } => {
             let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
-            let label = format!("Updating to v{version} · {pct}%");
-            return x + c.text(x, cy, &label, text::META, None);
+            // Short, so the percentage fits next to the lockup in the sidebar.
+            let label = format!("↓ v{version} · {pct}%");
+            return x + c.text(x, cy, &label, text::META, room(x));
         }
         UpdateState::Installing { version } => {
             let label = format!("Installing v{version}…");
-            return x + c.text(x, cy, &label, text::META, None);
+            return x + c.text(x, cy, &label, text::META, room(x));
         }
         UpdateState::Available { version, .. } => {
-            let mut x = x + c.text(x, cy, &current, text::META.color(DIM), None);
+            let mut x = x + c.text(x, cy, &current, text::META.color(DIM), room(x));
             x += c.px(space::XS);
             let next = format!("→ v{version}");
-            x += c.text(x, cy, &next, text::META.color(CYAN), None);
+            x += c.text(x, cy, &next, text::META.color(CYAN), room(x));
             x += c.px(space::S);
             let d = c.px(size::STATUS_MARK);
             c.fill(rect(x, cy - d / 2.0, d, d), CYAN, d / 2.0);
             x + d
         }
         UpdateState::Failed { .. } => {
-            let mut x = x + c.text(x, cy, &current, text::META.color(DIM), None);
+            let mut x = x + c.text(x, cy, &current, text::META.color(DIM), room(x));
             x += c.px(space::XS);
-            x + c.text(x, cy, "Update failed", text::META.color(FAILED), None)
+            x + c.text(x, cy, "Update failed", text::META.color(FAILED), room(x))
         }
     };
     let h = c.px(size::CONTROL_H);
@@ -288,19 +222,47 @@ fn command_line(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
     ui::kbd(c, button.x + button.w - pad - keys_w, cy, COMMAND_HINT);
     c.hit(button, Hit::OpenPalette);
 
-    let (hints, style) = match &vm.banner {
-        Some(b) => (b.as_str(), text::META.color(WAITING)),
-        None => (
-            "Ctrl+Shift+P commands · Ctrl+Shift+T new · Ctrl+Shift+F find · Ctrl+Tab next · Ctrl+= zoom",
-            text::META,
-        ),
+    // Right side, from the edge inwards.
+    let mut right = area.x + area.w - pad;
+    let top = cy - h / 2.0;
+    let panel = ui::button(c, right, top, "Panel", ButtonKind::Secondary);
+    c.hit(panel, Hit::ToggleRightPanel);
+    right = panel.x - c.px(space::M);
+    let label = match vm.layout {
+        LayoutMode::Focus => "Grid",
+        LayoutMode::Grid => "Focus",
     };
+    let layout = ui::button(c, right, top, label, ButtonKind::Secondary);
+    c.hit(layout, Hit::ToggleLayout);
+    right = layout.x - c.px(space::XL);
+
+    if let Some(o) = &vm.overhead {
+        let usage = format!(
+            "{} CPU · {}",
+            format_cpu(o.cpu_pct),
+            format_mem(o.rss_bytes)
+        );
+        let left = c.text_right(right, cy, &usage, text::DATA);
+        let left = c.text_right(left - c.px(space::S), cy, "MENEL", text::META);
+        right = left - c.px(space::XL);
+    }
+
     let x = button.x + button.w + c.px(space::XL);
-    c.text(
-        x,
-        cy,
-        hints,
-        style,
-        Some((area.x + area.w - pad - x).max(0.0)),
-    );
+    let (dot, message) = match &vm.host {
+        HostStatus::Connected => (Dot::Done, "host connected".to_string()),
+        HostStatus::Connecting => (Dot::Waiting, "connecting…".to_string()),
+        HostStatus::Disconnected(why) => (Dot::Failed, format!("host offline: {why}")),
+    };
+    let (mark, gap) = (c.px(size::STATUS_MARK), c.px(space::S));
+    // The host message takes at most half of what is left, so a banner always keeps a share.
+    let max_text = ((right - x) / 2.0 - mark - gap).max(0.0);
+    let tw = c.width(&message, text::META).min(max_text);
+    let tx = right - tw;
+    c.text(tx, cy, &message, text::META, Some(max_text));
+    ui::status_mark(c, tx - gap - mark / 2.0, cy, dot);
+
+    if let Some(b) = &vm.banner {
+        let room = (tx - gap - mark - c.px(space::XL) - x).max(0.0);
+        c.text(x, cy, b, text::META.color(WAITING), Some(room));
+    }
 }

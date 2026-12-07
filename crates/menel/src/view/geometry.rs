@@ -13,7 +13,6 @@ pub(crate) fn px(v: f32, scale: f32) -> f32 {
 /// Regions of the window.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Regions {
-    pub header: Rect,
     pub sidebar: Rect,
     pub right: Option<Rect>,
     pub centre: Rect,
@@ -29,12 +28,12 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     }
 }
 
-/// Splits the window into the full-width header and command line, and between them the body:
+/// Splits the window into the full-width command line at the bottom and above it the body:
 /// sidebar card, centre and optional right card, `size::GAP` apart and from the window edge.
 pub(crate) fn regions(width: f32, height: f32, show_right: bool, cfg: &ViewConfig) -> Regions {
     let s = cfg.scale;
     let gap = px(size::GAP, s);
-    let (hh, st) = (px(size::HEADER_H, s), px(size::STATUS_H, s));
+    let st = px(size::STATUS_H, s);
     let (sw, rw) = (
         px(size::SIDEBAR_W, s),
         if show_right {
@@ -43,12 +42,11 @@ pub(crate) fn regions(width: f32, height: f32, show_right: bool, cfg: &ViewConfi
             0.0
         },
     );
-    let (top, body_h) = (hh + gap, height - hh - st - 2.0 * gap);
+    let (top, body_h) = (gap, height - st - 2.0 * gap);
     let right = show_right.then(|| rect(width - gap - rw, top, rw, body_h));
     let centre_x = gap + sw + gap;
     let centre_right = right.map_or(width - gap, |r| r.x - gap);
     Regions {
-        header: rect(0.0, 0.0, width, hh),
         sidebar: rect(gap, top, sw, body_h),
         right,
         centre: rect(centre_x, top, centre_right - centre_x, body_h),
