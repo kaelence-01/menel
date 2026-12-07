@@ -5,6 +5,9 @@
 //! the installed binaries with rollback, installs the Linux guest into WSL and stops the host when
 //! the IPC protocol changes. The UI and `menel-cli update` are thin callers.
 //!
+//! After an update it also refreshes `DisplayVersion` in the setup's uninstall entry, and it holds
+//! the `Path` and WSL steps that `menel-cli setup` runs for the Windows setup (ADR-0011).
+//!
 //! OS-specific code: NOT allowed (ADR-006); the platform is read at runtime from
 //! [`std::env::consts`] and the console of `wsl.exe` is hidden through `menel-proc`.
 #![forbid(unsafe_code)]
@@ -14,6 +17,7 @@ mod host;
 mod http;
 mod install;
 mod manifest;
+mod setup;
 mod version;
 
 use std::fmt;
@@ -27,6 +31,10 @@ pub use http::{check, download, manifest_url, verify};
 pub use install::{Staged, cleanup_old, extract, install, is_install_dir};
 pub use manifest::{
     Asset, Manifest, Release, parse_manifest, platform_key, release_from, this_platform,
+};
+pub use setup::{
+    UNINSTALL_KEY, add_to_user_path, path_with, path_without, record_installed_version,
+    remove_from_user_path, wsl_available,
 };
 pub use version::Version;
 
@@ -159,6 +167,7 @@ fn apply_staged(
             Err(e) => guest_error = Some(e.to_string()),
         }
     }
+    setup::record_installed_version(&release.version.to_string());
     Ok(Applied {
         version: release.version,
         host_restarted,

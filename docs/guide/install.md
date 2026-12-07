@@ -1,6 +1,38 @@
 # Installing MENEL
 
-This archive holds one MENEL build: three Windows programs and one Linux program. They are one
+MENEL runs on 64-bit Windows 10 or 11. WSL is optional: Windows sessions work without it, and
+WSL sessions need it.
+
+## With the setup (recommended)
+
+1. Download **`MENEL-Setup.exe`**: it always points to the newest release,
+   <https://github.com/kaelence-01/menel/releases/latest/download/MENEL-Setup.exe>.
+2. Run it and click **Install**. It needs no administrator rights. If Windows says "Windows
+   protected your PC", see [If Windows warns](#if-windows-warns-about-the-download).
+3. On the last page, leave **Launch MENEL** ticked, and tick the desktop shortcut if you want
+   one.
+
+The setup does everything the manual steps below do:
+
+- puts `menel.exe`, `menel-host.exe` and `menel-cli.exe` in `%LOCALAPPDATA%\menel\bin`;
+- installs `menel-guest` inside WSL;
+- adds MENEL to the Start menu and `menel-cli` to your `Path`;
+- registers MENEL under *Settings → Apps*.
+
+If WSL is missing, the setup still finishes and says so. Install WSL and run the setup again to
+get WSL sessions. Running the setup over an existing install upgrades it; if MENEL is running,
+it asks first, because open sessions end.
+
+### Uninstalling
+
+*Settings → Apps → MENEL → Uninstall*. This removes the programs, the shortcuts and the `Path`
+entry, and ends open sessions. It keeps your settings (`%APPDATA%\menel\config.toml`) and your
+list of sessions (`%LOCALAPPDATA%\menel\state.json`). It also leaves `menel-guest` inside WSL;
+delete `~/.local/share/menel/bin` there to remove it.
+
+## From the zip (manual)
+
+The release also has `menel-vX.Y.Z-windows-x64.zip`, with the same programs. They are one
 release and must stay together — the host and the guest check each other's protocol version.
 
 | File | Where it goes | What it is |
@@ -10,7 +42,7 @@ release and must stay together — the host and the guest check each other's pro
 | `menel-cli.exe` | `%LOCALAPPDATA%\menel\bin` | the command-line client |
 | `menel-guest` | `~/.local/share/menel/bin/` **inside your WSL distro** | runs WSL sessions |
 
-## First install
+### First install
 
 In PowerShell, from the folder you unpacked:
 
@@ -34,6 +66,8 @@ Add-Content $PROFILE '$env:Path += ";$env:LOCALAPPDATA\menel\bin"'
 ```
 
 ## Start
+
+Open **MENEL** from the Start menu, or run it from a terminal:
 
 ```powershell
 menel
@@ -75,9 +109,9 @@ and the Windows programs are still updated; copy `menel-guest` by hand as in
 
 ## If Windows warns about the download
 
-These programs are not code-signed yet, so SmartScreen may say "Windows protected your PC" or
-your browser may hold the download back. Verify the archive against `SHA256SUMS` before trusting
-it:
+The setup and these programs are not code-signed yet, so your browser may hold the download
+back and SmartScreen may say "Windows protected your PC". Choose *More info* → *Run anyway* to
+continue. If you installed from the zip, you can verify each program against `SHA256SUMS` first:
 
 ```powershell
 Get-FileHash menel.exe -Algorithm SHA256

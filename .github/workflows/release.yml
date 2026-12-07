@@ -3,7 +3,8 @@ name: Release
 # Publishes the GitHub Release for a `vX.Y.Z` tag (ADR-0008). Everything is built on Linux,
 # cross-compiling the Windows binaries with MinGW, which is the same way `make dev-install`
 # builds them locally. The Linux `menel-guest` ships in the same archive as the host: their IPC
-# protocol is version-checked, so they must not drift apart.
+# protocol is version-checked, so they must not drift apart. `MENEL-Setup.exe` (ADR-0011) is
+# built from the same files with NSIS, also on Linux.
 
 on:
   push:
@@ -42,8 +43,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install the MinGW toolchain
-        run: sudo apt-get update && sudo apt-get install -y mingw-w64 zip
+      - name: Install MinGW and NSIS
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64 nsis zip
 
       - name: Check the tag against the crate version
         run: |
@@ -78,6 +79,10 @@ jobs:
           (cd dist && zip -qr "$PKG.zip" "$PKG")
           ls -l "dist/$PKG.zip"
 
+      # Stable name, so releases/latest/download/MENEL-Setup.exe always points to the newest.
+      - name: Build the setup
+        run: bash scripts/build-setup.sh "dist/$PKG" "${TAG#v}" dist/MENEL-Setup.exe
+
       # The in-app updater reads this from releases/latest/download (ADR-0010). Its checksum is
       # what protects the download: the SHA256SUMS inside the archive cannot. `protocol` tells
       # the updater whether the running host can be kept.
@@ -103,7 +108,7 @@ jobs:
         run: |
           set -e
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "dist/$PKG.zip" dist/menel-update.json --clobber
+            gh release upload "$TAG" dist/MENEL-Setup.exe "dist/$PKG.zip" dist/menel-update.json --clobber
             exit 0
           fi
           card="docs/devlog/releases/$TAG.md"
@@ -121,10 +126,13 @@ jobs:
 
           ## Install
 
-          Download \`$PKG.zip\`, unpack it and follow its \`README.md\`: three Windows programs go to
-          \`%LOCALAPPDATA%\\menel\\bin\` and \`menel-guest\` goes inside your WSL distro. The
-          binaries are not code-signed yet, so SmartScreen may warn; check them against
-          \`SHA256SUMS\` first.
+          Download \`MENEL-Setup.exe\` and run it: it installs MENEL for your user (no administrator
+          rights), puts the WSL part in place and adds MENEL to the Start menu. Later versions
+          arrive from inside the app. The setup is not code-signed yet, so Windows may say
+          "Windows protected your PC": choose *More info* → *Run anyway*.
+
+          Prefer to do it by hand? \`$PKG.zip\` holds the same programs; its \`README.md\` explains
+          where each one goes.
           EOF
           gh release create "$TAG" --verify-tag --title "MENEL $TAG" --notes-file "$notes" \
-            "dist/$PKG.zip" dist/menel-update.json
+            dist/MENEL-Setup.exe "dist/$PKG.zip" dist/menel-update.json

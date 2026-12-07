@@ -12,6 +12,7 @@ sudo apt install mingw-w64                       # linker and dlltool for the Wi
 sudo apt install libssl-dev pkg-config           # OpenSSL for menel-update's native-tls on Linux
 rustup target add x86_64-pc-windows-gnu          # run inside the repo: the pinned toolchain
 rustup target add x86_64-apple-darwin            # only for `make check-targets` / `make ci`
+sudo apt install nsis                            # only for `make setup` (the Windows setup)
 ```
 
 `make dev-install` checks the first two and says what is missing. Run `rustup` from the
