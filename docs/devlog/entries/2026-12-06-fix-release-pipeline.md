@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos Jacome
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.1.1
 ---
 
 # Release workflow installs the pinned toolchain's Windows target; host cwd test race
