@@ -13,7 +13,7 @@ DEVLOG_VERIFY := .claude/skills/devlog/scripts/verify.sh
 
 .PHONY: help sync start check push pr merge finish push-pr push-pr-merge merge-finish ship prune \
 	fmt fmt-check lint test check-targets portability devlog ci dev-install dev-install-check dev-build run \
-	release-prep promote release
+	setup release-prep promote release
 
 ##@ Git (develop is the integration branch; main only receives develop)
 
@@ -162,6 +162,14 @@ dev-build: dev-install-check ## Build the binaries and strip the Windows ones, w
 		cp target/$(WIN_TARGET)/release/$$b.exe $(WIN_STAGE)/$$b.exe; \
 		$(WIN_STRIP) $(WIN_STAGE)/$$b.exe; \
 	done
+
+# The same setup the release publishes (ADR-0011), from this tree's binaries. Building it is
+# safe; running it installs MENEL into your Windows profile, like any user would.
+setup: dev-build ## Build the Windows setup into target/MENEL-Setup.exe (needs: sudo apt install nsis)
+	@set -e; \
+	install -m 755 target/release/menel-guest $(WIN_STAGE)/menel-guest; strip $(WIN_STAGE)/menel-guest; \
+	v=$$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2); \
+	bash scripts/build-setup.sh $(WIN_STAGE) "$$v" target/MENEL-Setup.exe
 
 dev-install: dev-build ## Build and install menel.exe, menel-host.exe, menel-cli.exe and the WSL guest
 	install -D -m 755 target/release/menel-guest $(GUEST_DIR)/menel-guest
