@@ -66,6 +66,13 @@ Constraints:
 8. **The updater keeps *Settings → Apps* truthful.** After an update, `menel-update` writes the
    new `DisplayVersion` into the uninstall key when that key exists (best effort; a zip install
    has none).
+9. **One icon for the program and the setup.** `crates/menel/assets/menel.ico` is generated from
+   the same drawing as the window icon (`menel_render::icons::app_icon`, `make icon`) and
+   committed; a test fails when it no longer matches the drawing. `menel.exe` embeds it through
+   a `build.rs` with `embed-resource` (MinGW's `windres` from Linux, `rc` on Windows, nothing
+   on other targets, so no OS-specific code in `menel`), and the setup uses it as its own icon.
+   Explorer, shortcuts and *Settings → Apps* take it from `menel.exe`. `menel-host.exe` and
+   `menel-cli.exe` have no window and keep the default icon.
 
 This amends ADR-0008 point 5 (no installer framework); its other points stand.
 
@@ -83,7 +90,9 @@ This amends ADR-0008 point 5 (no installer framework); its other points stand.
 - Release and local builds need `nsis` on Linux (`sudo apt install nsis`); CI installs it. CI
   also installs and uninstalls a setup built from stub programs on a Windows runner, so a broken
   script is caught before a release.
-- The setup has no icon of its own yet; neither do the programs. Both are a follow-up.
+- Building `menel` for Windows needs a resource compiler: `x86_64-w64-mingw32-windres` (part of
+  `mingw-w64`, already required) or the Windows SDK's `rc`. Without one the build warns and the
+  program ships with the default icon.
 
 ## Alternatives considered
 
@@ -99,5 +108,4 @@ This amends ADR-0008 point 5 (no installer framework); its other points stand.
 ## Revisit if
 
 - Releases are code-signed: sign `MENEL-Setup.exe` and the programs in the release job.
-- MENEL gets an icon: embed it in the programs and the setup.
 - Organisations ask for managed deployment: add an MSI or a winget manifest next to the setup.

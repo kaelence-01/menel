@@ -34,8 +34,10 @@ out_abs=$(realpath -m "$out")
 mkdir -p "$(dirname "$out_abs")"
 
 cd "$(dirname "$0")/.."
+# makensis resolves relative paths from the script's folder, so every path it gets is absolute.
+icon_abs=$(realpath crates/menel/assets/menel.ico)
 makensis -V2 -INPUTCHARSET UTF8 \
-  -DVERSION="$version" -DSTAGE="$stage_abs" -DOUTFILE="$out_abs" \
+  -DVERSION="$version" -DSTAGE="$stage_abs" -DOUTFILE="$out_abs" -DICON="$icon_abs" \
   packaging/windows/menel.nsi
 
 ls -l "$out_abs"
