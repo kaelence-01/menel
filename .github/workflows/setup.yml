@@ -1,0 +1,84 @@
+name: Setup
+
+# Builds MENEL-Setup.exe (ADR-0011) and installs, upgrades and uninstalls it on a clean Windows
+# runner, so a broken setup is caught before a release. menel-cli is real, because the setup
+# runs it to edit the user's Path; the other programs are stubs, which the setup only copies.
+
+on:
+  pull_request:
+    paths:
+      - packaging/**
+      - scripts/build-setup.sh
+      - crates/menel-cli/**
+      - crates/menel-update/**
+      - crates/menel-proc/**
+      - .github/workflows/setup.yml
+  push:
+    branches: [main, develop]
+    paths:
+      - packaging/**
+      - scripts/build-setup.sh
+      - crates/menel-cli/**
+      - crates/menel-update/**
+      - crates/menel-proc/**
+      - .github/workflows/setup.yml
+  workflow_dispatch:
+
+concurrency:
+  group: setup-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  WIN_TARGET: x86_64-pc-windows-gnu
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned toolchain with the Windows target
+        run: |
+          set -e
+          channel=$(sed -nE 's/^channel = "(.*)"/\1/p' rust-toolchain.toml)
+          [ -n "$channel" ] || { echo "no channel in rust-toolchain.toml"; exit 1; }
+          rustup toolchain install "$channel" --profile minimal --target "$WIN_TARGET"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install MinGW and NSIS
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64 nsis
+
+      - name: Build menel-cli for Windows
+        run: cargo build -p menel-cli --target "$WIN_TARGET"
+
+      - name: Build the setup
+        run: |
+          set -e
+          mkdir -p stage
+          cp "target/$WIN_TARGET/debug/menel-cli.exe" stage/
+          for f in menel.exe menel-host.exe menel-guest; do printf 'stub\n' >"stage/$f"; done
+          bash scripts/build-setup.sh stage 0.0.0 dist/MENEL-Setup.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: setup
+          path: dist/MENEL-Setup.exe
+          retention-days: 3
+
+  smoke:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: setup
+          path: dist
+      - name: Install, upgrade and uninstall
+        shell: pwsh
+        run: ./packaging/windows/smoke-test.ps1 -Setup dist/MENEL-Setup.exe -Version 0.0.0 -CheckPath

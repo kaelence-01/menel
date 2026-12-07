@@ -2,10 +2,15 @@
 
 A release is a GitHub Release built from a `vX.Y.Z` tag on `main` ([ADR-0008](../adr/0008-distribution-and-updates.md)).
 The tag is the only thing pushed by hand: GitHub Actions builds the binaries and publishes
-`menel-vX.Y.Z-windows-x64.zip` (`menel.exe`, `menel-host.exe`, `menel-cli.exe`, the Linux
-`menel-guest`, the install [README](install.md) and `SHA256SUMS`) together with
-`menel-update.json`, the manifest the in-app updater reads ([ADR-0010](../adr/0010-in-app-updates.md)):
-version, tag, IPC protocol version and the archive's size and SHA-256. Installed copies of MENEL
+three assets:
+
+- `MENEL-Setup.exe`, the setup users download and run ([ADR-0011](../adr/0011-windows-setup.md)).
+  Its name never changes, so `releases/latest/download/MENEL-Setup.exe` is a permanent link.
+- `menel-vX.Y.Z-windows-x64.zip` (`menel.exe`, `menel-host.exe`, `menel-cli.exe`, the Linux
+  `menel-guest`, the install [README](install.md) and `SHA256SUMS`), for manual installs and for
+  the updater.
+- `menel-update.json`, the manifest the in-app updater reads ([ADR-0010](../adr/0010-in-app-updates.md)):
+  version, tag, IPC protocol version and the archive's size and SHA-256. Installed copies of MENEL
 see the release within 6 hours, or at once with *Check for updates*.
 
 The owner runs every step that commits, merges or pushes. Agents may run `make release-prep`,

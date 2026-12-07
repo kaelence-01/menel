@@ -300,6 +300,16 @@ fn host_not_running_exits_3() {
 }
 
 #[test]
+fn setup_guest_reports_a_missing_file() {
+    let o = cli_on(
+        &unique("setup"),
+        &["setup", "guest", "/no/existe/menel-guest"],
+    );
+    assert_eq!(o.code, 1, "{}", o.err);
+    assert!(o.err.contains("not found"), "{}", o.err);
+}
+
+#[test]
 fn usage_errors_exit_2() {
     // No host is contacted for usage errors: even an absent host gives 2, not 3.
     let name = unique("usage");
@@ -317,6 +327,12 @@ fn usage_errors_exit_2() {
         vec!["rename", "1"],
         vec!["rename", "x", "y"],
         vec!["ack", "zz"],
+        vec!["setup"],
+        vec!["setup", "path"],
+        vec!["setup", "path", "add"],
+        vec!["setup", "path", "frob", "x"],
+        vec!["setup", "guest"],
+        vec!["setup", "frob"],
     ] {
         let o = cli_on(&name, &args);
         assert_eq!(o.code, 2, "{args:?}: {}", o.err);

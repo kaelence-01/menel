@@ -1,6 +1,6 @@
 # ADR-0008 — Distribution and updates: tagged releases, MENEL updates itself
 
-- **Status:** Accepted; points 3 and 4 (how MENEL updates itself) superseded by [ADR-0010](0010-in-app-updates.md)
+- **Status:** Accepted; points 3 and 4 (how MENEL updates itself) superseded by [ADR-0010](0010-in-app-updates.md); point 5 (no installer) amended by [ADR-0011](0011-windows-setup.md)
 - **Date:** 2026-11-27
 
 ## Context

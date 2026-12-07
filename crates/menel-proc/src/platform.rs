@@ -5,6 +5,8 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
+mod registry;
+#[cfg(windows)]
 mod windows;
 // Pure command-line parser; compiled everywhere so it is unit-tested on Linux.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -39,6 +41,47 @@ pub fn hide_console_window(cmd: &mut std::process::Command) {
     #[cfg(not(windows))]
     {
         let _ = cmd;
+    }
+}
+
+/// The user's `Path` (`HKCU\Environment\Path`) as stored, without expanding `%VAR%` entries.
+/// `Ok(None)` when the value does not exist. `Unsupported` outside Windows.
+pub fn user_path() -> io::Result<Option<String>> {
+    #[cfg(windows)]
+    {
+        registry::user_path()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Writes the user's `Path` as `REG_EXPAND_SZ` and broadcasts `WM_SETTINGCHANGE("Environment")`
+/// so new processes started by Explorer see it. `Unsupported` outside Windows.
+pub fn set_user_path(value: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        registry::set_user_path(value)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = value;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Sets a `REG_SZ` value under an existing `HKCU` key. `Ok(false)`, without creating anything,
+/// when the key does not exist. `Unsupported` outside Windows.
+pub fn set_user_string_if_key_exists(subkey: &str, name: &str, value: &str) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        registry::set_user_string_if_key_exists(subkey, name, value)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (subkey, name, value);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 }
 
