@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos Jacome
 agents: claude:orchestrator, claude-sonnet:T1-setup-rust, claude-sonnet:T2-setup-nsis, opencode-deepseek:runner
 pr: pending
-version: unreleased
+version: v0.1.1
 ---
 
 # Windows setup: MENEL-Setup.exe, a double-click first install
