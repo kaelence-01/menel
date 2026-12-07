@@ -24,7 +24,7 @@ de diseño*.
 | Tokens | `crates/menel/src/view/theme.rs` | colours, `space`, `radius`, `size`, `text` roles, `status_color`, `status_icon` |
 | Primitives | `crates/menel/src/view/canvas.rs` | `fill`, `fill_bordered`, `ring`, `icon`, `text`, `text_right`, `text_centred`, `set_popup`, hit regions |
 | Components | `crates/menel/src/view/ui/` | `card`, `section_heading`, `status_mark`, `status_chip`, `button`, `badge`, `kbd`, `meter`, `sparkline`, `list_row`, `lockup` |
-| Screens | `crates/menel/src/view/*.rs` | header, sidebar, panes, right panel, palette, search, command line |
+| Screens | `crates/menel/src/view/*.rs` | header (with the version mark), sidebar, panes, right panel, palette, search, update dialog, command line |
 | Renderer | `crates/menel-render` | bundled fonts (`assets/fonts/`), weights and tracking, borders, vector icons (`icons.rs`) |
 
 ## Tokens
@@ -51,6 +51,14 @@ de diseño*.
 | Failed | FAILED | triangle |
 | Shell (no agent) | CYAN | small dot |
 | Ended | DIM | open square |
+
+## The version mark and the update dialog
+
+The installed version sits right after the wordmark in DIM (`v0.1.0`), the quietest mark in the
+header. It is the only place the app talks about updates on its own ([ADR-0010](../adr/0010-in-app-updates.md)):
+a newer release turns it into `v0.1.0 → v0.2.0` with a CYAN dot, progress replaces it while
+installing, and a failure reads *Update failed* in FAILED. Nothing opens by itself; a click opens
+the dialog, a small card on the popup layer with one Primary button.
 
 ## Adding or changing a screen
 

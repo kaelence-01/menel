@@ -21,6 +21,10 @@ pub enum Action {
     },
     /// Read `config.toml` again and apply it.
     ReloadConfig,
+    /// Look for a new release now and report the result in the banner.
+    CheckUpdates,
+    /// Open the update dialog of the available release, or check first when none is known.
+    InstallUpdate,
     /// Rename the focused session to `name`, trimmed (the app checks it).
     Rename { name: String },
     /// Paste `text` into the focused session; the user already confirmed it.
@@ -156,6 +160,12 @@ pub fn entries(
         shortcut_entry("Rename session…", "Ctrl+Shift+R", Shortcut::Rename),
         shortcut_entry("Close session", "Ctrl+Shift+W", Shortcut::KillFocused),
         entry("Reload config", "", EntryKind::Run(Action::ReloadConfig)),
+        entry(
+            "Check for updates",
+            "",
+            EntryKind::Run(Action::CheckUpdates),
+        ),
+        entry("Update MENEL", "", EntryKind::Run(Action::InstallUpdate)),
     ]);
     list
 }
@@ -438,15 +448,17 @@ mod tests {
     fn windows_and_linux_lists() {
         let win = entries("wsl", &[], "windows", None);
         let lin = entries("bash", &[], "linux", None);
-        assert_eq!(win.len(), 20);
-        assert_eq!(lin.len(), 16);
+        assert_eq!(win.len(), 22);
+        assert_eq!(lin.len(), 18);
         assert_eq!(win[0].label, "New session");
         assert_eq!(win[0].hint, "Ctrl+Shift+T");
         assert_eq!(win[1].label, "New session: WSL");
         assert_eq!(win[4].label, "New session: Command Prompt");
         assert_eq!(win[5].label, "New session in folder…");
         assert_eq!(lin[1].label, "New session in folder…");
-        assert_eq!(lin.last().unwrap().label, "Reload config");
+        assert_eq!(lin[lin.len() - 3].label, "Reload config");
+        assert_eq!(lin[lin.len() - 2].label, "Check for updates");
+        assert_eq!(lin.last().unwrap().label, "Update MENEL");
         assert_eq!(
             win[2].what,
             EntryKind::Run(Action::NewSession {
@@ -520,7 +532,7 @@ mod tests {
     #[test]
     fn filters_by_words_ignoring_case() {
         let mut p = palette();
-        assert_eq!(p.view().items.len(), 20);
+        assert_eq!(p.view().items.len(), 22);
         type_text(&mut p, "ZOOM");
         assert_eq!(labels(&p), ["Zoom in", "Zoom out", "Reset zoom"]);
         type_text(&mut p, " rE");
@@ -541,7 +553,7 @@ mod tests {
         let mut p = palette();
         assert_eq!(p.view().selected, Some(0));
         assert_eq!(p.key(&Key::Up, NONE), Outcome::Stay);
-        assert_eq!(p.view().selected, Some(19));
+        assert_eq!(p.view().selected, Some(21));
         p.key(&Key::Down, NONE);
         assert_eq!(p.view().selected, Some(0));
         p.key(&Key::Down, NONE);

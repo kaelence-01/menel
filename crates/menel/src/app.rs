@@ -10,15 +10,16 @@
 //! the `Spawn` of the missing sessions of `--workspace`.
 
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use menel_client::{Client, HostLaunch, Recv, ensure_host};
 use menel_ipc::msg::{ClientMsg, HostMsg, SessionId, SessionInfo, Size};
 use menel_render::{Rect, Renderer};
+use menel_update::{Applied, Progress, Release, UpdateError};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
@@ -33,6 +34,7 @@ use crate::links;
 use crate::palette::{self, Action, Outcome, Palette};
 use crate::selection::{self, ClickTracker};
 use crate::state::State;
+use crate::update::Updater;
 use crate::view;
 use crate::view::vm::{Hit, HitRegion, ViewConfig};
 use crate::workspace;
@@ -46,6 +48,10 @@ const HOST_START_TIMEOUT: Duration = Duration::from_secs(8);
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 /// Lines scrolled per wheel step.
 const WHEEL_LINES: f32 = 3.0;
+/// Wait before the first update check, so startup is not slowed down.
+const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(5);
+/// Time between automatic update checks.
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Events sent to the loop from other threads.
 enum UserEvent {
@@ -55,6 +61,15 @@ enum UserEvent {
     Connected(Client),
     /// The connector could not reach the host; it retries by itself.
     ConnectFailed(String),
+    /// A background update check finished; `manual` when the user asked for it.
+    UpdateChecked {
+        result: Result<Option<Release>, UpdateError>,
+        manual: bool,
+    },
+    /// The update worker advanced (download bytes or install phase).
+    UpdateProgress(Progress),
+    /// The update worker finished.
+    UpdateDone(Result<Applied, UpdateError>),
 }
 
 /// Runs the application; returns the process exit code.
@@ -106,6 +121,62 @@ fn spawn_connector(host: String, proxy: EventLoopProxy<UserEvent>, retry: Receiv
     });
 }
 
+/// Checks for a new release after [`UPDATE_FIRST_CHECK`] and every [`UPDATE_CHECK_EVERY`]. A
+/// message on `manual` checks now. Ends when the event loop is gone.
+fn spawn_update_checker(proxy: EventLoopProxy<UserEvent>, manual: Receiver<()>) {
+    thread::spawn(move || {
+        let mut wait = UPDATE_FIRST_CHECK;
+        loop {
+            let manual_check = match manual.recv_timeout(wait) {
+                Ok(()) => true,
+                Err(RecvTimeoutError::Timeout) => false,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            wait = UPDATE_CHECK_EVERY;
+            let result = menel_update::check();
+            let event = UserEvent::UpdateChecked {
+                result,
+                manual: manual_check,
+            };
+            if proxy.send_event(event).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// One check for the palette when the automatic checker is off.
+fn spawn_single_update_check(proxy: EventLoopProxy<UserEvent>) {
+    thread::spawn(move || {
+        let result = menel_update::check();
+        let _ = proxy.send_event(UserEvent::UpdateChecked {
+            result,
+            manual: true,
+        });
+    });
+}
+
+/// Downloads and installs `release`; reports progress and the result to the loop.
+fn spawn_update_worker(release: Release, host: String, proxy: EventLoopProxy<UserEvent>) {
+    thread::spawn(move || {
+        let result = menel_update::bin_dir().and_then(|dir| {
+            // The loop only needs a redraw when the bar moves a whole percent.
+            let mut last = u64::MAX;
+            menel_update::apply(&release, &host, &dir, &mut |p| {
+                if let Progress::Downloading { done, total } = p {
+                    let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+                    if pct == last {
+                        return;
+                    }
+                    last = pct;
+                }
+                let _ = proxy.send_event(UserEvent::UpdateProgress(p));
+            })
+        });
+        let _ = proxy.send_event(UserEvent::UpdateDone(result));
+    });
+}
+
 /// `ensure_host` leaves the host ready; the definitive client then wakes the loop on messages.
 fn connect(host: &str, proxy: &EventLoopProxy<UserEvent>) -> Result<Client, String> {
     let launch = HostLaunch::default_for(host).map_err(|e| e.to_string())?;
@@ -154,6 +225,12 @@ struct App {
     state: State,
     client: Option<Client>,
     retry_tx: Option<Sender<()>>,
+    /// The host connection dropped while an update was installing; the reconnect request is
+    /// held back so the connector does not relaunch the old host before it is replaced.
+    retry_pending: bool,
+    updater: Updater,
+    /// Manual checks for the background checker; `None` when `[updates] check = false`.
+    update_check_tx: Option<Sender<()>>,
     hits: Vec<HitRegion>,
     mods: Mods,
     cursor: (f32, f32),
@@ -200,6 +277,9 @@ impl App {
             state,
             client: None,
             retry_tx: None,
+            retry_pending: false,
+            updater: Updater::new(menel_update::CURRENT),
+            update_check_tx: None,
             hits: Vec::new(),
             mods: Mods::default(),
             cursor: (0.0, 0.0),
@@ -312,8 +392,10 @@ impl App {
             self.client = None;
             self.state
                 .on_disconnected("connection to the host was lost".into());
-            if let Some(tx) = &self.retry_tx {
-                let _ = tx.send(());
+            if self.updater.is_busy() {
+                self.retry_pending = true;
+            } else {
+                self.request_reconnect();
             }
         }
         if got_list {
@@ -325,6 +407,13 @@ impl App {
         }
         self.sample_overhead();
         self.after_change(out);
+    }
+
+    fn request_reconnect(&mut self) {
+        self.retry_pending = false;
+        if let Some(tx) = &self.retry_tx {
+            let _ = tx.send(());
+        }
     }
 
     /// Samples this process and the host at most every [`OVERHEAD_EVERY`]. A failed sample
@@ -622,6 +711,14 @@ impl App {
                 self.spawn(&shell, cwd.as_deref(), name.as_deref());
             }
             Action::ReloadConfig => self.reload_config(),
+            Action::CheckUpdates => self.check_updates(),
+            Action::InstallUpdate => {
+                if self.updater.is_busy() {
+                    self.banner("An update is already being installed".into());
+                } else if !self.updater.open() {
+                    self.check_updates();
+                }
+            }
             Action::Rename { name } => match self.state.rename_focused(&name) {
                 Ok(Some(msg)) => self.send(vec![msg]),
                 Ok(None) => {}
@@ -632,6 +729,99 @@ impl App {
                 self.send_input(input::encode_paste(&text, modes));
             }
         }
+    }
+
+    // ----- updates ---------------------------------------------------------------------------
+
+    /// Asks the background checker for a check now; the result arrives as `UpdateChecked`.
+    fn check_updates(&mut self) {
+        self.banner("Checking for updates…".into());
+        let queued = self
+            .update_check_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(()).is_ok());
+        if !queued {
+            spawn_single_update_check(self.proxy.clone());
+        }
+    }
+
+    fn update_hit(&mut self, hit: Hit) {
+        match hit {
+            Hit::UpdateOpen => {
+                self.updater.open();
+            }
+            Hit::UpdateLater => self.updater.close(),
+            Hit::UpdateNotes => {
+                if let Some(url) = self.updater.notes_url()
+                    && let Err(e) = menel_proc::open_url(&url)
+                {
+                    self.banner(format!("cannot open the release notes: {e}"));
+                }
+            }
+            Hit::UpdateConfirm => self.start_update(),
+            _ => {}
+        }
+        self.redraw();
+    }
+
+    fn start_update(&mut self) {
+        if let Some(release) = self.updater.start() {
+            spawn_update_worker(release, self.host.clone(), self.proxy.clone());
+        }
+    }
+
+    /// A click while the update dialog is open: only its own regions react.
+    fn update_click(&mut self) {
+        let (x, y) = self.cursor;
+        let hit = self
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.rect.contains(x, y))
+            .map(|h| h.hit);
+        if let Some(
+            hit @ (Hit::UpdateConfirm | Hit::UpdateLater | Hit::UpdateNotes | Hit::UpdateOpen),
+        ) = hit
+        {
+            self.update_hit(hit);
+        }
+    }
+
+    /// Enter confirms and Escape dismisses; every other key is swallowed.
+    fn update_key(&mut self, key: &Key) {
+        match key {
+            Key::Enter => self.update_hit(Hit::UpdateConfirm),
+            Key::Escape => self.update_hit(Hit::UpdateLater),
+            _ => {}
+        }
+    }
+
+    fn update_done(&mut self, event_loop: &ActiveEventLoop, result: Result<Applied, UpdateError>) {
+        match result {
+            Ok(applied) => {
+                if let Some(e) = &applied.guest_error {
+                    eprintln!("menel: the update was installed, but the WSL guest was not: {e}");
+                }
+                match relaunch() {
+                    Ok(()) => {
+                        event_loop.exit();
+                        return;
+                    }
+                    Err(e) => {
+                        self.updater.installed();
+                        self.banner(format!(
+                            "MENEL v{} is installed; restart MENEL to use it ({e})",
+                            applied.version
+                        ));
+                    }
+                }
+            }
+            Err(e) => self.updater.failed(&e),
+        }
+        if self.retry_pending {
+            self.request_reconnect();
+        }
+        self.redraw();
     }
 
     fn palette_key(&mut self, key: Key) {
@@ -664,6 +854,21 @@ impl App {
             _ => return,
         };
         self.palette_outcome(outcome);
+    }
+
+    /// Cleans up the previous update's leftovers and starts the automatic checker (unless
+    /// `[updates] check = false`).
+    fn start_update_threads(&mut self) {
+        thread::spawn(|| {
+            if let Ok(dir) = menel_update::bin_dir() {
+                menel_update::cleanup_old(&dir);
+            }
+        });
+        if self.config.check_updates {
+            let (tx, rx) = channel();
+            self.update_check_tx = Some(tx);
+            spawn_update_checker(self.proxy.clone(), rx);
+        }
     }
 
     /// Applies `font_family` to the renderer; the warning when the font is not installed.
@@ -740,6 +945,9 @@ impl App {
             }
             // Handled by `palette_click` before a click gets here.
             Hit::PaletteItem(_) | Hit::PaletteDismiss => {}
+            Hit::UpdateOpen | Hit::UpdateConfirm | Hit::UpdateLater | Hit::UpdateNotes => {
+                self.update_hit(hit);
+            }
         }
     }
 
@@ -772,6 +980,12 @@ impl App {
     }
 
     fn mouse_button(&mut self, st: ElementState, button: MouseButton) {
+        if self.updater.dialog_open() {
+            if st == ElementState::Pressed && button == MouseButton::Left {
+                self.update_click();
+            }
+            return;
+        }
         if self.palette.is_some() {
             if st == ElementState::Pressed && button == MouseButton::Left {
                 self.palette_click();
@@ -920,7 +1134,7 @@ impl App {
     }
 
     fn pointer_moved(&mut self) {
-        if self.palette.is_some() {
+        if self.palette.is_some() || self.updater.dialog_open() {
             return;
         }
         self.update_hover();
@@ -1034,7 +1248,7 @@ impl App {
             }
             return;
         }
-        if self.palette.is_some() {
+        if self.palette.is_some() || self.updater.dialog_open() {
             return;
         }
         let Some((id, rect, (col, row))) = self.pane_at() else {
@@ -1087,6 +1301,7 @@ impl App {
         let now = Instant::now();
         let mut vm = self.state.view_model(now);
         vm.palette = self.palette.as_ref().map(Palette::view);
+        vm.update = self.updater.view();
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
@@ -1151,6 +1366,16 @@ fn map_key(event: &winit::event::KeyEvent, mods: Mods) -> Option<Key> {
         }
         _ => return None,
     })
+}
+
+/// Starts the installed `menel` with this process's arguments, detached from it.
+fn relaunch() -> Result<(), String> {
+    let dir = menel_update::bin_dir().map_err(|e| e.to_string())?;
+    let exe = dir.join(format!("menel{}", std::env::consts::EXE_SUFFIX));
+    let mut cmd = Command::new(exe);
+    cmd.args(std::env::args_os().skip(1));
+    menel_proc::detach_background(&mut cmd);
+    cmd.spawn().map(drop).map_err(|e| e.to_string())
 }
 
 fn opens_link(btn: MouseBtn, mods: Mods) -> bool {
@@ -1225,10 +1450,11 @@ impl ApplicationHandler<UserEvent> for App {
         let (tx, rx) = channel();
         self.retry_tx = Some(tx);
         spawn_connector(self.host.clone(), self.proxy.clone(), rx);
+        self.start_update_threads();
         self.redraw();
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Host => self.drain_host(),
             UserEvent::Connected(mut client) => {
@@ -1244,6 +1470,17 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw();
                 }
             }
+            UserEvent::UpdateChecked { result, manual } => {
+                if let Some(text) = self.updater.checked(result, manual) {
+                    self.banner(text);
+                }
+                self.redraw();
+            }
+            UserEvent::UpdateProgress(p) => {
+                self.updater.progress(p);
+                self.redraw();
+            }
+            UserEvent::UpdateDone(result) => self.update_done(event_loop, result),
         }
     }
 
@@ -1303,7 +1540,9 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some(key) = map_key(&event, self.mods) else {
                     return;
                 };
-                if self.palette.is_some() {
+                if self.updater.dialog_open() {
+                    self.update_key(&key);
+                } else if self.palette.is_some() {
                     self.palette_key(key);
                 } else if self.state.search_open() {
                     match keys::shortcut(&key, self.mods) {
@@ -1323,6 +1562,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.type_key(key);
                 }
             }
+            WindowEvent::Ime(Ime::Commit(_)) if self.updater.dialog_open() => {}
             WindowEvent::Ime(Ime::Commit(s)) if self.palette.is_some() => {
                 if let Some(p) = self.palette.as_mut() {
                     p.insert_text(&s);

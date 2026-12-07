@@ -116,6 +116,10 @@ fn sample() -> ViewModel {
         attention_scroll: 0,
         palette: None,
         search: None,
+        update: UpdateView {
+            current: "0.1.0".into(),
+            ..Default::default()
+        },
     }
 }
 
@@ -767,4 +771,237 @@ fn flash_draws_the_pane_border_in_the_waiting_colour() {
     assert!(!waiting(&vm));
     vm.panes[1].flash = true;
     assert!(waiting(&vm));
+}
+
+fn update_vm(state: UpdateState, dialog: bool) -> ViewModel {
+    let mut vm = sample();
+    vm.update = UpdateView {
+        current: "0.1.0".into(),
+        state,
+        dialog,
+    };
+    vm
+}
+
+fn available(restarts_host: bool) -> UpdateState {
+    UpdateState::Available {
+        version: "0.2.0".into(),
+        restarts_host,
+    }
+}
+
+fn failed() -> UpdateState {
+    UpdateState::Failed {
+        version: "0.2.0".into(),
+        message: "Download failed".into(),
+    }
+}
+
+fn update_frame(vm: &ViewModel) -> (Vec<String>, Vec<String>, Vec<HitRegion>) {
+    let (frame, hits) = build(vm, W, H, &cfg(1.0), &mut measure);
+    let texts = frame.texts.iter().map(|t| t.text.clone()).collect();
+    let popup = frame.popup.texts.iter().map(|t| t.text.clone()).collect();
+    (texts, popup, hits)
+}
+
+fn has_hit(hits: &[HitRegion], h: Hit) -> bool {
+    hits.iter().any(|r| r.hit == h)
+}
+
+#[test]
+fn idle_version_mark_is_plain_text() {
+    let (texts, _, hits) = update_frame(&update_vm(UpdateState::Idle, false));
+    assert!(texts.iter().any(|t| t == "v0.1.0"));
+    assert!(!has_hit(&hits, Hit::UpdateOpen));
+}
+
+#[test]
+fn empty_current_version_draws_no_mark() {
+    let mut vm = update_vm(available(false), false);
+    vm.update.current = String::new();
+    let (texts, _, hits) = update_frame(&vm);
+    assert!(!texts.iter().any(|t| t.starts_with("v0.")));
+    assert!(!has_hit(&hits, Hit::UpdateOpen));
+}
+
+#[test]
+fn available_mark_is_clickable_and_opens_no_dialog_by_itself() {
+    let (texts, popup, hits) = update_frame(&update_vm(available(false), false));
+    assert!(texts.iter().any(|t| t == "v0.1.0"));
+    assert!(texts.iter().any(|t| t == "→ v0.2.0"));
+    assert!(has_hit(&hits, Hit::UpdateOpen));
+    assert!(!has_hit(&hits, Hit::UpdateConfirm));
+    assert!(popup.is_empty());
+}
+
+#[test]
+fn version_mark_clears_the_title_and_host_status() {
+    for state in [UpdateState::Idle, available(false), failed()] {
+        let vm = update_vm(state, false);
+        let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+        let run = |s: &str| {
+            let t = frame.texts.iter().find(|t| t.text == s).expect(s);
+            (t.x, t.x + measure(&t.text, t.size, t.role, t.weight, 0.0))
+        };
+        let mark_end = match &vm.update.state {
+            UpdateState::Idle => run("v0.1.0").1,
+            _ => {
+                let r = hits.iter().find(|r| r.hit == Hit::UpdateOpen).unwrap().rect;
+                r.x + r.w
+            }
+        };
+        // The title ("MENEL" in `sample()`) is the only Ui-role run with that text.
+        let title = frame
+            .texts
+            .iter()
+            .find(|t| t.text == "MENEL" && t.role == FontRole::Mono)
+            .map_or(f32::MAX, |t| t.x);
+        assert!(title >= mark_end);
+        let host = run("host connected").0;
+        assert!(host >= mark_end);
+    }
+}
+
+#[test]
+fn available_dialog_has_text_buttons_and_hits() {
+    let (_, popup, hits) = update_frame(&update_vm(available(false), true));
+    for want in [
+        "MENEL v0.2.0 is available",
+        "You have v0.1.0.",
+        "Release notes",
+        "Update",
+        "Later",
+    ] {
+        assert!(popup.iter().any(|t| t == want), "{want}");
+    }
+    assert!(
+        popup
+            .iter()
+            .any(|t| t.starts_with("Your sessions stay open"))
+    );
+    assert!(!popup.iter().any(|t| t.starts_with("This update restarts")));
+    for h in [Hit::UpdateConfirm, Hit::UpdateLater, Hit::UpdateNotes] {
+        assert!(has_hit(&hits, h), "{h:?}");
+    }
+}
+
+#[test]
+fn dialog_warns_when_the_host_restarts() {
+    let vm = update_vm(available(true), true);
+    let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let warn = frame
+        .popup
+        .texts
+        .iter()
+        .find(|t| t.text.starts_with("This update restarts the session host"))
+        .expect("warning");
+    assert_eq!(warn.color, theme::WAITING);
+    assert!(
+        frame
+            .popup
+            .texts
+            .iter()
+            .any(|t| t.text.starts_with("MENEL restarts once"))
+    );
+    assert!(
+        !frame
+            .popup
+            .texts
+            .iter()
+            .any(|t| t.text.starts_with("Your sessions stay open"))
+    );
+}
+
+#[test]
+fn downloading_shows_progress_without_a_click_target() {
+    let state = UpdateState::Downloading {
+        version: "0.2.0".into(),
+        fraction: 0.42,
+    };
+    let (texts, _, hits) = update_frame(&update_vm(state, false));
+    assert!(texts.iter().any(|t| t == "Updating to v0.2.0 · 42%"));
+    assert!(!has_hit(&hits, Hit::UpdateOpen));
+}
+
+#[test]
+fn installing_shows_its_label() {
+    let state = UpdateState::Installing {
+        version: "0.2.0".into(),
+    };
+    let (texts, _, _) = update_frame(&update_vm(state, false));
+    assert!(texts.iter().any(|t| t == "Installing v0.2.0…"));
+}
+
+#[test]
+fn failed_dialog_offers_retry_and_close() {
+    let (texts, popup, hits) = update_frame(&update_vm(failed(), true));
+    assert!(texts.iter().any(|t| t == "Update failed"));
+    for want in [
+        "The update to v0.2.0 failed",
+        "Download failed",
+        "Retry",
+        "Close",
+    ] {
+        assert!(popup.iter().any(|t| t == want), "{want}");
+    }
+    assert!(has_hit(&hits, Hit::UpdateConfirm));
+    assert!(has_hit(&hits, Hit::UpdateLater));
+    assert!(has_hit(&hits, Hit::UpdateOpen));
+    assert!(!has_hit(&hits, Hit::UpdateNotes));
+}
+
+#[test]
+fn dialog_is_not_drawn_outside_available_and_failed() {
+    let downloading = UpdateState::Downloading {
+        version: "0.2.0".into(),
+        fraction: 0.5,
+    };
+    for state in [UpdateState::Idle, downloading] {
+        let (_, popup, hits) = update_frame(&update_vm(state, true));
+        assert!(popup.is_empty());
+        assert!(!has_hit(&hits, Hit::UpdateConfirm));
+    }
+}
+
+#[test]
+fn dialog_content_stays_inside_the_card_and_strips_stay_outside() {
+    for (w, state) in [
+        (W, available(false)),
+        (W, available(true)),
+        (W, failed()),
+        (420.0, available(true)),
+    ] {
+        let vm = update_vm(state, true);
+        let (frame, hits) = build(&vm, w, H, &cfg(1.0), &mut measure);
+        let card = frame
+            .popup
+            .rects
+            .iter()
+            .find(|r| r.color == theme::OBSIDIAN && r.rect.y == theme::size::PALETTE_TOP)
+            .expect("card")
+            .rect;
+        for t in &frame.popup.texts {
+            let tw = t.max_width.unwrap_or(0.0);
+            assert!(
+                t.x >= card.x && t.x + tw <= card.x + card.w + 0.5,
+                "{}",
+                t.text
+            );
+            assert!(
+                t.y >= card.y && t.y + t.size <= card.y + card.h,
+                "{}",
+                t.text
+            );
+        }
+        let mut strips = 0;
+        for r in &hits {
+            match r.hit {
+                Hit::UpdateConfirm | Hit::UpdateNotes => assert!(inside(&r.rect, &card)),
+                Hit::UpdateLater if overlaps(&r.rect, &card) => assert!(inside(&r.rect, &card)),
+                Hit::UpdateLater => strips += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(strips, 4);
+    }
 }

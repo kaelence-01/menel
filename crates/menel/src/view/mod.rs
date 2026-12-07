@@ -12,6 +12,7 @@ mod search;
 mod sidebar;
 pub mod theme;
 mod ui;
+mod update;
 pub mod vm;
 
 #[cfg(test)]
@@ -23,11 +24,13 @@ use menel_render::{FontRole, FontWeight, Frame, Rect};
 
 use canvas::{Canvas, rect};
 use theme::{
-    CYAN, NEBULA, NEBULA_2, OBSIDIAN, VOID, WAITING, format_cpu, format_mem, radius, size, space,
-    text,
+    CYAN, DIM, FAILED, NEBULA, NEBULA_2, OBSIDIAN, VOID, WAITING, format_cpu, format_mem, radius,
+    size, space, text,
 };
 use ui::ButtonKind;
-use vm::{Dot, Hit, HitRegion, HostStatus, LayoutMode, ViewConfig, ViewModel};
+use vm::{
+    Dot, Hit, HitRegion, HostStatus, LayoutMode, UpdateState, UpdateView, ViewConfig, ViewModel,
+};
 
 const COMMAND_HINT: &str = "Ctrl+Shift+P";
 
@@ -130,6 +133,15 @@ pub fn build(
         c.set_popup(true);
         palette::draw(&mut c, p, width, height);
     }
+    if vm.update.dialog
+        && matches!(
+            vm.update.state,
+            UpdateState::Available { .. } | UpdateState::Failed { .. }
+        )
+    {
+        c.set_popup(true);
+        update::draw(&mut c, &vm.update, width, height);
+    }
     (c.frame, c.hits)
 }
 
@@ -157,6 +169,10 @@ fn header(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
 
     let mut x = area.x + c.px(space::XL);
     x += ui::lockup(c, x, cy).w;
+    if !vm.update.current.is_empty() {
+        x += c.px(space::M);
+        x = version_mark(c, &vm.update, x, cy);
+    }
     let has_title = !vm.title.is_empty();
     if has_title {
         x += c.px(space::XL);
@@ -207,6 +223,47 @@ fn header(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
         let room = (tx - gap - mark - c.px(space::XL) - x).max(0.0);
         c.text(x, cy, &vm.title, text::DATA, Some(room));
     }
+}
+
+/// Draws the version mark with its left edge at `x`; returns its right edge.
+fn version_mark(c: &mut Canvas<'_>, u: &UpdateView, x: f32, cy: f32) -> f32 {
+    let start = x;
+    let current = format!("v{}", u.current);
+    let clickable = match &u.state {
+        UpdateState::Idle => {
+            return x + c.text(x, cy, &current, text::META.color(DIM), None);
+        }
+        UpdateState::Downloading { version, fraction } => {
+            let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+            let label = format!("Updating to v{version} · {pct}%");
+            return x + c.text(x, cy, &label, text::META, None);
+        }
+        UpdateState::Installing { version } => {
+            let label = format!("Installing v{version}…");
+            return x + c.text(x, cy, &label, text::META, None);
+        }
+        UpdateState::Available { version, .. } => {
+            let mut x = x + c.text(x, cy, &current, text::META.color(DIM), None);
+            x += c.px(space::XS);
+            let next = format!("→ v{version}");
+            x += c.text(x, cy, &next, text::META.color(CYAN), None);
+            x += c.px(space::S);
+            let d = c.px(size::STATUS_MARK);
+            c.fill(rect(x, cy - d / 2.0, d, d), CYAN, d / 2.0);
+            x + d
+        }
+        UpdateState::Failed { .. } => {
+            let mut x = x + c.text(x, cy, &current, text::META.color(DIM), None);
+            x += c.px(space::XS);
+            x + c.text(x, cy, "Update failed", text::META.color(FAILED), None)
+        }
+    };
+    let h = c.px(size::CONTROL_H);
+    c.hit(
+        rect(start, cy - h / 2.0, clickable - start, h),
+        Hit::UpdateOpen,
+    );
+    clickable
 }
 
 fn command_line(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {

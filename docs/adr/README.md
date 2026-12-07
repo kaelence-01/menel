@@ -13,8 +13,9 @@ it. Accepted ADRs are not rewritten; a later ADR supersedes them.
 | [0005](0005-agent-session.md) | Session and agent model | Proposed (v1) | v1 in M2, final with M5 calibration |
 | [0006](0006-cross-platform.md) | Cross-platform: portable by design, Windows first | Accepted | M0 |
 | [0007](0007-local-ipc-security.md) | Local IPC security: same user, no network listeners | Accepted | M3 |
-| [0008](0008-distribution-and-updates.md) | Distribution and updates: tagged releases, MENEL updates itself | Proposed | M4 (installer revisited in M6) |
+| [0008](0008-distribution-and-updates.md) | Distribution and updates: tagged releases, MENEL updates itself | Accepted; updates superseded by ADR-0010 | M4 (installer revisited in M6) |
 | [0009](0009-ui-design-system.md) | UI design system: tokens, components, bundled fonts and vector marks | Accepted | M4 |
+| [0010](0010-in-app-updates.md) | In-app updates: release manifest, quiet version mark, sessions kept when possible | Proposed | M4 (v0.1.0) |
 
 ## Template
 
