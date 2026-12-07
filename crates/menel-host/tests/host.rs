@@ -543,7 +543,10 @@ fn working_dir_reports_broadcast_only_on_change() {
     }
     let host = Host::start("cwd");
     let mut a = host.client("a");
+    // The pause lets `SessionCreated` go out before the first report: under load the host could
+    // otherwise read the OSC 7 first and create the session with a cwd already set.
     let script = concat!(
+        "sleep 1; ",
         r"printf '\033]7;file://h/tmp/a%%20b\007'; ",
         r"printf '\033]7;file://h/tmp/a%%20b\007'; ",
         r"printf '\033]7;file://h/tmp/c\007'; ",

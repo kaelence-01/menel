@@ -29,9 +29,16 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
+      # Cargo builds with the toolchain rust-toolchain.toml pins (read from the checked-out tag),
+      # not with whatever an action installs, so the Windows target goes into that one.
+      - name: Install the pinned toolchain with the Windows target
+        run: |
+          set -e
+          channel=$(sed -nE 's/^channel = "(.*)"/\1/p' rust-toolchain.toml)
+          [ -n "$channel" ] || { echo "no channel in rust-toolchain.toml"; exit 1; }
+          rustup toolchain install "$channel" --profile minimal --target "$WIN_TARGET"
+          rustc --version
+          rustup target list --installed
 
       - uses: Swatinem/rust-cache@v2
 
