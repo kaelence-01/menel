@@ -12,7 +12,7 @@ TARGETS := x86_64-pc-windows-gnu x86_64-unknown-linux-gnu x86_64-apple-darwin
 DEVLOG_VERIFY := .claude/skills/devlog/scripts/verify.sh
 
 .PHONY: help sync start check push pr merge finish push-pr push-pr-merge merge-finish ship prune \
-	fmt fmt-check lint test check-targets portability devlog ci dev-install dev-install-check dev-build run \
+	fmt fmt-check lint test check-targets portability icon devlog ci dev-install dev-install-check dev-build run \
 	setup release-prep promote release
 
 ##@ Git (develop is the integration branch; main only receives develop)
@@ -112,6 +112,10 @@ check-targets: ## cargo check + clippy for the Windows, Linux and macOS targets
 
 portability: ## Verify OS-specific code stays in the allowed crates (ADR-0006)
 	bash scripts/check-portability.sh
+
+icon: ## Regenerate crates/menel/assets/menel.ico (Windows exe and setup icon) from app_icon()
+	@mkdir -p crates/menel/assets
+	cargo run -q -p menel-render --example app_icon_ico -- crates/menel/assets/menel.ico
 
 ci: fmt-check lint test portability check-targets ## Everything CI runs, plus cross-target checks
 
