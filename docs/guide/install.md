@@ -44,17 +44,34 @@ sessions: open it again and they are still there. `menel-cli ls` lists them.
 
 ## Updating
 
-Download the newer archive from the repository's Releases page and unpack it. Then stop the
-host — **this ends the running sessions**, because Windows cannot replace a program while it
-runs — and repeat the copy steps of [First install](#first-install) from the new folder:
+MENEL checks for a new release on its own, 5 seconds after it starts and every 6 hours. The
+version you run is shown next to the MENEL wordmark at the top left (`v0.1.0`); when a newer
+one exists it reads `v0.1.0 → v0.2.0` with a cyan dot. Click it to see what changes and choose
+**Update** or **Later**. The command palette (`Ctrl+Shift+P`) has *Check for updates* and
+*Update MENEL*.
+
+The update downloads the new archive, checks it against the release's checksum and replaces
+these files, then MENEL restarts by itself. **Your sessions stay open** unless the new version
+speaks a different protocol to the session host; then the dialog says beforehand that running
+sessions will end. If anything fails, the installed version is left as it was.
+
+From a terminal:
 
 ```powershell
-menel-cli shutdown
+menel-cli update --check   # only tell me
+menel-cli update           # install it (asks first; --yes skips the question)
 ```
 
-`menel-cli --version` prints the installed version.
+To turn the automatic check off, add this to `%APPDATA%\menel\config.toml`:
 
-A `menel-cli update` command that does all of this by itself is planned, not yet available.
+```toml
+[updates]
+check = false
+```
+
+The WSL guest is updated in every distro that already has it. If that step fails, MENEL says so
+and the Windows programs are still updated; copy `menel-guest` by hand as in
+[First install](#first-install).
 
 ## If Windows warns about the download
 
