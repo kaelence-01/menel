@@ -159,12 +159,12 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// MENEL's identity palette (the concept demo): Obsidian background, Star foreground, Cyan
-    /// cursor, and ANSI colours tuned to the agent-state colours.
+    /// MENEL's identity palette (ADR-0009): Void background, Star foreground, Cyan cursor, and
+    /// ANSI colours tuned to the agent-state colours.
     pub const fn menel() -> Self {
         Self {
             foreground: Rgb::hex(0xE8EDF5),
-            background: Rgb::hex(0x11151C),
+            background: Rgb::hex(0x090B10),
             cursor: Rgb::hex(0x64C7D8),
             selection: Rgb::hex(0x2F3A52),
             ansi: [

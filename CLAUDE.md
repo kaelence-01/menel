@@ -20,6 +20,18 @@ milestone.
 - The session host is a separate process from the UI. Never block the UI thread with I/O.
 - Under pressure drop render frames, never output bytes. Output chunks carry sequence numbers.
 - Decisions that change architecture need an ADR in `docs/adr/` before the code.
+- UI work follows the design system ([ADR-0009](docs/adr/0009-ui-design-system.md),
+  [docs/product/ui.md](docs/product/ui.md)). View code uses the tokens in `view/theme.rs` and the
+  components in `view/ui/`; a test rejects raw colours and sizes. Check changes with
+  `menel --gallery <dir>`.
+
+## Comments
+
+Comment only what the code cannot say: why, invariants, units and edge cases, `// SAFETY:` on
+`unsafe`, and non-obvious public behaviour. Don't add line-by-line narration, and don't document
+items whose name and type already say it all. This applies to new and changed code; existing
+comments stay as they are. Full rule: the `comments` skill
+([.claude/skills/comments/SKILL.md](.claude/skills/comments/SKILL.md)).
 
 ## Quality gate
 

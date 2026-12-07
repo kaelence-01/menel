@@ -1,0 +1,524 @@
+//! `menel --gallery <dir>`: renders fixed scenes off-screen to PNG files, so the look of the UI
+//! can be reviewed (and compared between changes) without a window or a host.
+//!
+//! The scenes are plain [`ViewModel`]s built by pure functions; only [`run`] touches the GPU.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use menel_core::{AlacrittyEngine, TerminalEngine, Theme};
+use menel_ipc::msg::{AttentionId, AttentionKind, SessionId};
+use menel_render::{GridSnapshot, OffscreenRenderer, RenderError, icons};
+
+use crate::view::vm::{
+    AttentionRow, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaletteItem, PaletteView, PaneView,
+    ResourceRow, SessionRow, ViewConfig, ViewModel,
+};
+use crate::view::{self, pane_rects};
+
+const WIDTH: f32 = 1440.0;
+const HEIGHT: f32 = 900.0;
+const CATALOGUE_HEIGHT: f32 = 1100.0;
+const FONT_PX: f32 = crate::config::DEFAULT_FONT_SIZE;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Prompt,
+    CargoTest,
+    Approval,
+    Colours,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SceneKind {
+    Grid,
+    FocusPalette,
+    Empty,
+    Catalogue,
+}
+
+/// Renders every scene into `dir` and returns the exit code.
+pub fn run(dir: &Path) -> ExitCode {
+    match render_all(dir) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(m) => {
+            println!("gallery: failed: {m}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn render_all(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let theme = Theme::menel();
+
+    for (name, scale, kind) in [
+        ("window-grid.png", 1.0, SceneKind::Grid),
+        ("window-focus-palette.png", 1.0, SceneKind::FocusPalette),
+        ("window-empty.png", 1.0, SceneKind::Empty),
+        ("catalogue.png", 1.0, SceneKind::Catalogue),
+        ("window-grid@1.5.png", 1.5, SceneKind::Grid),
+    ] {
+        let height = if kind == SceneKind::Catalogue {
+            CATALOGUE_HEIGHT
+        } else {
+            HEIGHT
+        };
+        let (w_px, h_px) = ((WIDTH * scale) as u32, (height * scale) as u32);
+        let (w, h) = (w_px as f32, h_px as f32);
+        let mut r = OffscreenRenderer::new(w_px, h_px).map_err(|e| match e {
+            RenderError::NoAdapter(m) => format!("no GPU adapter ({m})"),
+            e => e.to_string(),
+        })?;
+        // The cell size comes from the renderer, so the scene is built after it exists.
+        let cfg = ViewConfig {
+            scale,
+            term_font_px: FONT_PX * scale,
+            cell: r.cell_size(FONT_PX * scale),
+        };
+        let vm = match kind {
+            SceneKind::Grid => Some(grid_scene(&cfg, w, h, &theme)),
+            SceneKind::FocusPalette => Some(focus_palette_scene(&cfg, w, h, &theme)),
+            SceneKind::Empty => Some(empty_scene()),
+            SceneKind::Catalogue => None,
+        };
+        let mut measure = |t: &str, s, role, wt, tr| r.measure(t, s, role, wt, tr);
+        let frame = match &vm {
+            Some(vm) => view::build(vm, w, h, &cfg, &mut measure).0,
+            None => view::build_catalogue(w, h, scale, &mut measure),
+        };
+        let rgba = r.render_to_rgba(&frame).map_err(|e| e.to_string())?;
+        let png = icons::encode_png(&rgba, w_px, h_px)?;
+        let path: PathBuf = dir.join(name);
+        std::fs::write(&path, png).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        println!("{}", path.display());
+    }
+    Ok(())
+}
+
+fn sample_output(screen: Screen) -> &'static str {
+    match screen {
+        Screen::Prompt => concat!(
+            "\x1b[32mdev@box\x1b[0m:\x1b[34m~/src/app\x1b[0m$ git status -sb\r\n",
+            "## feature/login...origin/feature/login\r\n",
+            " \x1b[31mM\x1b[0m src/auth.rs\r\n",
+            "\x1b[31m??\x1b[0m notes.txt\r\n",
+            "\x1b[32mdev@box\x1b[0m:\x1b[34m~/src/app\x1b[0m$ ls --color\r\n",
+            "\x1b[34mdocs\x1b[0m  \x1b[34msrc\x1b[0m  Cargo.toml  \x1b[32mrun.sh\x1b[0m  README.md\r\n",
+            "\x1b[32mdev@box\x1b[0m:\x1b[34m~/src/app\x1b[0m$ ",
+        ),
+        Screen::CargoTest => concat!(
+            "\x1b[32mdev@box\x1b[0m:\x1b[34m~/src/app\x1b[0m$ cargo test\r\n",
+            "\x1b[1m\x1b[32m   Compiling\x1b[0m app v0.3.1 (~/src/app)\r\n",
+            "\x1b[1m\x1b[32m    Finished\x1b[0m `test` profile in 4.21s\r\n",
+            "\x1b[1m\x1b[32m     Running\x1b[0m unittests src/lib.rs\r\n",
+            "\r\n",
+            "running 5 tests\r\n",
+            "test auth::tests::login_ok ... \x1b[32mok\x1b[0m\r\n",
+            "test auth::tests::token_expired ... \x1b[32mok\x1b[0m\r\n",
+            "test cache::tests::evicts_oldest ... \x1b[32mok\x1b[0m\r\n",
+            "test cache::tests::miss_returns_none ... \x1b[32mok\x1b[0m\r\n",
+            "test parser::tests::rejects_empty ... \x1b[31mFAILED\x1b[0m\r\n",
+            "\r\n",
+            "test result: \x1b[31mFAILED\x1b[0m. 4 passed; 1 failed; 0 ignored\r\n",
+        ),
+        Screen::Approval => concat!(
+            "\x1b[1m> Add input validation to the parser\x1b[0m\r\n",
+            "\r\n",
+            "\x1b[2mReading src/parser.rs, src/lib.rs\x1b[0m\r\n",
+            "\x1b[33m*\x1b[0m I will run the test suite to confirm the fix.\r\n",
+            "\r\n",
+            "\x1b[33mDo you want to run this command?\x1b[0m\r\n",
+            "  cargo test --lib parser\r\n",
+            "\r\n",
+            "  \x1b[36m> 1. Yes\x1b[0m\r\n",
+            "    2. Yes, and do not ask again for cargo test\r\n",
+            "    3. No, tell the agent what to do differently\r\n",
+        ),
+        Screen::Colours => concat!(
+            "\x1b[1mbold\x1b[0m \x1b[2mdim\x1b[0m \x1b[3mitalic\x1b[0m \x1b[4munderline\x1b[0m \x1b[7mreverse\x1b[0m\r\n",
+            "\x1b[30;40m 0 \x1b[31;41m 1 \x1b[32;42m 2 \x1b[33;43m 3 \x1b[34;44m 4 \x1b[35;45m 5 \x1b[36;46m 6 \x1b[37;47m 7 \x1b[0m\r\n",
+            "\x1b[90;100m 8 \x1b[91;101m 9 \x1b[92;102m A \x1b[93;103m B \x1b[94;104m C \x1b[95;105m D \x1b[96;106m E \x1b[97;107m F \x1b[0m\r\n",
+            "\x1b[38;2;227;181;91mtruecolor amber\x1b[0m \x1b[38;5;141m256-colour violet\x1b[0m\r\n",
+        ),
+    }
+}
+
+fn pane_grid(screen: Screen, size: (u16, u16), theme: &Theme) -> Arc<GridSnapshot> {
+    let mut engine = AlacrittyEngine::new(size.0, size.1);
+    engine.feed(sample_output(screen).as_bytes());
+    Arc::new(engine.grid(theme))
+}
+
+/// Cell counts of each pane's content rect, from the real layout.
+fn pane_sizes(
+    cfg: &ViewConfig,
+    (width, height): (f32, f32),
+    layout: LayoutMode,
+    count: usize,
+    right_panel: bool,
+) -> Vec<(u16, u16)> {
+    pane_rects(width, height, layout, count, right_panel, cfg)
+        .iter()
+        .map(|r| {
+            (
+                (r.w / cfg.cell.0).floor().max(1.0) as u16,
+                (r.h / cfg.cell.1).floor().max(1.0) as u16,
+            )
+        })
+        .collect()
+}
+
+fn session(id: u64, group: &str, name: &str, kind: &str, dot: Dot, status: &str) -> SessionRow {
+    SessionRow {
+        status: status.into(),
+        cpu_history: Vec::new(),
+        id: SessionId(id),
+        group: group.into(),
+        name: name.into(),
+        kind_label: kind.into(),
+        dot,
+        agent: None,
+        cpu_pct: None,
+        rss_bytes: None,
+        focused: false,
+        visible: false,
+        attention: 0,
+        bell: false,
+    }
+}
+
+fn with_agent(mut s: SessionRow, kind: &str) -> SessionRow {
+    s.agent = Some(kind.into());
+    s
+}
+
+/// Fills the usage and a deterministic, uneven history that ends on `cpu`.
+fn with_usage(mut s: SessionRow, cpu: f32, mib: u64) -> SessionRow {
+    let seed = s.id.0 as usize;
+    let mut history: Vec<f32> = (0..CPU_HISTORY)
+        .map(|i| cpu * (0.3 + 0.7 * ((i * 5 + seed * 3) % 9) as f32 / 8.0))
+        .collect();
+    history[CPU_HISTORY - 1] = cpu;
+    s.cpu_history = history;
+    s.cpu_pct = Some(cpu);
+    s.rss_bytes = Some(mib << 20);
+    s
+}
+
+fn attention(
+    id: u64,
+    session: u64,
+    kind: AttentionKind,
+    title: &str,
+    text: &str,
+    age: &str,
+) -> AttentionRow {
+    AttentionRow {
+        id: AttentionId(id),
+        session: SessionId(session),
+        kind,
+        title: title.into(),
+        text: text.into(),
+        age: age.into(),
+    }
+}
+
+/// Cores of the machine the scenes pretend to run on.
+const CORES: f32 = 16.0;
+
+fn resource(label: &str, cpu_pct: f32, mib: u64) -> ResourceRow {
+    ResourceRow {
+        cpu_share: cpu_pct / (100.0 * CORES),
+        label: label.into(),
+        cpu_pct,
+        rss_bytes: mib << 20,
+    }
+}
+
+fn base_vm() -> ViewModel {
+    ViewModel {
+        overhead: None,
+        title: String::new(),
+        host: HostStatus::Connected,
+        layout: LayoutMode::Grid,
+        sessions: Vec::new(),
+        panes: Vec::new(),
+        attention: Vec::new(),
+        resources: Vec::new(),
+        total: resource("Total", 0.0, 0),
+        banner: None,
+        show_right_panel: true,
+        sidebar_scroll: 0,
+        attention_scroll: 0,
+        palette: None,
+        search: None,
+    }
+}
+
+fn sessions() -> Vec<SessionRow> {
+    let mut s = vec![
+        with_usage(
+            with_agent(
+                session(1, "web", "api", "native", Dot::Working, "Working"),
+                "claude",
+            ),
+            38.5,
+            612,
+        ),
+        with_usage(
+            with_agent(
+                session(2, "web", "frontend", "wsl:Ubuntu", Dot::Waiting, "Waiting"),
+                "claude",
+            ),
+            4.2,
+            340,
+        ),
+        with_usage(
+            session(3, "", "build", "native", Dot::Failed, "Exited 1"),
+            0.0,
+            48,
+        ),
+        with_usage(
+            session(4, "", "notes", "native", Dot::Shell, "Shell"),
+            0.3,
+            22,
+        ),
+        with_usage(
+            with_agent(
+                session(5, "", "deploy", "wsl:Ubuntu", Dot::Idle, "Idle"),
+                "codex",
+            ),
+            1.1,
+            180,
+        ),
+        session(6, "", "old-shell", "native", Dot::Ended, "Exited"),
+    ];
+    s[0].focused = true;
+    s[1].attention = 2;
+    s[2].bell = true;
+    s
+}
+
+/// Folders for the sample sessions; the others show the kind label.
+fn gallery_folder(id: u64) -> Option<String> {
+    match id {
+        1 => Some("~/kaelence/menel".into()),
+        2 => Some("~/src/shop-api".into()),
+        3 => Some(r"…\shop\web\dist".into()),
+        _ => None,
+    }
+}
+
+fn pane(row: &SessionRow, grid: Arc<GridSnapshot>, focused: bool) -> PaneView {
+    PaneView {
+        session: row.id,
+        title: row.name.clone(),
+        dot: row.dot,
+        status: row.status.clone(),
+        kind_label: row.kind_label.clone(),
+        agent: row.agent.clone(),
+        folder: gallery_folder(row.id.0),
+        cpu_pct: row.cpu_pct,
+        rss_bytes: row.rss_bytes,
+        grid: Some(grid),
+        note: String::new(),
+        focused,
+        flash: false,
+    }
+}
+
+fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
+    let mut sessions = sessions();
+    let shown = [
+        (0, Screen::Approval),
+        (1, Screen::CargoTest),
+        (2, Screen::Prompt),
+        (3, Screen::Colours),
+    ];
+    let sizes = pane_sizes(cfg, (width, height), LayoutMode::Grid, shown.len(), true);
+    let panes = shown
+        .iter()
+        .zip(sizes)
+        .map(|(&(i, screen), size)| {
+            sessions[i].visible = true;
+            pane(&sessions[i], pane_grid(screen, size, theme), i == 0)
+        })
+        .collect();
+    let wait = AttentionKind::WaitingForInput;
+    ViewModel {
+        overhead: Some(resource("MENEL", 0.6, 71)),
+        title: "web-shop".into(),
+        sessions,
+        panes,
+        attention: vec![
+            attention(
+                1,
+                2,
+                wait,
+                "frontend",
+                "Waiting for approval to run a command",
+                "42s",
+            ),
+            attention(
+                2,
+                3,
+                AttentionKind::Failed,
+                "build",
+                "Exited with code 1",
+                "3m",
+            ),
+        ],
+        resources: vec![
+            resource("api", 38.5, 612),
+            resource("frontend", 4.2, 340),
+            resource("deploy", 1.1, 180),
+        ],
+        total: resource("Total", 44.1, 1202),
+        ..base_vm()
+    }
+}
+
+fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
+    let mut sessions = sessions();
+    sessions[0].visible = true;
+    let row = sessions[0].clone();
+    let size = pane_sizes(cfg, (width, height), LayoutMode::Focus, 1, false)[0];
+    let item = |label: &str, hint: &str| PaletteItem {
+        label: label.into(),
+        hint: hint.into(),
+    };
+    ViewModel {
+        overhead: Some(resource("MENEL", 0.6, 71)),
+        title: "web-shop".into(),
+        layout: LayoutMode::Focus,
+        sessions,
+        panes: vec![pane(&row, pane_grid(Screen::CargoTest, size, theme), true)],
+        show_right_panel: false,
+        banner: Some("Font \"Fira Code\" is not installed; using the built-in font".into()),
+        palette: Some(PaletteView {
+            prompt: "Commands".into(),
+            query: "new".into(),
+            placeholder: "Type a command".into(),
+            items: vec![
+                item("New session", "Ctrl+Shift+T"),
+                item("New session in folder…", ""),
+                item("New WSL session", "Ctrl+Shift+W"),
+            ],
+            selected: Some(0),
+        }),
+        ..base_vm()
+    }
+}
+
+fn empty_scene() -> ViewModel {
+    ViewModel {
+        title: String::new(),
+        host: HostStatus::Connecting,
+        layout: LayoutMode::Focus,
+        ..base_vm()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(scale: f32) -> ViewConfig {
+        ViewConfig {
+            scale,
+            term_font_px: FONT_PX * scale,
+            cell: (8.0 * scale, 17.0 * scale),
+        }
+    }
+
+    #[test]
+    fn grid_scene_has_four_panes_with_grids() {
+        let vm = grid_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
+        assert_eq!(vm.panes.len(), 4);
+        assert!(vm.panes.iter().all(|p| p.grid.is_some()));
+        assert_eq!(vm.sessions.len(), 6);
+        let grouped = vm.sessions.iter().filter(|s| !s.group.is_empty());
+        assert_eq!(grouped.count(), 2);
+        assert_eq!(vm.sessions.iter().filter(|s| s.visible).count(), 4);
+        assert_eq!(vm.attention.len(), 2);
+        assert!(vm.show_right_panel && vm.banner.is_none());
+        assert!(vm.sessions.iter().any(|s| s.bell));
+        for dot in [Dot::Waiting, Dot::Failed, Dot::Ended, Dot::Shell] {
+            assert!(vm.sessions.iter().any(|s| s.dot == dot), "{dot:?}");
+        }
+        assert_eq!(vm.title, "web-shop");
+    }
+
+    #[test]
+    fn scenes_carry_status_agents_history_and_overhead() {
+        let vm = grid_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
+        let row = |name: &str| vm.sessions.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(row("api").status, "Working");
+        assert_eq!(row("build").status, "Exited 1");
+        assert_eq!(row("api").agent.as_deref(), Some("claude"));
+        assert_eq!(row("deploy").agent.as_deref(), Some("codex"));
+        assert!(row("notes").agent.is_none());
+        for s in vm.sessions.iter().filter(|s| s.cpu_pct.is_some()) {
+            assert_eq!(s.cpu_history.len(), CPU_HISTORY, "{}", s.name);
+            assert_eq!(s.cpu_history.last().copied(), s.cpu_pct);
+        }
+        let api = &row("api").cpu_history;
+        assert!(api.iter().any(|v| (*v - api[0]).abs() > 0.1), "varied");
+        for p in &vm.panes {
+            let r = vm.sessions.iter().find(|s| s.id == p.session).unwrap();
+            assert_eq!((&p.status, &p.agent), (&r.status, &r.agent));
+            assert!(!p.kind_label.is_empty());
+        }
+        let o = vm.overhead.as_ref().unwrap();
+        assert_eq!(o.label, "MENEL");
+        assert!((o.cpu_share - 0.6 / 1600.0).abs() < 1e-6);
+        assert!((vm.resources[0].cpu_share - 38.5 / 1600.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pane_grids_match_the_pane_size() {
+        let c = cfg(1.5);
+        let (w, h) = (WIDTH * 1.5, HEIGHT * 1.5);
+        let vm = grid_scene(&c, w, h, &Theme::menel());
+        let rects = pane_rects(w, h, LayoutMode::Grid, 4, true, &c);
+        for (p, r) in vm.panes.iter().zip(rects) {
+            let g = p.grid.as_ref().unwrap();
+            assert_eq!(f32::from(g.cols), (r.w / c.cell.0).floor());
+            assert_eq!(f32::from(g.rows), (r.h / c.cell.1).floor());
+        }
+    }
+
+    #[test]
+    fn focus_scene_has_palette_banner_and_no_right_panel() {
+        let vm = focus_palette_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
+        assert_eq!(vm.panes.len(), 1);
+        assert!(vm.panes[0].grid.is_some());
+        assert!(vm.palette.as_ref().is_some_and(|p| !p.items.is_empty()));
+        assert!(vm.banner.is_some());
+        assert!(!vm.show_right_panel);
+    }
+
+    #[test]
+    fn empty_scene_has_no_sessions_and_a_connecting_host() {
+        let vm = empty_scene();
+        assert!(vm.sessions.is_empty() && vm.panes.is_empty());
+        assert_eq!(vm.host, HostStatus::Connecting);
+        assert!(vm.title.is_empty() && vm.overhead.is_none());
+    }
+
+    #[test]
+    fn every_screen_puts_text_in_the_grid() {
+        let screens = [
+            Screen::Prompt,
+            Screen::CargoTest,
+            Screen::Approval,
+            Screen::Colours,
+        ];
+        for s in screens {
+            let g = pane_grid(s, (60, 14), &Theme::menel());
+            assert!(g.cells.iter().any(|c| c.ch != ' '), "{s:?}");
+        }
+    }
+}

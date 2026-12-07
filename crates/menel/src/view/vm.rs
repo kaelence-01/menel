@@ -64,10 +64,14 @@ pub struct SessionRow {
     pub kind_label: String,
     /// Status dot.
     pub dot: Dot,
-    /// Agent summary, e.g. `"claude · waiting"`, when an agent runs in the session.
+    /// The status chip's label: `"Working"`, `"Waiting"`, `"Exited 101"`, `"Shell"`, ...
+    pub status: String,
+    /// The agent's kind (`"claude"`) when an agent runs in the session.
     pub agent: Option<String>,
     /// CPU usage of the session's process tree, percent of one core.
     pub cpu_pct: Option<f32>,
+    /// Recent `cpu_pct` samples, oldest first, at most [`CPU_HISTORY`].
+    pub cpu_history: Vec<f32>,
     /// Resident memory of the session's process tree.
     pub rss_bytes: Option<u64>,
     /// The session has keyboard focus.
@@ -76,6 +80,9 @@ pub struct SessionRow {
     pub visible: bool,
     /// Open attention items for this session.
     pub attention: u32,
+    /// The program rang the bell while the session did not have the focus; cleared when it
+    /// gets the focus.
+    pub bell: bool,
 }
 
 /// One open attention item.
@@ -104,15 +111,32 @@ pub struct PaneView {
     pub title: String,
     /// Status dot.
     pub dot: Dot,
-    /// Short status text for the pane header, e.g. `"claude · working"` or `"exited (0)"`.
+    /// The status chip's label, as in [`SessionRow::status`].
     pub status: String,
+    /// As [`SessionRow::kind_label`].
+    pub kind_label: String,
+    /// The agent's kind when an agent runs in the session.
+    pub agent: Option<String>,
+    /// The session's working directory, shortened for display (`~/src/api`); `None` when the
+    /// host does not know it. The header then shows `kind_label`.
+    pub folder: Option<String>,
+    pub cpu_pct: Option<f32>,
+    pub rss_bytes: Option<u64>,
     /// The screen to draw; `None` while the snapshot is on its way (draw a placeholder).
     pub grid: Option<Arc<GridSnapshot>>,
     /// What to draw in the middle of the pane while `grid` is `None`.
     pub note: String,
     /// The pane has keyboard focus.
     pub focused: bool,
+    /// Draw the bell flash: the program rang the bell less than [`BELL_FLASH`] ago.
+    pub flash: bool,
 }
+
+/// Samples kept for a session's CPU sparkline.
+pub const CPU_HISTORY: usize = 24;
+
+/// How long a pane shows the bell flash.
+pub const BELL_FLASH: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// One line of the resources panel.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +147,8 @@ pub struct ResourceRow {
     pub cpu_pct: f32,
     /// Resident memory in bytes.
     pub rss_bytes: u64,
+    /// Share of the whole machine's CPU (`cpu_pct / (100 × logical cores)`), for the meter.
+    pub cpu_share: f32,
 }
 
 /// Everything drawn in one frame.
@@ -144,6 +170,9 @@ pub struct ViewModel {
     pub resources: Vec<ResourceRow>,
     /// Totals over all sessions.
     pub total: ResourceRow,
+    /// MENEL itself (this window and `menel-host`), for the header and the resources panel;
+    /// `None` until a CPU % can be computed (the second sample, about 2 s after connecting).
+    pub overhead: Option<ResourceRow>,
     /// Transient message for the status line (errors, hints), if any.
     pub banner: Option<String>,
     /// Whether the right panel (attention and resources) is shown.
@@ -152,6 +181,42 @@ pub struct ViewModel {
     pub sidebar_scroll: usize,
     /// Index of the first attention card shown.
     pub attention_scroll: usize,
+    /// The command palette, drawn over everything else while it is open.
+    pub palette: Option<PaletteView>,
+    /// The scrollback search bar, drawn at the top right of its session's pane.
+    pub search: Option<SearchView>,
+}
+
+/// The scrollback search bar. The app paints the matches into the pane's grid; the bar only
+/// shows the query and the counter. Not drawn when `session` has no pane on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchView {
+    pub session: SessionId,
+    pub query: String,
+    /// `"3/17"`, `"No results"`, or empty while the query is empty.
+    pub counter: String,
+}
+
+/// The command palette overlay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaletteView {
+    /// Label before the input: `"Commands"`, or `"Folder"` while asking for a path.
+    pub prompt: String,
+    pub query: String,
+    /// Shown greyed in the input while `query` is empty.
+    pub placeholder: String,
+    /// The items that match `query`, in order. `Hit::PaletteItem` indexes this list.
+    pub items: Vec<PaletteItem>,
+    /// Highlighted item; `None` when `items` is empty.
+    pub selected: Option<usize>,
+}
+
+/// One line of the palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteItem {
+    pub label: String,
+    /// Right-aligned and greyed: the shortcut (`"Ctrl+Shift+T"`) or a detail. May be empty.
+    pub hint: String,
 }
 
 /// What a click on a region does.
@@ -171,6 +236,12 @@ pub enum Hit {
     AttentionOpen(AttentionId),
     /// Acknowledge the item without opening it.
     AttentionDismiss(AttentionId),
+    /// Run the palette item at this index of `PaletteView::items`.
+    PaletteItem(usize),
+    /// The command line at the bottom of the window: open the palette.
+    OpenPalette,
+    /// A click outside the palette box: close the palette.
+    PaletteDismiss,
 }
 
 /// A clickable area of the last frame.

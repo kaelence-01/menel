@@ -485,6 +485,125 @@ fn forget_broadcasts_session_removed() {
 }
 
 #[test]
+fn rename_broadcasts_and_updates_the_list() {
+    let host = Host::start("rename");
+    let mut a = host.client("a");
+    let b = host.client("b");
+    let info = a.spawn_shell("before");
+    a.send(ClientMsg::Rename {
+        session: info.id,
+        name: "  after ".into(),
+    });
+    for c in [&a, &b] {
+        let name = c.expect(|m| match m {
+            HostMsg::SessionRenamed { session, name } if *session == info.id => Some(name.clone()),
+            _ => None,
+        });
+        assert_eq!(name, "after");
+    }
+    let listed = a.list();
+    assert!(listed.iter().any(|s| s.id == info.id && s.name == "after"));
+    // Same name again: no error and no broadcast.
+    a.send(ClientMsg::Rename {
+        session: info.id,
+        name: "after".into(),
+    });
+    assert!(a.list().iter().any(|s| s.name == "after"));
+}
+
+#[test]
+fn bell_reaches_attached_and_unattached_clients() {
+    let host = Host::start("bell");
+    let mut a = host.client("a");
+    let b = host.client("b");
+    let info = a.spawn_shell("bell");
+    a.send(ClientMsg::Attach {
+        session: info.id,
+        from_seq: None,
+    });
+    // cmd.exe echoes a raw BEL typed into it; sh needs printf to emit one.
+    let ring = if is_windows() {
+        "echo \u{7}\r"
+    } else {
+        "printf '\\a'\r"
+    };
+    a.input(info.id, ring);
+    for c in [&a, &b] {
+        c.expect(|m| match m {
+            HostMsg::Bell { session } if *session == info.id => Some(()),
+            _ => None,
+        });
+    }
+}
+
+#[test]
+fn working_dir_reports_broadcast_only_on_change() {
+    if is_windows() {
+        return;
+    }
+    let host = Host::start("cwd");
+    let mut a = host.client("a");
+    let script = concat!(
+        r"printf '\033]7;file://h/tmp/a%%20b\007'; ",
+        r"printf '\033]7;file://h/tmp/a%%20b\007'; ",
+        r"printf '\033]7;file://h/tmp/c\007'; ",
+        "sleep 2",
+    );
+    let mut spec = shell_spec("cwd");
+    spec.args = vec!["-c".into(), script.into()];
+    spec.cwd = Some("/".into());
+    a.send(ClientMsg::Spawn(spec));
+    let info = a.expect(|m| match m {
+        HostMsg::SessionCreated(i) => Some(i.clone()),
+        HostMsg::Error { message, .. } => panic!("spawn failed: {message}"),
+        _ => None,
+    });
+    assert_eq!(info.cwd, None);
+    let next_cwd = |a: &Client| {
+        a.expect(|m| match m {
+            HostMsg::SessionCwd { session, cwd } if *session == info.id => Some(cwd.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(next_cwd(&a), "/tmp/a b");
+    assert_eq!(next_cwd(&a), "/tmp/c");
+    let listed = a.list();
+    let s = listed.iter().find(|s| s.id == info.id).unwrap();
+    assert_eq!(s.cwd.as_deref(), Some("/tmp/c"));
+}
+
+#[test]
+fn rename_refusals_answer_errors() {
+    let host = Host::start("rename-bad");
+    let mut a = host.client("a");
+    let one = a.spawn_shell("one");
+    let two = a.spawn_shell("two");
+    let ws = a.spawn_shell("proj/api");
+    let cases = [
+        (one.id, "   ", ErrorCode::BadRequest),
+        (one.id, "a/b", ErrorCode::BadRequest),
+        (one.id, "two", ErrorCode::BadRequest),
+        (ws.id, "free", ErrorCode::BadRequest),
+        (SessionId(9999), "free", ErrorCode::UnknownSession),
+    ];
+    for (session, name, want) in cases {
+        a.send(ClientMsg::Rename {
+            session,
+            name: name.into(),
+        });
+        let got = a.expect(|m| match m {
+            HostMsg::Error { code, .. } => Some(*code),
+            HostMsg::SessionRenamed { .. } => panic!("{name:?} was accepted"),
+            _ => None,
+        });
+        assert_eq!(got, want, "{name:?}");
+    }
+    let names: Vec<_> = a.list().into_iter().map(|s| s.name).collect();
+    assert!(names.contains(&"one".into()) && names.contains(&"proj/api".into()));
+    let _ = two;
+}
+
+#[test]
 fn kill_ends_the_process() {
     let host = Host::start("kill");
     let mut c = host.client("t");
@@ -701,6 +820,7 @@ fn restart_marks_running_sessions_lost() {
         created_ms: 1,
         pid: Some(4242),
         last_seq: 10,
+        cwd: None,
     };
     let file = StateFile {
         version: 1,

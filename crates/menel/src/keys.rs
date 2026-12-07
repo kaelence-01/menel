@@ -1,5 +1,7 @@
-//! App shortcuts. They are intercepted before a key reaches the terminal and all use
-//! Ctrl+Shift, so plain Ctrl combinations keep working inside programs.
+//! App shortcuts. They are intercepted before a key reaches the terminal. Almost all use
+//! Ctrl+Shift, so plain Ctrl combinations keep working inside programs. The exceptions are the
+//! zoom keys (Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0), the same as Windows Terminal and browsers.
+//! Ctrl+Shift+- is left alone because it types Ctrl+_ (undo in readline and Emacs).
 
 use std::time::{Duration, Instant};
 
@@ -35,6 +37,18 @@ pub enum Shortcut {
     NextSession,
     /// Ctrl+Shift+Tab: previous session.
     PrevSession,
+    /// Ctrl+= or Ctrl++: larger terminal font.
+    ZoomIn,
+    /// Ctrl+-: smaller terminal font.
+    ZoomOut,
+    /// Ctrl+0: font size from the config.
+    ZoomReset,
+    /// Ctrl+Shift+P: open or close the command palette.
+    Palette,
+    /// Ctrl+Shift+F: open or close the scrollback search of the focused session.
+    Find,
+    /// Ctrl+Shift+R: rename the focused session.
+    Rename,
 }
 
 /// The shortcut for a key press, if any.
@@ -47,6 +61,9 @@ pub fn shortcut(key: &Key, mods: Mods) -> Option<Shortcut> {
         (Key::Tab, true, true) => Some(Shortcut::PrevSession),
         (Key::PageUp, _, true) => Some(Shortcut::ScrollUp),
         (Key::PageDown, _, true) => Some(Shortcut::ScrollDown),
+        (Key::Char(s), true, _) if s == "=" || s == "+" => Some(Shortcut::ZoomIn),
+        (Key::Char(s), true, false) if s == "-" => Some(Shortcut::ZoomOut),
+        (Key::Char(s), true, false) if s == "0" => Some(Shortcut::ZoomReset),
         (Key::Char(s), true, true) => match s.to_ascii_lowercase().as_str() {
             "t" => Some(Shortcut::NewSession),
             "w" => Some(Shortcut::KillFocused),
@@ -55,6 +72,9 @@ pub fn shortcut(key: &Key, mods: Mods) -> Option<Shortcut> {
             "a" => Some(Shortcut::OpenAttention),
             "c" => Some(Shortcut::Copy),
             "v" => Some(Shortcut::Paste),
+            "p" => Some(Shortcut::Palette),
+            "f" => Some(Shortcut::Find),
+            "r" => Some(Shortcut::Rename),
             _ => None,
         },
         _ => None,
@@ -105,7 +125,39 @@ mod tests {
         assert_eq!(shortcut(&ch("A"), CS), Some(Shortcut::OpenAttention));
         assert_eq!(shortcut(&ch("C"), CS), Some(Shortcut::Copy));
         assert_eq!(shortcut(&ch("V"), CS), Some(Shortcut::Paste));
+        assert_eq!(shortcut(&ch("P"), CS), Some(Shortcut::Palette));
         assert_eq!(shortcut(&ch("X"), CS), None);
+    }
+
+    #[test]
+    fn find_and_rename_need_shift() {
+        for (lower, upper, want) in [("f", "F", Shortcut::Find), ("r", "R", Shortcut::Rename)] {
+            assert_eq!(shortcut(&ch(lower), CS), Some(want));
+            assert_eq!(shortcut(&ch(upper), CS), Some(want));
+            // Plain Ctrl+F / Ctrl+R stay with the shell (readline search).
+            let ctrl = Mods {
+                ctrl: true,
+                ..Mods::default()
+            };
+            assert_eq!(shortcut(&ch(lower), ctrl), None);
+        }
+    }
+
+    #[test]
+    fn zoom_keys() {
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        assert_eq!(shortcut(&ch("="), ctrl), Some(Shortcut::ZoomIn));
+        assert_eq!(shortcut(&ch("+"), ctrl), Some(Shortcut::ZoomIn));
+        // US layout: Ctrl+Shift+= arrives as "+" with Shift.
+        assert_eq!(shortcut(&ch("+"), CS), Some(Shortcut::ZoomIn));
+        assert_eq!(shortcut(&ch("-"), ctrl), Some(Shortcut::ZoomOut));
+        assert_eq!(shortcut(&ch("0"), ctrl), Some(Shortcut::ZoomReset));
+        assert_eq!(shortcut(&ch("_"), CS), None);
+        assert_eq!(shortcut(&ch("-"), Mods::default()), None);
+        assert_eq!(shortcut(&ch("0"), Mods::default()), None);
     }
 
     #[test]

@@ -61,6 +61,7 @@ fn check(r: &mut OffscreenRenderer) -> Result<(), String> {
             },
             color: Rgba::hex(0xE3B55B),
             radius: 6.0,
+            border: None,
         }],
         grids: vec![GridLayer {
             id: 1,

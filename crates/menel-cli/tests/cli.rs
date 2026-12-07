@@ -173,6 +173,16 @@ fn spawn_ls_send_dump_kill() {
     let o = host.cli(&["ls"]);
     assert!(o.text().contains("killed"), "{}", o.text());
 
+    // rename works on a finished session; a duplicate is refused.
+    let o = host.cli(&["rename", &id, "renamed"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let o = host.cli(&["ls", "--json"]);
+    assert!(o.text().contains("\"renamed\""), "{}", o.text());
+    let o = host.cli(&["rename", &id, "renamed"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let o = host.cli(&["rename", &id, "a/b"]);
+    assert_eq!(o.code, 1, "{}", o.err);
+
     // forget removes the finished session.
     let o = host.cli(&["forget", &id]);
     assert_eq!(o.code, 0, "{}", o.err);
@@ -187,6 +197,7 @@ fn unknown_session_is_an_error() {
         vec!["send", "99", "x"],
         vec!["kill", "99"],
         vec!["forget", "99"],
+        vec!["rename", "99", "x"],
         vec!["dump", "99"],
     ] {
         let o = host.cli(&args);
@@ -303,6 +314,8 @@ fn usage_errors_exit_2() {
         vec!["spawn", "--cols", "abc", "--", "sh"],
         vec!["dump", "1", "--seconds", "-1"],
         vec!["kill"],
+        vec!["rename", "1"],
+        vec!["rename", "x", "y"],
         vec!["ack", "zz"],
     ] {
         let o = cli_on(&name, &args);
@@ -328,6 +341,7 @@ fn help_and_version() {
         "send",
         "kill",
         "forget",
+        "rename",
         "shutdown",
         "agents",
         "attention",

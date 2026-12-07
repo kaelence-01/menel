@@ -157,6 +157,7 @@ pub(crate) fn grid_rects(layer: &GridLayer, cw: f32, ch: f32) -> GridRects {
                 rect,
                 color,
                 radius: 0.0,
+                border: None,
             });
         }
     };

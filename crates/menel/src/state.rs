@@ -4,21 +4,26 @@
 //!
 //! Only visible sessions are attached (ADR-0004 §6): the others are neither received nor drawn.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use menel_core::{AlacrittyEngine, EngineEvent, Modes, Rgb, TerminalEngine, Theme};
+use menel_core::{AlacrittyEngine, EngineEvent, Link, Modes, Rgb, TerminalEngine, Theme};
 use menel_ipc::msg::{
     AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, ClientMsg, HostMsg, MetricsScope,
-    SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+    SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size, check_session_name,
 };
 use menel_render::GridSnapshot;
 
+use crate::input::{Key, Mods};
+use crate::links;
+use crate::search::{self, Search, SearchOutcome};
 use crate::selection::{self, Selection};
 use crate::view::vm::{
-    AttentionRow, Dot, HostStatus, LayoutMode, PaneView, ResourceRow, SessionRow, ViewModel,
+    AttentionRow, BELL_FLASH, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaneView, ResourceRow,
+    SessionRow, ViewModel,
 };
 
 /// How long a banner stays on the status line.
@@ -32,6 +37,20 @@ const NEW_SESSION_SIZE: Size = Size {
 };
 /// CPU samples closer than this are not used to compute a percentage.
 const MIN_CPU_WINDOW: Duration = Duration::from_millis(50);
+
+/// Previous sample of MENEL's own processes, and the usage computed from it.
+#[derive(Debug, Default)]
+struct Overhead {
+    prev: Option<(u64, Instant)>,
+    /// CPU percent of one core and resident bytes; set once two samples exist.
+    usage: Option<(f32, u64)>,
+}
+
+/// CPU percent of one core from two accumulated-time samples; `None` when too close in time.
+fn cpu_percent(prev_ms: u64, cpu_ms: u64, dt: Duration) -> Option<f32> {
+    (dt >= MIN_CPU_WINDOW)
+        .then(|| cpu_ms.saturating_sub(prev_ms) as f32 / dt.as_millis() as f32 * 100.0)
+}
 
 /// A left press waiting to become a selection once the pointer moves to another cell.
 #[derive(Debug, Clone, Copy)]
@@ -50,28 +69,28 @@ struct WorkspaceInfo {
 
 /// One session as the UI knows it.
 pub struct Sess {
-    /// Identity and state from the host.
     pub info: SessionInfo,
-    /// Local copy of the screen; present only while the session is visible and synchronised.
     pub engine: Option<AlacrittyEngine>,
-    /// Last output sequence number fed to the engine.
     pub last_seq: Option<u64>,
-    /// `Attach` was sent and no `Detach` since.
     pub attached: bool,
-    /// Terminal size last requested by the layout (or the host's, before any layout).
     pub size: Size,
     /// Size the layout asked for, if any.
     desired: Option<Size>,
-    /// Window title set by the program.
     pub title: Option<String>,
-    /// CPU usage, percent of one core.
     pub cpu_pct: Option<f32>,
-    /// Resident memory.
     pub rss: Option<u64>,
+    /// Last `cpu_pct` values, oldest first, at most `CPU_HISTORY`.
+    cpu_history: VecDeque<f32>,
     /// Previous CPU sample: accumulated milliseconds and when it arrived.
     last_cpu: Option<(u64, Instant)>,
     /// Last grid built from the engine; rebuilt only when the engine reports changes.
     cache: Option<Arc<GridSnapshot>>,
+    /// The program rang the bell while the session was not focused; cleared on focus.
+    bell: bool,
+    /// End of the bell flash, while the session is shown.
+    flash_until: Option<Instant>,
+    /// OSC 52 copies from live output, not yet taken by the app.
+    clipboard: Vec<String>,
 }
 
 impl Sess {
@@ -87,8 +106,12 @@ impl Sess {
             title: None,
             cpu_pct: None,
             rss: None,
+            cpu_history: VecDeque::new(),
             last_cpu: None,
             cache: None,
+            bell: false,
+            flash_until: None,
+            clipboard: Vec::new(),
         }
     }
 
@@ -129,11 +152,134 @@ pub struct State {
     sidebar_scroll: usize,
     /// Index of the first attention card shown.
     attention_scroll: usize,
+    /// Scrollback search; belongs to one session and closes when that session loses the focus or
+    /// its engine.
+    search: Option<Search>,
+    /// Output reached the searched session since the matches were computed.
+    search_stale: bool,
+    /// Link under the pointer, painted on its pane.
+    hover_link: Option<(SessionId, Link)>,
+    /// Logical cores, to turn CPU percent of one core into a share of the machine.
+    cores: u32,
+    host_pid: Option<u32>,
+    overhead: Overhead,
+    /// The user's home on this machine, to show a native session's folder as `~`.
+    home: Option<String>,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Native working directory as typed: `~` is the user's home and a relative path is relative to
+/// it, when the home is known. Strings, not `Path`, so Windows paths behave the same on any host.
+fn native_cwd(cwd: &str, home: Option<&str>) -> String {
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
+        return cwd.to_owned();
+    };
+    let join = |rest: &str| {
+        let sep = if home.contains('\\') { '\\' } else { '/' };
+        format!("{}{sep}{rest}", home.trim_end_matches(['/', '\\']))
+    };
+    if cwd == "~" {
+        return home.to_owned();
+    }
+    if let Some(rest) = cwd.strip_prefix("~/").or_else(|| cwd.strip_prefix("~\\")) {
+        return join(rest);
+    }
+    if is_relative_path(cwd) {
+        join(cwd)
+    } else {
+        cwd.to_owned()
+    }
+}
+
+/// A folder that is relative: not absolute, not `~`, not a Windows drive or UNC path.
+fn is_relative_path(cwd: &str) -> bool {
+    let b = cwd.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    !(cwd.starts_with(['/', '~', '\\']) || drive)
+}
+
+/// A path split into its root (`/`, `C:\`, `\\`, or empty for a relative path) and components.
+fn split_path(path: &str) -> (&str, Vec<&str>) {
+    let is_sep = |c: char| c == '/' || c == '\\';
+    let b = path.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    let after_drive = if drive { 2 } else { 0 };
+    let lead = path[after_drive..]
+        .find(|c| !is_sep(c))
+        .unwrap_or(path.len() - after_drive);
+    // A drive keeps only one separator; a rooted Unix path is just `/`, a UNC path `\\`.
+    let root_len = match (drive, path[after_drive..].starts_with("\\\\")) {
+        (true, _) => after_drive + lead.min(1),
+        (false, true) => 2,
+        (false, false) => lead.min(1),
+    };
+    let rest = path[root_len..].trim_start_matches(is_sep);
+    (
+        &path[..root_len],
+        rest.split(is_sep).filter(|c| !c.is_empty()).collect(),
+    )
+}
+
+fn is_windows_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.contains('\\') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
+/// Folder as shown in a pane header: the home as `~`, and only the last three components when
+/// the path is deeper. `cwd` is a path in the session's own system and keeps its separators;
+/// `home` is the app's home, which only a native session shares.
+fn display_folder(cwd: &str, kind: &SessionKind, home: Option<&str>) -> String {
+    const KEEP: usize = 3;
+    let sep = cwd.chars().find(|c| matches!(c, '/' | '\\')).unwrap_or('/');
+    let (root, comps) = split_path(cwd);
+    let mut under_home = None;
+    match kind {
+        SessionKind::Wsl { .. } if root == "/" => match comps.as_slice() {
+            ["home", _, rest @ ..] | ["root", rest @ ..] => under_home = Some(rest.to_vec()),
+            _ => {}
+        },
+        SessionKind::Wsl { .. } => {}
+        SessionKind::Native => {
+            if let Some(home) = home.filter(|h| !h.is_empty()) {
+                let fold = is_windows_path(cwd) || is_windows_path(home);
+                let same = |a: &str, b: &str| {
+                    if fold {
+                        a.replace('\\', "/")
+                            .eq_ignore_ascii_case(&b.replace('\\', "/"))
+                    } else {
+                        a == b
+                    }
+                };
+                let (home_root, home_comps) = split_path(home);
+                if !home_comps.is_empty()
+                    && same(root, home_root)
+                    && comps.len() >= home_comps.len()
+                    && home_comps.iter().zip(&comps).all(|(h, c)| same(h, c))
+                {
+                    under_home = Some(comps[home_comps.len()..].to_vec());
+                }
+            }
+        }
+    }
+    let (head, comps) = match under_home {
+        Some(rest) => ("~", rest),
+        None => (root, comps),
+    };
+    let tail = |parts: &[&str]| parts.join(&sep.to_string());
+    if comps.len() > KEEP {
+        return format!("…{sep}{}", tail(&comps[comps.len() - KEEP..]));
+    }
+    match (head, comps.is_empty()) {
+        ("~", true) => "~".into(),
+        ("~", false) => format!("~{sep}{}", tail(&comps)),
+        (root, true) => root.to_owned(),
+        (root, false) if root.ends_with(['/', '\\']) => format!("{root}{}", tail(&comps)),
+        (root, false) => format!("{root}{sep}{}", tail(&comps)),
     }
 }
 
@@ -179,17 +325,6 @@ pub fn age_label(ms: u64) -> String {
     }
 }
 
-fn state_label(a: AgentState) -> &'static str {
-    match a {
-        AgentState::Starting => "starting",
-        AgentState::Working => "working",
-        AgentState::WaitingForInput => "waiting",
-        AgentState::Idle => "idle",
-        AgentState::Done => "done",
-        AgentState::Failed => "failed",
-    }
-}
-
 fn agent_dot(a: AgentState) -> Dot {
     match a {
         AgentState::Starting => Dot::Starting,
@@ -209,14 +344,26 @@ fn kind_label(k: &SessionKind) -> String {
     }
 }
 
+/// Chip label of an agent state.
+fn agent_status(a: AgentState) -> &'static str {
+    match a {
+        AgentState::Starting => "Starting",
+        AgentState::Working => "Working",
+        AgentState::WaitingForInput => "Waiting",
+        AgentState::Idle => "Idle",
+        AgentState::Done => "Done",
+        AgentState::Failed => "Failed",
+    }
+}
+
+/// Chip label of a session without an agent.
 fn session_status(s: SessionState) -> String {
     match s {
-        SessionState::Booting => "starting".into(),
-        SessionState::Running => "running".into(),
-        SessionState::Exited(Some(c)) => format!("exited ({c})"),
-        SessionState::Exited(None) => "exited".into(),
-        SessionState::Killed => "killed".into(),
-        SessionState::Lost => "lost".into(),
+        SessionState::Booting | SessionState::Running => "Shell".into(),
+        SessionState::Exited(Some(c)) => format!("Exited {c}"),
+        SessionState::Exited(None) => "Exited".into(),
+        SessionState::Killed => "Killed".into(),
+        SessionState::Lost => "Lost".into(),
     }
 }
 
@@ -265,6 +412,13 @@ impl State {
             workspace: None,
             sidebar_scroll: 0,
             attention_scroll: 0,
+            search: None,
+            search_stale: false,
+            hover_link: None,
+            cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
+            host_pid: None,
+            overhead: Overhead::default(),
+            home: None,
         }
     }
 
@@ -281,7 +435,7 @@ impl State {
     pub fn apply_at(&mut self, msg: HostMsg, at: Instant) -> Vec<ClientMsg> {
         let mut out = Vec::new();
         match msg {
-            HostMsg::Hello { .. } => {}
+            HostMsg::Hello { host_pid, .. } => self.host_pid = Some(host_pid),
             HostMsg::Sessions(list) => {
                 let mut old = std::mem::take(&mut self.sessions);
                 for info in list {
@@ -322,6 +476,11 @@ impl State {
                 }
             }
             HostMsg::SessionRemoved { session } => self.remove_session(session),
+            HostMsg::SessionRenamed { session, name } => {
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    s.info.name = name;
+                }
+            }
             HostMsg::Snapshot {
                 session,
                 seq,
@@ -331,7 +490,7 @@ impl State {
                 if let Some(s) = self.sessions.get_mut(&session).filter(|s| s.attached) {
                     let mut engine = AlacrittyEngine::new(size.cols, size.rows);
                     engine.feed(&vt);
-                    Self::drain_events(s, &mut engine);
+                    Self::drain_events(s, &mut engine, false);
                     s.size = size;
                     if let Some(d) = s.desired.filter(|d| *d != size) {
                         engine.resize(d.cols, d.rows);
@@ -340,9 +499,12 @@ impl State {
                     s.engine = Some(engine);
                     s.last_seq = Some(seq);
                     s.cache = None;
+                    Self::clear_hover(&mut self.hover_link, session);
                     if self.selection.is_some_and(|sel| sel.session == session) {
                         self.selection = None;
                     }
+                    self.search_stale |=
+                        self.search.as_ref().is_some_and(|q| q.session() == session);
                 }
             }
             HostMsg::Output {
@@ -357,6 +519,7 @@ impl State {
                         Some(p) if seq <= p => {}
                         Some(p) if seq != p + 1 => {
                             s.drop_engine();
+                            Self::clear_hover(&mut self.hover_link, session);
                             out.push(ClientMsg::Attach {
                                 session,
                                 from_seq: None,
@@ -365,9 +528,12 @@ impl State {
                         Some(_) => {
                             if let Some(mut engine) = s.engine.take() {
                                 engine.feed(&bytes);
-                                Self::drain_events(s, &mut engine);
+                                Self::drain_events(s, &mut engine, true);
                                 s.engine = Some(engine);
                                 s.last_seq = Some(seq);
+                                Self::clear_hover(&mut self.hover_link, session);
+                                self.search_stale |=
+                                    self.search.as_ref().is_some_and(|q| q.session() == session);
                                 // Simplification: new output invalidates a selection made on the
                                 // live screen (scrolled views keep theirs).
                                 if self.selection.is_some_and(|sel| sel.session == session)
@@ -389,10 +555,13 @@ impl State {
                     match s.last_cpu {
                         Some((prev_ms, prev_at)) => {
                             let dt = at.saturating_duration_since(prev_at);
-                            if dt >= MIN_CPU_WINDOW {
-                                let used = m.cpu_ms.saturating_sub(prev_ms) as f32;
-                                s.cpu_pct = Some(used / dt.as_millis() as f32 * 100.0);
+                            if let Some(pct) = cpu_percent(prev_ms, m.cpu_ms, dt) {
+                                s.cpu_pct = Some(pct);
                                 s.last_cpu = Some((m.cpu_ms, at));
+                                if s.cpu_history.len() == CPU_HISTORY {
+                                    s.cpu_history.pop_front();
+                                }
+                                s.cpu_history.push_back(pct);
                             }
                         }
                         None => s.last_cpu = Some((m.cpu_ms, at)),
@@ -425,18 +594,86 @@ impl State {
                 self.attention.remove(&id);
             }
             HostMsg::Error { message, .. } => self.set_banner(message, at),
+            HostMsg::Bell { session } => {
+                let shown = self.visible().contains(&session);
+                let unfocused = self.focused != Some(session);
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    if shown {
+                        s.flash_until = Some(at + BELL_FLASH);
+                    }
+                    if unfocused {
+                        s.bell = true;
+                    }
+                }
+            }
+            HostMsg::SessionCwd { session, cwd } => {
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    s.info.cwd = Some(cwd);
+                }
+            }
         }
+        self.close_search_if_orphaned();
         out
     }
 
-    /// Keeps the window title; drops the other engine events (the host answers queries).
-    fn drain_events(s: &mut Sess, engine: &mut AlacrittyEngine) {
+    /// Keeps the window title and, when `keep_copies`, the OSC 52 copies; drops the other engine
+    /// events (the host answers queries).
+    fn drain_events(s: &mut Sess, engine: &mut AlacrittyEngine, keep_copies: bool) {
         for ev in engine.drain_events() {
             match ev {
                 EngineEvent::Title(t) => s.title = Some(t),
                 EngineEvent::ResetTitle => s.title = None,
-                EngineEvent::Bell | EngineEvent::Reply(_) => {}
+                // The host tracks the folder and sends `SessionCwd`.
+                EngineEvent::Bell | EngineEvent::Reply(_) | EngineEvent::WorkingDir(_) => {}
+                EngineEvent::ClipboardStore(text) => {
+                    if keep_copies {
+                        s.clipboard.push(text);
+                    }
+                }
             }
+        }
+    }
+
+    /// Takes the OSC 52 copies received since the last call, oldest first, with their session.
+    /// Copies found while redrawing a `Snapshot` are not kept: they were made before.
+    pub fn take_clipboard(&mut self) -> Vec<(SessionId, String)> {
+        let mut out = Vec::new();
+        for (id, s) in &mut self.sessions {
+            out.extend(s.clipboard.drain(..).map(|t| (*id, t)));
+        }
+        out
+    }
+
+    /// The link under cell `(col, row)` of the shown rows of `session`'s pane, if its engine is
+    /// there (absolute line = `row - display_offset`).
+    pub fn link_at(&self, session: SessionId, col: u16, row: u16) -> Option<Link> {
+        let s = self.sessions.get(&session)?;
+        let engine = s.engine.as_ref()?;
+        let line = i64::from(row) - Self::display_offset(s) as i64;
+        engine.link_at((col, line))
+    }
+
+    /// Sets the link drawn under the pointer (`None` clears it). Returns whether it changed, so
+    /// the app redraws only then. A hovered link is painted on its pane with [`links::paint`]
+    /// and dropped when its session gets output, scrolls, or loses its engine.
+    pub fn set_hover_link(&mut self, link: Option<(SessionId, Link)>) -> bool {
+        let changed = self.hover_link != link;
+        self.hover_link = link;
+        changed
+    }
+
+    pub fn has_hover_link(&self) -> bool {
+        self.hover_link.is_some()
+    }
+
+    fn drop_hover_of(&mut self, session: SessionId) {
+        Self::clear_hover(&mut self.hover_link, session);
+    }
+
+    /// Field form of [`State::drop_hover_of`], for callers that hold a borrow of a session.
+    fn clear_hover(hover: &mut Option<(SessionId, Link)>, session: SessionId) {
+        if hover.as_ref().is_some_and(|(id, _)| *id == session) {
+            *hover = None;
         }
     }
 
@@ -445,6 +682,7 @@ impl State {
             return;
         }
         self.forgotten.push(id.0);
+        self.drop_hover_of(id);
         self.agents.retain(|_, a| a.session != id);
         self.attention.retain(|_, i| i.session != id);
         if self.focused == Some(id) {
@@ -532,9 +770,17 @@ impl State {
             if s.attached && !visible.contains(id) {
                 s.attached = false;
                 s.drop_engine();
+                s.flash_until = None;
                 self.forgotten.push(id.0);
                 out.push(ClientMsg::Detach { session: *id });
             }
+        }
+        if self
+            .hover_link
+            .as_ref()
+            .is_some_and(|(id, _)| !visible.contains(id))
+        {
+            self.hover_link = None;
         }
         out
     }
@@ -576,6 +822,7 @@ impl State {
         self.focused = Some(id);
         self.selection = None;
         self.drag = None;
+        self.close_search_if_orphaned();
         // Only the "above the window" case can be handled here: the state does not know how many
         // rows fit, so a session below the visible rows is not scrolled into view.
         if let Some(i) = self.ordered_ids().iter().position(|s| *s == id) {
@@ -649,29 +896,49 @@ impl State {
             .map(|i| i.id)
     }
 
-    /// Spec of a new shell session (the user's default shell); the next created session with
-    /// that name takes focus.
+    /// Spec of a new session running `shell` (a `menel.toml` shell value); the next created
+    /// session with that name takes focus. `name` is wanted: a taken one gets `-2`, `-3`, ...
+    /// `cwd` is as typed by the user; `home` is the user's home on this machine.
     pub fn new_session_spec(
         &mut self,
         os: &str,
-        env_shell: Option<&str>,
+        shell: &str,
+        cwd: Option<&str>,
+        name: Option<&str>,
         home: Option<&str>,
     ) -> SessionSpec {
-        let shell = menel_workspace::default_shell_for(os, env_shell);
-        let (kind, program, args) = menel_workspace::resolve_shell(&shell, os);
-        let name = (1u32..)
-            .map(|n| format!("shell-{n}"))
-            .find(|n| self.sessions.values().all(|s| s.info.name != *n))
-            .unwrap_or_default();
+        let (kind, program, args) = menel_workspace::resolve_shell(shell, os);
+        let free = |n: &String| self.sessions.values().all(|s| s.info.name != *n);
+        let name = match name {
+            Some(n) => std::iter::once(n.to_owned())
+                .chain((2u32..).map(|i| format!("{n}-{i}")))
+                .find(free)
+                .unwrap_or_default(),
+            None => (1u32..)
+                .map(|n| format!("shell-{n}"))
+                .find(free)
+                .unwrap_or_default(),
+        };
         self.pending_focus = Some(name.clone());
-        // A new session starts in the user's home, not wherever the app happens to have been
-        // started from. Launched from a WSL directory, that would be a UNC path, which Windows
-        // cannot use as a working directory: PowerShell falls back to showing
-        // `Microsoft.PowerShell.Core\FileSystem::\\wsl.localhost\…` and every command in it goes
-        // over the WSL bridge. A WSL session keeps `None`, the guest starts in its own home.
-        let cwd = match kind {
-            SessionKind::Native => home.filter(|h| !h.is_empty()).map(str::to_owned),
-            SessionKind::Wsl { .. } => None,
+        let cwd = cwd.map(str::trim).filter(|c| !c.is_empty());
+        let cwd = match (&kind, cwd) {
+            // A new session starts in the user's home, not wherever the app happens to have been
+            // started from. Launched from a WSL directory, that would be a UNC path, which
+            // Windows cannot use as a working directory: PowerShell falls back to showing
+            // `Microsoft.PowerShell.Core\FileSystem::\\wsl.localhost\…` and every command in it
+            // goes over the WSL bridge. A WSL session keeps `None`, the guest starts in its own
+            // home.
+            (SessionKind::Native, None) => home.filter(|h| !h.is_empty()).map(str::to_owned),
+            (SessionKind::Wsl { .. }, None) => None,
+            (SessionKind::Native, Some(c)) => Some(native_cwd(c, home)),
+            (SessionKind::Wsl { .. }, Some(c)) => {
+                let c = if is_relative_path(c) {
+                    format!("~/{c}")
+                } else {
+                    c.to_owned()
+                };
+                menel_workspace::resolve_cwd(Path::new("/"), Some(&c), &kind)
+            }
         };
         SessionSpec {
             name,
@@ -682,6 +949,42 @@ impl State {
             env: Vec::new(),
             size: NEW_SESSION_SIZE,
         }
+    }
+
+    pub fn set_home(&mut self, home: Option<String>) {
+        self.home = home;
+    }
+
+    /// What "New session here" needs, from the focused session: the shell that gives the same
+    /// kind of session, its folder and the folder as displayed. `None` while the session is
+    /// finished or has not reported a folder. `env_shell` is the `SHELL` value, read by the app.
+    pub fn here(
+        &self,
+        default_shell: &str,
+        env_shell: Option<&str>,
+        os: &str,
+    ) -> Option<(String, String, String)> {
+        let s = self.sessions.get(&self.focused?)?;
+        let cwd = s.info.cwd.as_deref().filter(|c| !c.is_empty())?;
+        if !is_active(s.info.state) {
+            return None;
+        }
+        let shell = match &s.info.kind {
+            SessionKind::Wsl { distro } if distro.is_empty() => "wsl".to_owned(),
+            SessionKind::Wsl { distro } => format!("wsl:{distro}"),
+            SessionKind::Native => {
+                if matches!(
+                    menel_workspace::resolve_shell(default_shell, os).0,
+                    SessionKind::Native
+                ) {
+                    default_shell.to_owned()
+                } else {
+                    menel_workspace::default_shell_for(os, env_shell)
+                }
+            }
+        };
+        let shown = display_folder(cwd, &s.info.kind, self.home.as_deref());
+        Some((shell, cwd.to_owned(), shown))
     }
 
     /// Whether the focused session is still running, so closing it destroys work and needs the
@@ -701,6 +1004,28 @@ impl State {
         } else {
             Some(ClientMsg::Forget { session })
         }
+    }
+
+    /// Checks a new name for the focused session; `Ok(None)` when it is already the name.
+    pub fn rename_focused(&self, name: &str) -> Result<Option<ClientMsg>, String> {
+        let session = self.focused.ok_or("No session to rename")?;
+        let current = &self
+            .sessions
+            .get(&session)
+            .ok_or("No session to rename")?
+            .info
+            .name;
+        if current.contains('/') {
+            return Err("Workspace sessions keep the name from menel.toml".into());
+        }
+        let name = check_session_name(name)?;
+        if name == *current {
+            return Ok(None);
+        }
+        if self.sessions.values().any(|s| s.info.name == name) {
+            return Err("Name already in use".into());
+        }
+        Ok(Some(ClientMsg::Rename { session, name }))
     }
 
     /// Display name of the focused session.
@@ -738,6 +1063,110 @@ impl State {
                 w.focus_on = None;
             }
             self.focus(id);
+        }
+    }
+
+    // ----- search ----------------------------------------------------------------------------
+
+    fn close_search_if_orphaned(&mut self) {
+        let Some(id) = self.search.as_ref().map(Search::session) else {
+            return;
+        };
+        let alive =
+            self.focused == Some(id) && self.sessions.get(&id).is_some_and(|s| s.engine.is_some());
+        if !alive {
+            self.close_search();
+        }
+    }
+
+    /// Opens the search on the focused session, or closes it when open. Returns whether it is
+    /// open afterwards; opening needs a session with an engine.
+    pub fn toggle_search(&mut self) -> bool {
+        if self.search.is_some() {
+            self.close_search();
+            return false;
+        }
+        let Some(id) = self
+            .focused
+            .filter(|id| self.sessions.get(id).is_some_and(|s| s.engine.is_some()))
+        else {
+            return false;
+        };
+        self.search = Some(Search::new(id));
+        self.search_stale = false;
+        true
+    }
+
+    pub fn search_open(&self) -> bool {
+        self.search.is_some()
+    }
+
+    pub fn close_search(&mut self) {
+        self.search = None;
+        self.search_stale = false;
+    }
+
+    pub fn search_key(&mut self, key: &Key, mods: Mods) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let outcome = search.key(key, mods);
+        self.apply_search_outcome(outcome);
+    }
+
+    pub fn search_insert(&mut self, text: &str) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let outcome = search.insert_text(text);
+        self.apply_search_outcome(outcome);
+    }
+
+    fn apply_search_outcome(&mut self, outcome: SearchOutcome) {
+        match outcome {
+            SearchOutcome::Stay => {}
+            SearchOutcome::Close => self.close_search(),
+            SearchOutcome::QueryChanged => {
+                self.run_search(false);
+                self.show_current_match();
+            }
+            SearchOutcome::Moved => self.show_current_match(),
+        }
+    }
+
+    fn run_search(&mut self, keep: bool) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let matches = match self
+            .sessions
+            .get(&search.session())
+            .and_then(|s| s.engine.as_ref())
+        {
+            Some(e) if !search.query().is_empty() => e.search(search.query()),
+            _ => Vec::new(),
+        };
+        search.set_matches(matches, keep);
+        self.search_stale = false;
+    }
+
+    fn show_current_match(&mut self) {
+        let Some(search) = self.search.as_ref() else {
+            return;
+        };
+        let Some(m) = search.current() else {
+            return;
+        };
+        let Some(engine) = self
+            .sessions
+            .get_mut(&search.session())
+            .and_then(|s| s.engine.as_mut())
+        else {
+            return;
+        };
+        let g = engine.grid(&Theme::menel());
+        if let Some(new) = search::offset_to_show(m.start.1, g.rows, g.display_offset, g.history) {
+            engine.scroll_display(new as i32 - g.display_offset as i32);
         }
     }
 
@@ -846,6 +1275,7 @@ impl State {
 
     /// Scrolls a session's local view: positive = up into the scrollback.
     pub fn scroll_session(&mut self, id: SessionId, delta: i32) {
+        self.drop_hover_of(id);
         if let Some(e) = self.sessions.get_mut(&id).and_then(|s| s.engine.as_mut()) {
             e.scroll_display(delta);
         }
@@ -861,6 +1291,9 @@ impl State {
 
     /// Scrolls the focused session's local view: positive = up into the scrollback.
     pub fn scroll_focused(&mut self, delta: i32) {
+        if let Some(id) = self.focused {
+            self.drop_hover_of(id);
+        }
         if let Some(e) = self.focused_engine() {
             e.scroll_display(delta);
         }
@@ -868,6 +1301,9 @@ impl State {
 
     /// Returns the focused session's view to the live screen.
     pub fn scroll_focused_to_bottom(&mut self) {
+        if let Some(id) = self.focused {
+            self.drop_hover_of(id);
+        }
         if let Some(e) = self.focused_engine() {
             e.scroll_to_bottom();
         }
@@ -899,8 +1335,9 @@ impl State {
 
     // ----- view model ------------------------------------------------------------------------
 
-    /// Dot and agent summary of a session: its root agent's, else the session's own state.
-    fn dot_and_agent(&self, s: &Sess) -> (Dot, Option<String>) {
+    /// Dot, chip label and agent kind of a session: its root agent's, else the session's own
+    /// state.
+    fn dot_status_agent(&self, s: &Sess) -> (Dot, String, Option<String>) {
         let root = self
             .agents
             .values()
@@ -908,13 +1345,45 @@ impl State {
         match root {
             Some(a) => (
                 agent_dot(a.state),
-                Some(format!("{} · {}", a.kind.0, state_label(a.state))),
+                agent_status(a.state).into(),
+                Some(a.kind.0.clone()),
             ),
-            None => match s.info.state {
-                SessionState::Booting | SessionState::Running => (Dot::Shell, None),
-                _ => (Dot::Ended, None),
-            },
+            None => {
+                let dot = if is_active(s.info.state) {
+                    Dot::Shell
+                } else {
+                    Dot::Ended
+                };
+                (dot, session_status(s.info.state), None)
+            }
         }
+    }
+
+    /// Share of the whole machine's CPU for `cpu_pct` (percent of one core).
+    fn cpu_share(&self, cpu_pct: f32) -> f32 {
+        cpu_pct / (100.0 * self.cores.max(1) as f32)
+    }
+
+    /// Records one sample of MENEL's own processes (UI plus host): summed accumulated CPU
+    /// milliseconds and resident bytes, taken at `at`. The usage shows up in the view model from
+    /// the second sample on.
+    pub fn set_overhead(&mut self, cpu_ms: u64, rss_bytes: u64, at: Instant) {
+        let o = &mut self.overhead;
+        match o.prev {
+            Some((prev_ms, prev_at)) => {
+                let dt = at.saturating_duration_since(prev_at);
+                if let Some(pct) = cpu_percent(prev_ms, cpu_ms, dt) {
+                    o.usage = Some((pct, rss_bytes));
+                    o.prev = Some((cpu_ms, at));
+                }
+            }
+            None => o.prev = Some((cpu_ms, at)),
+        }
+    }
+
+    /// Pid of `menel-host`, once it has said hello.
+    pub fn host_pid(&self) -> Option<u32> {
+        self.host_pid
     }
 
     /// Builds the view model for one frame. Takes `&mut self` because grid snapshots are cached
@@ -928,7 +1397,13 @@ impl State {
         self.attention_scroll = self
             .attention_scroll
             .min(self.attention.len().saturating_sub(1));
+        if self.search_stale {
+            self.run_search(true);
+        }
         let focused = self.focused;
+        if let Some(s) = focused.and_then(|f| self.sessions.get_mut(&f)) {
+            s.bell = false;
+        }
         let visible = self.visible();
 
         let sessions = self
@@ -937,8 +1412,10 @@ impl State {
             .filter_map(|id| self.sessions.get(&id))
             .map(|s| {
                 let (group, name) = split_name(&s.info.name);
-                let (dot, agent) = self.dot_and_agent(s);
+                let (dot, status, agent) = self.dot_status_agent(s);
                 SessionRow {
+                    status,
+                    cpu_history: s.cpu_history.iter().copied().collect(),
                     id: s.info.id,
                     group: group.to_string(),
                     name: name.to_string(),
@@ -954,6 +1431,7 @@ impl State {
                         .values()
                         .filter(|i| i.session == s.info.id)
                         .count() as u32,
+                    bell: s.bell,
                 }
             })
             .collect();
@@ -963,17 +1441,25 @@ impl State {
             let Some(s) = self.sessions.get(id) else {
                 continue;
             };
-            let (dot, agent) = self.dot_and_agent(s);
+            let (dot, status, agent) = self.dot_status_agent(s);
             let title = s
                 .title
                 .clone()
                 .unwrap_or_else(|| split_name(&s.info.name).1.to_string());
-            let status = agent.unwrap_or_else(|| session_status(s.info.state));
-            panes.push((*id, title, dot, status));
+            panes.push((*id, title, dot, status, agent));
         }
         let panes = panes
             .into_iter()
-            .map(|(id, title, dot, status)| {
+            .map(|(id, title, dot, status, agent)| {
+                let (kind, cpu_pct, rss_bytes) = self
+                    .sessions
+                    .get(&id)
+                    .map(|s| (kind_label(&s.info.kind), s.cpu_pct, s.rss))
+                    .unwrap_or_default();
+                let folder = self.sessions.get(&id).and_then(|s| {
+                    let cwd = s.info.cwd.as_deref()?;
+                    Some(display_folder(cwd, &s.info.kind, self.home.as_deref()))
+                });
                 let note = self
                     .sessions
                     .get(&id)
@@ -993,7 +1479,32 @@ impl State {
                     }
                     (g, _) => g,
                 };
+                let grid = match (grid, self.search.as_ref()) {
+                    (Some(g), Some(search)) if search.session() == id => {
+                        let mut painted = (*g).clone();
+                        search.paint(&mut painted);
+                        Some(Arc::new(painted))
+                    }
+                    (g, _) => g,
+                };
+                let grid = match (grid, self.hover_link.as_ref()) {
+                    (Some(g), Some((hid, link))) if *hid == id => {
+                        let mut painted = (*g).clone();
+                        links::paint(link, &mut painted);
+                        Some(Arc::new(painted))
+                    }
+                    (g, _) => g,
+                };
+                let flash = self
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|s| s.flash_until.is_some_and(|t| t > now));
                 PaneView {
+                    kind_label: kind,
+                    agent,
+                    folder,
+                    cpu_pct,
+                    rss_bytes,
                     session: id,
                     title,
                     dot,
@@ -1001,6 +1512,7 @@ impl State {
                     grid,
                     note,
                     focused: focused == Some(id),
+                    flash,
                 }
             })
             .collect();
@@ -1027,17 +1539,26 @@ impl State {
             .values()
             .filter(|s| s.cpu_pct.is_some() || s.rss.is_some())
             .map(|s| ResourceRow {
+                cpu_share: self.cpu_share(s.cpu_pct.unwrap_or(0.0)),
                 label: s.info.name.clone(),
                 cpu_pct: s.cpu_pct.unwrap_or(0.0),
                 rss_bytes: s.rss.unwrap_or(0),
             })
             .collect();
         resources.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
+        let total_pct: f32 = resources.iter().map(|r| r.cpu_pct).sum();
         let total = ResourceRow {
+            cpu_share: self.cpu_share(total_pct),
             label: "Total".into(),
-            cpu_pct: resources.iter().map(|r| r.cpu_pct).sum(),
+            cpu_pct: total_pct,
             rss_bytes: resources.iter().map(|r| r.rss_bytes).sum(),
         };
+        let overhead = self.overhead.usage.map(|(cpu_pct, rss_bytes)| ResourceRow {
+            cpu_share: self.cpu_share(cpu_pct),
+            label: "MENEL".into(),
+            cpu_pct,
+            rss_bytes,
+        });
 
         let banner = self
             .banner
@@ -1046,10 +1567,11 @@ impl State {
             .map(|(t, _)| t.clone());
 
         ViewModel {
+            overhead,
             title: self
                 .workspace
                 .as_ref()
-                .map_or_else(|| "MENEL".into(), |w| w.name.clone()),
+                .map_or_else(String::new, |w| w.name.clone()),
             host: self.host.clone(),
             layout: self.layout,
             sessions,
@@ -1061,12 +1583,26 @@ impl State {
             show_right_panel: self.show_right_panel,
             sidebar_scroll: self.sidebar_scroll,
             attention_scroll: self.attention_scroll,
+            // The palette belongs to the app, which fills this in before drawing.
+            palette: None,
+            search: self.search.as_ref().map(Search::view),
         }
+    }
+
+    /// The earliest end of a bell flash still on screen at `now`, so the app wakes up then to
+    /// draw the frame without it.
+    pub fn flash_deadline(&self, now: Instant) -> Option<Instant> {
+        self.sessions
+            .values()
+            .filter_map(|s| s.flash_until)
+            .filter(|t| *t > now)
+            .min()
     }
 
     /// Whether something on screen changes with time alone (banner, attention ages).
     pub fn needs_tick(&self, now: Instant) -> bool {
         !self.attention.is_empty()
+            || self.flash_deadline(now).is_some()
             || self
                 .banner
                 .as_ref()
@@ -1089,11 +1625,152 @@ mod tests {
             created_ms: id,
             pid: None,
             last_seq: 0,
+            cwd: None,
         }
     }
 
     fn sid(n: u64) -> SessionId {
         SessionId(n)
+    }
+
+    fn wsl() -> SessionKind {
+        SessionKind::Wsl {
+            distro: "Ubuntu".into(),
+        }
+    }
+
+    #[test]
+    fn wsl_folders_fold_any_linux_home_into_a_tilde() {
+        let f = |p: &str| display_folder(p, &wsl(), Some(r"C:\Users\dev"));
+        assert_eq!(f("/home/ramosmg/src/api"), "~/src/api");
+        assert_eq!(f("/home/ramosmg"), "~");
+        assert_eq!(f("/home/ramosmg/"), "~");
+        assert_eq!(f("/root"), "~");
+        assert_eq!(f("/root/x"), "~/x");
+        assert_eq!(f("/home"), "/home");
+        assert_eq!(f("/srv/data"), "/srv/data");
+        assert_eq!(f("/"), "/");
+    }
+
+    #[test]
+    fn native_folders_fold_the_home_at_a_component_boundary() {
+        let win = |p: &str| display_folder(p, &SessionKind::Native, Some(r"C:\Users\dev"));
+        assert_eq!(win(r"C:\Users\dev"), "~");
+        assert_eq!(win(r"C:\Users\dev\src"), r"~\src");
+        assert_eq!(win("c:/users/DEV/src"), "~/src");
+        assert_eq!(win(r"C:\Users\developer\src"), r"C:\Users\developer\src");
+        assert_eq!(win(r"D:\Users\dev"), r"D:\Users\dev");
+        let unix = |p: &str| display_folder(p, &SessionKind::Native, Some("/home/u"));
+        assert_eq!(unix("/home/u/x"), "~/x");
+        assert_eq!(unix("/home/U/x"), "/home/U/x");
+        assert_eq!(unix("/home/ux"), "/home/ux");
+        assert_eq!(
+            display_folder("/home/u/x", &SessionKind::Native, None),
+            "/home/u/x"
+        );
+    }
+
+    #[test]
+    fn deep_folders_keep_the_last_three_components() {
+        let n = SessionKind::Native;
+        assert_eq!(display_folder("/home/u/a/b/c", &wsl(), None), "~/a/b/c");
+        assert_eq!(display_folder("/home/u/a/b/c/d/e", &wsl(), None), "…/c/d/e");
+        assert_eq!(display_folder(r"C:\a\b\c\d", &n, None), r"…\b\c\d");
+        assert_eq!(display_folder(r"C:\a\b\c", &n, None), r"C:\a\b\c");
+        assert_eq!(display_folder("/a/b/c/d", &n, None), "…/b/c/d");
+    }
+
+    #[test]
+    fn trailing_separators_go_but_a_bare_root_stays() {
+        let n = SessionKind::Native;
+        assert_eq!(display_folder("/srv/x/", &n, None), "/srv/x");
+        assert_eq!(display_folder(r"C:\src\", &n, None), r"C:\src");
+        assert_eq!(display_folder(r"C:\", &n, None), r"C:\");
+        assert_eq!(display_folder("/", &n, None), "/");
+    }
+
+    fn focused_with(kind: SessionKind, state: SessionState, cwd: Option<&str>) -> State {
+        let mut st = State::new();
+        let mut i = info(1, "s1");
+        i.kind = kind;
+        i.state = state;
+        i.cwd = cwd.map(str::to_owned);
+        st.apply(HostMsg::Sessions(vec![i]));
+        st.focused = Some(sid(1));
+        st.set_home(Some(r"C:\Users\dev".into()));
+        st
+    }
+
+    #[test]
+    fn here_follows_the_focused_session() {
+        let run = SessionState::Running;
+        let st = focused_with(wsl(), run, Some("/home/u/src"));
+        assert_eq!(
+            st.here("powershell", None, "windows"),
+            Some(("wsl:Ubuntu".into(), "/home/u/src".into(), "~/src".into()))
+        );
+        let st = focused_with(SessionKind::Native, run, Some(r"C:\Users\dev\x"));
+        assert_eq!(
+            st.here("pwsh", None, "windows"),
+            Some(("pwsh".into(), r"C:\Users\dev\x".into(), r"~\x".into()))
+        );
+        // A WSL default cannot open a native folder: fall back to the platform shell.
+        assert_eq!(
+            st.here("wsl", None, "windows").map(|h| h.0),
+            Some("powershell".into())
+        );
+        assert_eq!(
+            st.here("wsl", Some("/bin/zsh"), "linux").map(|h| h.0),
+            Some("/bin/zsh".into())
+        );
+    }
+
+    #[test]
+    fn here_needs_a_folder_and_a_live_session() {
+        let st = focused_with(SessionKind::Native, SessionState::Running, None);
+        assert_eq!(st.here("pwsh", None, "windows"), None);
+        let st = focused_with(
+            SessionKind::Native,
+            SessionState::Exited(Some(0)),
+            Some(r"C:\x"),
+        );
+        assert_eq!(st.here("pwsh", None, "windows"), None);
+        assert_eq!(State::new().here("pwsh", None, "windows"), None);
+    }
+
+    #[test]
+    fn pane_folder_comes_from_the_reported_cwd() {
+        let mut st = focused_with(wsl(), SessionState::Running, None);
+        assert_eq!(st.view_model(Instant::now()).panes[0].folder, None);
+        st.apply(HostMsg::SessionCwd {
+            session: sid(1),
+            cwd: "/home/u/src/api".into(),
+        });
+        let vm = st.view_model(Instant::now());
+        assert_eq!(vm.panes[0].folder.as_deref(), Some("~/src/api"));
+    }
+
+    #[test]
+    fn absolute_paths_reach_the_spec_unchanged() {
+        let mut st = State::new();
+        let w = st.new_session_spec(
+            "windows",
+            "wsl:Ubuntu",
+            Some("/home/u/src/api"),
+            None,
+            Some(r"C:\Users\dev"),
+        );
+        assert_eq!(w.cwd.as_deref(), Some("/home/u/src/api"));
+        let n = st.new_session_spec(
+            "windows",
+            "powershell",
+            Some(r"C:\Users\dev\src"),
+            None,
+            Some(r"C:\Users\dev"),
+        );
+        assert_eq!(n.cwd.as_deref(), Some(r"C:\Users\dev\src"));
+        let n = st.new_session_spec("windows", "powershell", Some("C:/src"), None, None);
+        assert_eq!(n.cwd.as_deref(), Some("C:/src"));
     }
 
     fn with_sessions(n: u64) -> State {
@@ -1247,7 +1924,7 @@ mod tests {
         let mut st = with_sessions(1);
         st.apply(HostMsg::SessionCreated(info(2, "other")));
         assert_eq!(st.focused, Some(sid(1)));
-        let spec = st.new_session_spec("linux", Some("/bin/zsh"), None);
+        let spec = st.new_session_spec("linux", "/bin/zsh", None, None, None);
         assert_eq!(spec.name, "shell-1");
         assert_eq!(spec.program, "/bin/zsh");
         assert_eq!(
@@ -1259,7 +1936,10 @@ mod tests {
         );
         st.apply(HostMsg::SessionCreated(info(3, "shell-1")));
         assert_eq!(st.focused, Some(sid(3)));
-        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-2");
+        assert_eq!(
+            st.new_session_spec("linux", "sh", None, None, None).name,
+            "shell-2"
+        );
     }
 
     #[test]
@@ -1370,7 +2050,8 @@ mod tests {
         );
         let api = vm.sessions.iter().find(|r| r.id == sid(1)).unwrap();
         assert_eq!(api.dot, Dot::Waiting);
-        assert_eq!(api.agent.as_deref(), Some("claude · waiting"));
+        assert_eq!(api.agent.as_deref(), Some("claude"));
+        assert_eq!(api.status, "Waiting");
         assert!(api.focused && api.visible);
         assert_eq!(api.attention, 1);
         let plain = vm.sessions.iter().find(|r| r.id == sid(2)).unwrap();
@@ -1382,7 +2063,9 @@ mod tests {
         assert_eq!(vm.panes.len(), 1);
         assert_eq!(vm.panes[0].session, sid(1));
         assert_eq!(vm.panes[0].title, "api");
-        assert_eq!(vm.panes[0].status, "claude · waiting");
+        assert_eq!(vm.panes[0].status, "Waiting");
+        assert_eq!(vm.panes[0].agent.as_deref(), Some("claude"));
+        assert_eq!(vm.panes[0].kind_label, "native");
         assert!(vm.panes[0].grid.is_none());
         assert_eq!(st.oldest_attention(), Some(AttentionId(8)));
     }
@@ -1396,7 +2079,8 @@ mod tests {
         });
         let vm = st.view_model(Instant::now());
         assert_eq!(vm.sessions[0].dot, Dot::Ended);
-        assert_eq!(vm.panes[0].status, "exited (2)");
+        assert_eq!(vm.panes[0].status, "Exited 2");
+        assert_eq!(vm.sessions[0].status, "Exited 2");
     }
 
     #[test]
@@ -1564,12 +2248,21 @@ mod tests {
     #[test]
     fn new_sessions_take_the_lowest_free_shell_name() {
         let mut st = State::new();
-        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-1");
+        assert_eq!(
+            st.new_session_spec("linux", "sh", None, None, None).name,
+            "shell-1"
+        );
         st.apply(HostMsg::SessionCreated(info(1, "shell-1")));
-        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-2");
+        assert_eq!(
+            st.new_session_spec("linux", "sh", None, None, None).name,
+            "shell-2"
+        );
         st.apply(HostMsg::SessionCreated(info(2, "shell-2")));
         st.apply(HostMsg::SessionRemoved { session: sid(1) });
-        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-1");
+        assert_eq!(
+            st.new_session_spec("linux", "sh", None, None, None).name,
+            "shell-1"
+        );
         assert_eq!(st.pending_focus.as_deref(), Some("shell-1"));
     }
 
@@ -1577,22 +2270,87 @@ mod tests {
     fn workspace_session_names_do_not_block_plain_shell_names() {
         let mut st = State::new();
         st.apply(HostMsg::SessionCreated(info(1, "ws/shell-1")));
-        assert_eq!(st.new_session_spec("linux", None, None).name, "shell-1");
+        assert_eq!(
+            st.new_session_spec("linux", "sh", None, None, None).name,
+            "shell-1"
+        );
     }
 
     #[test]
     fn a_new_native_session_starts_in_the_user_home() {
         let mut st = State::new();
-        let spec = st.new_session_spec("windows", None, Some(r"C:\Users\dev"));
+        let spec = st.new_session_spec("windows", "powershell", None, None, Some(r"C:\Users\dev"));
         assert_eq!(spec.kind, SessionKind::Native);
         assert_eq!(spec.cwd.as_deref(), Some(r"C:\Users\dev"));
         // Without a home there is nothing better than what the app inherited.
-        assert_eq!(st.new_session_spec("windows", None, None).cwd, None);
-        assert_eq!(st.new_session_spec("windows", None, Some("")).cwd, None);
+        assert_eq!(
+            st.new_session_spec("windows", "powershell", None, None, None)
+                .cwd,
+            None
+        );
+        assert_eq!(
+            st.new_session_spec("windows", "powershell", None, None, Some(""))
+                .cwd,
+            None
+        );
         // A WSL session starts in the guest's own home, not in a Windows path.
-        let wsl = st.new_session_spec("linux", Some("wsl"), Some(r"C:\Users\dev"));
+        let wsl = st.new_session_spec("linux", "wsl", None, None, Some(r"C:\Users\dev"));
         assert!(matches!(wsl.kind, SessionKind::Wsl { .. }));
         assert_eq!(wsl.cwd, None);
+        // A blank folder is the same as none.
+        let blank = st.new_session_spec("windows", "powershell", Some("  "), None, Some("C:\\h"));
+        assert_eq!(blank.cwd.as_deref(), Some("C:\\h"));
+    }
+
+    #[test]
+    fn a_wanted_name_gets_a_numeric_suffix_when_taken() {
+        let mut st = State::new();
+        let name = |st: &mut State| {
+            st.new_session_spec("linux", "sh", None, Some("api"), None)
+                .name
+        };
+        assert_eq!(name(&mut st), "api");
+        st.apply(HostMsg::SessionCreated(info(1, "api")));
+        assert_eq!(name(&mut st), "api-2");
+        st.apply(HostMsg::SessionCreated(info(2, "api-2")));
+        assert_eq!(name(&mut st), "api-3");
+        assert_eq!(st.pending_focus.as_deref(), Some("api-3"));
+    }
+
+    #[test]
+    fn native_folders_expand_the_home_and_join_relative_paths() {
+        let mut st = State::new();
+        let home = Some(r"C:\Users\dev");
+        let mut cwd = |c: &str| {
+            st.new_session_spec("windows", "powershell", Some(c), None, home)
+                .cwd
+        };
+        assert_eq!(cwd("~").as_deref(), Some(r"C:\Users\dev"));
+        assert_eq!(cwd("~/code").as_deref(), Some(r"C:\Users\dev\code"));
+        assert_eq!(cwd(r"~\code").as_deref(), Some(r"C:\Users\dev\code"));
+        assert_eq!(cwd(r"code\api").as_deref(), Some(r"C:\Users\dev\code\api"));
+        assert_eq!(cwd(r"D:\work").as_deref(), Some(r"D:\work"));
+        let unix = st.new_session_spec("linux", "sh", Some("~/x"), None, Some("/home/u"));
+        assert_eq!(unix.cwd.as_deref(), Some("/home/u/x"));
+        // Without a home the folder is used as typed.
+        let bare = st.new_session_spec("linux", "sh", Some("~/x"), None, None);
+        assert_eq!(bare.cwd.as_deref(), Some("~/x"));
+    }
+
+    #[test]
+    fn wsl_folders_convert_windows_paths_and_anchor_relative_ones_at_home() {
+        let mut st = State::new();
+        let mut cwd = |c: &str| {
+            st.new_session_spec("windows", "wsl", Some(c), None, Some(r"C:\Users\dev"))
+                .cwd
+        };
+        assert_eq!(
+            cwd(r"C:\Users\dev\code").as_deref(),
+            Some("/mnt/c/Users/dev/code")
+        );
+        assert_eq!(cwd("code/api").as_deref(), Some("~/code/api"));
+        assert_eq!(cwd("~/code").as_deref(), Some("~/code"));
+        assert_eq!(cwd("/srv/app").as_deref(), Some("/srv/app"));
     }
 
     #[test]
@@ -1763,5 +2521,451 @@ mod tests {
         ]));
         st.set_workspace("demo".into(), Some("demo/api".into()));
         assert_eq!(st.focused, Some(sid(2)));
+    }
+
+    #[test]
+    fn session_renamed_updates_the_name() {
+        let mut st = with_sessions(2);
+        st.apply(HostMsg::SessionRenamed {
+            session: sid(2),
+            name: "build".into(),
+        });
+        assert_eq!(st.sessions[&sid(2)].info.name, "build");
+        st.apply(HostMsg::SessionRenamed {
+            session: sid(9),
+            name: "ghost".into(),
+        });
+        assert_eq!(st.sessions.len(), 2);
+    }
+
+    #[test]
+    fn rename_focused_checks_before_asking_the_host() {
+        let mut st = State::new();
+        assert_eq!(
+            st.rename_focused("x"),
+            Err("No session to rename".to_string())
+        );
+        st.apply(HostMsg::Sessions(vec![
+            info(1, "s1"),
+            info(2, "s2"),
+            info(3, "demo/api"),
+        ]));
+        assert_eq!(
+            st.rename_focused(" fresh "),
+            Ok(Some(ClientMsg::Rename {
+                session: sid(1),
+                name: "fresh".into()
+            }))
+        );
+        assert_eq!(st.rename_focused("s1"), Ok(None));
+        assert_eq!(st.rename_focused(" s1 "), Ok(None));
+        assert_eq!(
+            st.rename_focused("s2"),
+            Err("Name already in use".to_string())
+        );
+        assert!(st.rename_focused("a/b").is_err());
+        assert!(st.rename_focused("  ").is_err());
+        st.focus(sid(3));
+        assert_eq!(
+            st.rename_focused("x"),
+            Err("Workspace sessions keep the name from menel.toml".to_string())
+        );
+    }
+
+    fn counter(st: &mut State) -> String {
+        st.view_model(Instant::now())
+            .search
+            .expect("search")
+            .counter
+    }
+
+    #[test]
+    fn search_needs_an_engine_to_open() {
+        let mut st = with_sessions(1);
+        assert!(!st.toggle_search());
+        assert!(!st.search_open());
+        st.sync_attachments();
+        st.apply(snapshot(1, 1, "x"));
+        assert!(st.toggle_search());
+        assert!(st.search_open());
+        assert!(!st.toggle_search());
+        assert!(!st.search_open());
+    }
+
+    #[test]
+    fn search_finds_and_paints_matches() {
+        let mut st = selected_state();
+        st.apply(output(1, 2, "\r\nhello again"));
+        assert!(st.toggle_search());
+        st.search_insert("hello");
+        assert_eq!(counter(&mut st), "2/2");
+        let vm = st.view_model(Instant::now());
+        let g = vm.panes[0].grid.clone().unwrap();
+        let cols = usize::from(g.cols);
+        assert_eq!(g.cells[0].bg, search::MATCH_BG);
+        assert_eq!(g.cells[4].bg, search::MATCH_BG);
+        assert_ne!(g.cells[5].bg, search::MATCH_BG);
+        assert_eq!(g.cells[cols].bg, search::CURRENT_BG);
+        st.search_key(&Key::Up, Mods::default());
+        let g = st.view_model(Instant::now()).panes[0].grid.clone().unwrap();
+        assert_eq!(g.cells[0].bg, search::CURRENT_BG);
+        assert_eq!(g.cells[cols].bg, search::MATCH_BG);
+        st.search_key(&Key::Escape, Mods::default());
+        assert!(!st.search_open());
+        assert!(st.view_model(Instant::now()).search.is_none());
+    }
+
+    #[test]
+    fn new_output_makes_the_next_frame_search_again() {
+        let mut st = selected_state();
+        st.toggle_search();
+        st.search_insert("hello");
+        assert_eq!(counter(&mut st), "1/1");
+        st.apply(output(1, 2, "\r\nhello"));
+        assert_eq!(counter(&mut st), "1/2");
+        assert_eq!(counter(&mut st), "1/2");
+    }
+
+    #[test]
+    fn search_closes_when_the_focus_moves() {
+        let mut st = with_sessions(2);
+        st.sync_attachments();
+        st.apply(snapshot(1, 1, "hello"));
+        assert!(st.toggle_search());
+        st.focus(sid(2));
+        assert!(!st.search_open());
+    }
+
+    #[test]
+    fn search_closes_when_its_session_loses_the_engine() {
+        let mut st = selected_state();
+        assert!(st.toggle_search());
+        // A gap in the sequence drops the engine.
+        st.apply(output(1, 5, "x"));
+        assert!(!st.search_open());
+    }
+
+    #[test]
+    fn a_match_in_the_scrollback_scrolls_the_view() {
+        let mut st = with_sessions(1);
+        st.sync_attachments();
+        let mut vt = String::from("needle\r\n");
+        for i in 0..40 {
+            vt.push_str(&format!("line {i}\r\n"));
+        }
+        st.apply(snapshot(1, 1, &vt));
+        assert_eq!(st.session_display_offset(sid(1)), 0);
+        st.toggle_search();
+        st.search_insert("needle");
+        assert_eq!(counter(&mut st), "1/1");
+        assert!(st.session_display_offset(sid(1)) > 0);
+    }
+
+    fn attached(n: u64) -> State {
+        let mut st = with_sessions(n);
+        st.sync_attachments();
+        st
+    }
+
+    fn rings(st: &mut State, id: u64, at: Instant) {
+        st.apply_at(HostMsg::Bell { session: sid(id) }, at);
+    }
+
+    #[test]
+    fn bell_on_the_visible_focused_session_flashes_without_a_mark() {
+        let mut st = attached(2);
+        let at = Instant::now();
+        rings(&mut st, 1, at);
+        let vm = st.view_model(at);
+        assert!(vm.panes[0].flash);
+        assert!(vm.sessions.iter().all(|s| !s.bell));
+    }
+
+    #[test]
+    fn bell_on_a_background_session_marks_without_a_flash() {
+        let mut st = attached(2);
+        let at = Instant::now();
+        rings(&mut st, 2, at);
+        let vm = st.view_model(at);
+        assert!(vm.panes.iter().all(|p| !p.flash));
+        assert!(!vm.sessions[0].bell);
+        assert!(vm.sessions[1].bell);
+        assert_eq!(st.flash_deadline(at), None);
+        // Focusing it clears the mark, whatever gave it the focus.
+        st.focus(sid(2));
+        let vm = st.view_model(at);
+        assert!(vm.sessions.iter().all(|s| !s.bell));
+        assert!(!st.sessions[&sid(2)].bell);
+    }
+
+    #[test]
+    fn bell_on_a_visible_unfocused_pane_flashes_and_marks() {
+        let mut st = attached(2);
+        st.layout = LayoutMode::Grid;
+        let at = Instant::now();
+        rings(&mut st, 2, at);
+        let vm = st.view_model(at);
+        assert!(vm.panes[1].flash);
+        assert!(vm.sessions[1].bell);
+    }
+
+    #[test]
+    fn bell_of_an_unknown_session_is_ignored() {
+        let mut st = attached(1);
+        let at = Instant::now();
+        rings(&mut st, 9, at);
+        assert!(!st.needs_tick(at));
+    }
+
+    #[test]
+    fn flash_ends_after_bell_flash_and_keeps_the_tick_alive_until_then() {
+        let mut st = attached(1);
+        let at = Instant::now();
+        assert!(!st.needs_tick(at));
+        rings(&mut st, 1, at);
+        let before = at + BELL_FLASH - Duration::from_millis(1);
+        assert!(st.needs_tick(before));
+        assert!(st.view_model(before).panes[0].flash);
+        let end = at + BELL_FLASH;
+        assert!(!st.needs_tick(end));
+        assert!(!st.view_model(end).panes[0].flash);
+    }
+
+    #[test]
+    fn flash_deadline_is_the_earliest_flash_still_on_screen() {
+        let mut st = attached(2);
+        st.layout = LayoutMode::Grid;
+        let at = Instant::now();
+        assert_eq!(st.flash_deadline(at), None);
+        rings(&mut st, 2, at + Duration::from_millis(50));
+        rings(&mut st, 1, at);
+        assert_eq!(st.flash_deadline(at), Some(at + BELL_FLASH));
+        let later = at + BELL_FLASH;
+        assert_eq!(
+            st.flash_deadline(later),
+            Some(at + Duration::from_millis(50) + BELL_FLASH)
+        );
+        assert_eq!(st.flash_deadline(at + Duration::from_secs(1)), None);
+    }
+
+    const OSC52: &str = "\x1b]52;c;aG9sYQ==\x07";
+
+    #[test]
+    fn osc52_in_output_is_taken_once() {
+        let mut st = attached(1);
+        st.apply(snapshot(1, 1, "x"));
+        st.apply(output(1, 2, OSC52));
+        assert_eq!(st.take_clipboard(), vec![(sid(1), "hola".to_string())]);
+        assert!(st.take_clipboard().is_empty());
+    }
+
+    #[test]
+    fn osc52_inside_a_snapshot_is_not_kept() {
+        let mut st = attached(1);
+        st.apply(snapshot(1, 1, OSC52));
+        assert!(st.take_clipboard().is_empty());
+    }
+
+    const URL: &str = "https://example.com";
+
+    fn link_state() -> State {
+        let mut st = attached(1);
+        // The URL is on absolute line 0; the newlines leave it on row 0.
+        st.apply(snapshot(1, 1, &format!("{URL}\r\n\r\n\r\n")));
+        st
+    }
+
+    #[test]
+    fn link_at_honours_the_display_offset() {
+        let mut st = attached(1);
+        // 30 line feeds on a 24-row screen push the URL 7 lines into the scrollback (line -7).
+        st.apply(snapshot(1, 1, &format!("{URL}{}", "\n".repeat(30))));
+        assert!(st.link_at(sid(1), 3, 0).is_none());
+        st.scroll_session(sid(1), 7);
+        assert_eq!(st.session_display_offset(sid(1)), 7);
+        assert_eq!(st.link_at(sid(1), 3, 0).map(|l| l.uri), Some(URL.into()));
+        assert_eq!(st.link_at(sid(1), 3, 1), None);
+        assert_eq!(st.link_at(sid(1), 3, 7), None);
+    }
+
+    #[test]
+    fn link_at_without_an_engine_is_none() {
+        let st = attached(1);
+        assert!(st.link_at(sid(1), 0, 0).is_none());
+        assert!(st.link_at(sid(7), 0, 0).is_none());
+    }
+
+    fn a_link() -> Link {
+        Link {
+            uri: URL.into(),
+            start: (0, 0),
+            end: (18, 0),
+        }
+    }
+
+    #[test]
+    fn set_hover_link_reports_changes_and_paints_the_link() {
+        let mut st = link_state();
+        assert!(!st.set_hover_link(None));
+        assert!(st.set_hover_link(Some((sid(1), a_link()))));
+        assert!(!st.set_hover_link(Some((sid(1), a_link()))));
+        let vm = st.view_model(Instant::now());
+        let grid = vm.panes[0].grid.as_ref().expect("grid");
+        assert_eq!(grid.cells[0].fg, links::LINK_FG);
+        assert!(grid.cells[0].flags.has(menel_core::CellFlags::UNDERLINE));
+        assert!(st.set_hover_link(None));
+    }
+
+    #[test]
+    fn hovered_link_is_dropped_by_output_and_by_scrolling() {
+        let mut st = link_state();
+        st.set_hover_link(Some((sid(1), a_link())));
+        st.apply(output(1, 2, "x"));
+        assert!(st.hover_link.is_none());
+
+        st.set_hover_link(Some((sid(1), a_link())));
+        st.scroll_focused(1);
+        assert!(st.hover_link.is_none());
+
+        st.set_hover_link(Some((sid(1), a_link())));
+        st.scroll_session(sid(1), 1);
+        assert!(st.hover_link.is_none());
+
+        st.set_hover_link(Some((sid(1), a_link())));
+        st.scroll_focused_to_bottom();
+        assert!(st.hover_link.is_none());
+    }
+
+    #[test]
+    fn hovered_link_is_dropped_when_its_session_goes() {
+        let mut st = link_state();
+        st.set_hover_link(Some((sid(1), a_link())));
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        assert!(st.hover_link.is_none());
+    }
+
+    fn metrics(session: u64, cpu_ms: u64) -> HostMsg {
+        HostMsg::Metrics(Metrics {
+            scope: MetricsScope::Session(sid(session)),
+            cpu_ms,
+            rss_bytes: 1 << 20,
+            io_read_bytes: None,
+            io_write_bytes: None,
+            procs: 1,
+        })
+    }
+
+    #[test]
+    fn status_labels_cover_agents_shell_and_ended_sessions() {
+        let mut st = with_sessions(5);
+        st.apply(HostMsg::Agents(vec![agent(1, 1, AgentState::Working)]));
+        for (id, state) in [
+            (3, SessionState::Exited(None)),
+            (4, SessionState::Killed),
+            (5, SessionState::Lost),
+        ] {
+            st.apply(HostMsg::SessionState {
+                session: sid(id),
+                state,
+            });
+        }
+        let vm = st.view_model(Instant::now());
+        let status = |id: u64| {
+            let r = vm.sessions.iter().find(|r| r.id == sid(id)).unwrap();
+            (r.status.as_str(), r.dot)
+        };
+        assert_eq!(status(1), ("Working", Dot::Working));
+        assert_eq!(status(2), ("Shell", Dot::Shell));
+        assert_eq!(status(3), ("Exited", Dot::Ended));
+        assert_eq!(status(4), ("Killed", Dot::Ended));
+        assert_eq!(status(5), ("Lost", Dot::Ended));
+
+        let states = [
+            (AgentState::Starting, "Starting"),
+            (AgentState::Working, "Working"),
+            (AgentState::WaitingForInput, "Waiting"),
+            (AgentState::Idle, "Idle"),
+            (AgentState::Done, "Done"),
+            (AgentState::Failed, "Failed"),
+        ];
+        for (state, label) in states {
+            assert_eq!(agent_status(state), label);
+        }
+        assert_eq!(session_status(SessionState::Exited(Some(0))), "Exited 0");
+    }
+
+    #[test]
+    fn agent_is_the_kind_only_and_nested_agents_do_not_count() {
+        let mut st = with_sessions(1);
+        let mut child = agent(2, 1, AgentState::Failed);
+        child.parent = Some(AgentId(1));
+        st.apply(HostMsg::Agents(vec![agent(1, 1, AgentState::Idle), child]));
+        let vm = st.view_model(Instant::now());
+        assert_eq!(vm.sessions[0].agent.as_deref(), Some("claude"));
+        assert_eq!(vm.sessions[0].status, "Idle");
+        assert_eq!(vm.panes[0].agent.as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn cpu_history_is_capped_and_ordered_oldest_first() {
+        let mut st = with_sessions(1);
+        let t0 = Instant::now();
+        st.apply_at(metrics(1, 0), t0);
+        for i in 1..=(CPU_HISTORY as u64 + 6) {
+            st.apply_at(metrics(1, i * 100 * i), t0 + Duration::from_secs(i));
+        }
+        let vm = st.view_model(Instant::now());
+        let h = &vm.sessions[0].cpu_history;
+        assert_eq!(h.len(), CPU_HISTORY);
+        assert!(h.windows(2).all(|w| w[0] < w[1]), "{h:?}");
+        assert_eq!(h.last().copied(), vm.sessions[0].cpu_pct);
+    }
+
+    #[test]
+    fn cpu_share_divides_by_the_core_count() {
+        let mut st = with_sessions(1);
+        st.cores = 4;
+        let t0 = Instant::now();
+        st.apply_at(metrics(1, 0), t0);
+        st.apply_at(metrics(1, 2000), t0 + Duration::from_secs(1));
+        let vm = st.view_model(Instant::now());
+        assert!((vm.resources[0].cpu_pct - 200.0).abs() < 0.01);
+        assert!((vm.resources[0].cpu_share - 0.5).abs() < 1e-4);
+        assert!((vm.total.cpu_share - 0.5).abs() < 1e-4);
+        st.cores = 0;
+        assert!(st.cpu_share(100.0).is_finite());
+    }
+
+    #[test]
+    fn overhead_needs_two_samples_then_reports_the_delta() {
+        let mut st = State::new();
+        st.cores = 2;
+        assert!(st.view_model(Instant::now()).overhead.is_none());
+        let t0 = Instant::now();
+        st.set_overhead(1000, 50 << 20, t0);
+        assert!(st.view_model(Instant::now()).overhead.is_none());
+        st.set_overhead(1100, 70 << 20, t0 + Duration::from_secs(2));
+        let o = st.view_model(Instant::now()).overhead.unwrap();
+        assert_eq!(o.label, "MENEL");
+        assert!((o.cpu_pct - 5.0).abs() < 0.01, "{}", o.cpu_pct);
+        assert!((o.cpu_share - 0.025).abs() < 1e-4);
+        assert_eq!(o.rss_bytes, 70 << 20);
+    }
+
+    #[test]
+    fn hello_records_the_host_pid() {
+        let mut st = State::new();
+        assert_eq!(st.host_pid(), None);
+        st.apply(HostMsg::Hello {
+            version: 1,
+            host_pid: 4242,
+        });
+        assert_eq!(st.host_pid(), Some(4242));
+    }
+
+    #[test]
+    fn title_is_empty_without_a_workspace() {
+        let mut st = State::new();
+        assert_eq!(st.view_model(Instant::now()).title, "");
     }
 }

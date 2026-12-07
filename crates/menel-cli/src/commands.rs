@@ -43,6 +43,7 @@ Commands:
   send ID TEXT                     send input; escapes \\r \\n \\t \\\\ \\xHH
   kill ID                          kill a session
   forget ID                        remove a finished session from the host
+  rename ID NAME                   give a session a new name
   shutdown                         ask the host to exit
   start-host [--json]              start the host in the background if it is not running
   agents [--json]                  list detected agents
@@ -87,6 +88,14 @@ fn command_help(cmd: &str) -> Option<&'static str> {
         "kill" => "Usage: menel-cli kill ID\n",
         "forget" => {
             "Usage: menel-cli forget ID\n\nRemoves a finished (exited, killed or lost) session from the host. Refused while it runs.\n"
+        }
+        "rename" => {
+            "Usage: menel-cli rename ID NAME
+
+Gives a session (running or finished) a new name of 1 to 64 characters. Refused when NAME
+is empty, has control characters or `/`, is already used by another session, or when the
+session is a workspace one (`<workspace>/<session>`, named by menel.toml).
+"
         }
         "shutdown" => {
             "Usage: menel-cli shutdown\n\nAsks the host to exit and waits until it closes the connection.\n"
@@ -329,6 +338,18 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
             c.send(ClientMsg::Forget { session })?;
             c.list().map(|_| ()).map_err(CliError::from)
         }
+        "rename" => {
+            let p = parse(name, rest, &[], &[])?;
+            p.exact(name, 2)?;
+            let session = session_id(&p.pos[0])?;
+            let mut c = Client::connect(&host, "menel-cli")?;
+            c.send(ClientMsg::Rename {
+                session,
+                name: p.pos[1].clone(),
+            })?;
+            // A rename to the current name is silent, so the `List` barrier ends the wait.
+            c.list().map(|_| ()).map_err(CliError::from)
+        }
         "shutdown" => cmd_shutdown(&host, rest),
         "start-host" => cmd_start_host(&host, rest, io),
         "agents" => match rest.first().map(String::as_str) {
@@ -525,6 +546,7 @@ fn cmd_ls(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
                 ag,
                 metrics.cpu(s.id).map_or("-".into(), |x| format!("{x:.1}")),
                 metrics.rss(s.id).map_or("-".into(), format::bytes_str),
+                s.cwd.clone().unwrap_or_else(|| "-".into()),
             ]
         })
         .collect();
@@ -532,7 +554,7 @@ fn cmd_ls(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
         io.out,
         &format::render_table(
             &[
-                "ID", "NAME", "KIND", "STATE", "SIZE", "PID", "AGENTS", "CPU%", "RSS",
+                "ID", "NAME", "KIND", "STATE", "SIZE", "PID", "AGENTS", "CPU%", "RSS", "CWD",
             ],
             &rows,
         ),
@@ -953,6 +975,21 @@ fn event_of(m: &HostMsg, metrics: bool, now: u64) -> Option<(&'static str, Value
                 i.text
             ),
         ),
+        HostMsg::SessionRenamed { session, name } => (
+            "session_renamed",
+            json!({"session": session.0, "name": name}),
+            format!("session={} name={name}", session.0),
+        ),
+        HostMsg::SessionCwd { session, cwd } => (
+            "session_cwd",
+            json!({"session": session.0, "cwd": cwd}),
+            format!("session={} cwd={cwd}", session.0),
+        ),
+        HostMsg::Bell { session } => (
+            "bell",
+            json!({"session": session.0}),
+            format!("session={}", session.0),
+        ),
         HostMsg::AttentionResolved { id } => (
             "attention_resolved",
             json!({"id": id.0}),
@@ -1056,5 +1093,29 @@ mod tests {
         assert_eq!(p.rest, s(&["sh", "-c", "x"]));
         assert!(parse("ls", &s(&["--nope"]), &[], &[]).is_err());
         assert!(parse("dump", &s(&["--seconds"]), &[], &["seconds"]).is_err());
+    }
+
+    #[test]
+    fn watch_formats_bell_and_rename() {
+        let session = menel_ipc::msg::SessionId(7);
+        let (name, json, text) = event_of(&HostMsg::Bell { session }, false, 0).unwrap();
+        assert_eq!(name, "bell");
+        assert_eq!(json["session"], 7);
+        assert_eq!(text, "session=7");
+        let renamed = HostMsg::SessionRenamed {
+            session,
+            name: "n".into(),
+        };
+        let (name, _, text) = event_of(&renamed, false, 0).unwrap();
+        assert_eq!(name, "session_renamed");
+        assert_eq!(text, "session=7 name=n");
+        let cwd = HostMsg::SessionCwd {
+            session,
+            cwd: "/tmp/a b".into(),
+        };
+        let (name, json, text) = event_of(&cwd, false, 0).unwrap();
+        assert_eq!(name, "session_cwd");
+        assert_eq!(json["cwd"], "/tmp/a b");
+        assert_eq!(text, "session=7 cwd=/tmp/a b");
     }
 }

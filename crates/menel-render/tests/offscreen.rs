@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use menel_core::grid::{CellFlags, GridSnapshot, RenderCell, Rgb};
 use menel_render::{
-    FontRole, Frame, GridLayer, OffscreenRenderer, Rect, RectPrim, RenderError, Rgba,
+    FontRole, FontWeight, Frame, GridLayer, OffscreenRenderer, Rect, RectPrim, RenderError, Rgba,
 };
 
 const W: u32 = 320;
@@ -70,6 +70,7 @@ fn draws_rect_grid_background_and_text() {
             },
             color: Rgba::hex(0xE3B55B),
             radius: 0.0,
+            border: None,
         }],
         grids: vec![GridLayer {
             id: 1,
@@ -85,8 +86,10 @@ fn draws_rect_grid_background_and_text() {
                 h: H as f32,
             },
         }],
+        icons: vec![],
         texts: vec![],
         overlay: vec![],
+        popup: Default::default(),
     };
     let buf = r.render_to_rgba(&frame).expect("render");
     assert_eq!(buf.len(), (W * H * 4) as usize);
@@ -98,7 +101,7 @@ fn draws_rect_grid_background_and_text() {
     let by = (oy + ch + ch / 2.0) as u32;
     assert!(near(pixel(&buf, bx, by), 0x11151C), "grid background");
 
-    if r.measure("M", font_size, FontRole::Mono, false) <= 0.0 {
+    if r.measure("M", font_size, FontRole::Mono, FontWeight::Regular, 0.0) <= 0.0 {
         println!("SKIP text: no font");
         return;
     }

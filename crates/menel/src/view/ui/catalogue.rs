@@ -1,0 +1,244 @@
+//! The component sheet of the UI gallery. Laid out in two columns of cards; every length is a
+//! logical size scaled through the canvas, and nothing assumes the area is large enough.
+
+use menel_render::{Icon, Rect, Rgba};
+
+use super::{
+    ButtonKind, badge, button, card, kbd, list_row, lockup, meter, section_heading, sparkline,
+    status_chip, status_mark,
+};
+use crate::view::canvas::{Canvas, Style, rect};
+use crate::view::theme::{
+    self, CYAN, DIM, DONE, FAILED, IDLE, NEBULA, NEBULA_2, OBSIDIAN, SCRIM, SILVER, STAR, VOID,
+    WAITING, WORKING, radius, size, space, text,
+};
+use crate::view::vm::Dot;
+
+const ROW: f32 = 28.0;
+const SWATCH_W: f32 = 84.0;
+const SWATCH_H: f32 = 22.0;
+const SYMBOL_SMALL: f32 = 16.0;
+const SYMBOL_LARGE: f32 = 32.0;
+
+const DOTS: [Dot; 8] = [
+    Dot::Starting,
+    Dot::Working,
+    Dot::Waiting,
+    Dot::Idle,
+    Dot::Done,
+    Dot::Failed,
+    Dot::Shell,
+    Dot::Ended,
+];
+
+const COLOURS: [(&str, Rgba); 14] = [
+    ("VOID", VOID),
+    ("OBSIDIAN", OBSIDIAN),
+    ("NEBULA", NEBULA),
+    ("NEBULA_2", NEBULA_2),
+    ("STAR", STAR),
+    ("SILVER", SILVER),
+    ("DIM", DIM),
+    ("CYAN", CYAN),
+    ("WORKING", WORKING),
+    ("WAITING", WAITING),
+    ("DONE", DONE),
+    ("FAILED", FAILED),
+    ("IDLE", IDLE),
+    ("SCRIM", SCRIM),
+];
+
+fn dot_name(dot: Dot) -> &'static str {
+    match dot {
+        Dot::Starting => "Starting",
+        Dot::Working => "Working",
+        Dot::Waiting => "Waiting",
+        Dot::Idle => "Idle",
+        Dot::Done => "Done",
+        Dot::Failed => "Failed",
+        Dot::Shell => "Shell",
+        Dot::Ended => "Ended",
+    }
+}
+
+/// Draws a card with `rows` body rows of `ROW` logical px; returns the card and its body.
+fn framed(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, rows: f32, title: &str) -> (Rect, Rect) {
+    let h = c.px(size::SECTION_H + rows * ROW + space::XL);
+    let r = rect(x, y, w, h);
+    card(c, r);
+    section_heading(c, r, title);
+    let pad = c.px(space::L);
+    let top = r.y + c.px(size::SECTION_H);
+    let body = rect(
+        r.x + pad,
+        top,
+        (r.w - 2.0 * pad).max(0.0),
+        (r.y + r.h - top).max(0.0),
+    );
+    (r, body)
+}
+
+fn row_cy(c: &Canvas<'_>, body: Rect, i: usize) -> f32 {
+    body.y + c.px(ROW) * (i as f32 + 0.5)
+}
+
+pub(crate) fn catalogue(c: &mut Canvas<'_>, area: Rect) {
+    let margin = c.px(space::XL);
+    let gap = c.px(size::GAP);
+    let col_w = ((area.w - 2.0 * margin - gap) / 2.0).max(0.0);
+    let (lx, rx) = (area.x + margin, area.x + margin + col_w + gap);
+    let (mut ly, mut ry) = (area.y + margin, area.y + margin);
+
+    ly = colours(c, lx, ly, col_w) + gap;
+    ly = statuses(c, lx, ly, col_w) + gap;
+    meters(c, lx, ly, col_w);
+
+    ry = text_roles(c, rx, ry, col_w) + gap;
+    ry = controls(c, rx, ry, col_w) + gap;
+    rows_and_brand(c, rx, ry, col_w);
+}
+
+fn colours(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let pitch = c.px(SWATCH_W + space::M);
+    let inner = (w - 2.0 * c.px(space::L)).max(0.0);
+    let cols = ((inner / pitch).floor() as usize).max(1);
+    let rows = COLOURS.len().div_ceil(cols);
+    let (r, body) = framed(c, x, y, w, rows as f32 * 2.0, "Colour tokens");
+    let (sw, sh) = (c.px(SWATCH_W), c.px(SWATCH_H));
+    let row_h = c.px(ROW * 2.0);
+    for (i, (name, colour)) in COLOURS.iter().enumerate() {
+        let sx = body.x + pitch * (i % cols) as f32;
+        let sy = body.y + row_h * (i / cols) as f32;
+        c.fill_bordered(rect(sx, sy, sw, sh), *colour, radius::CONTROL, NEBULA_2);
+        c.text(sx, sy + sh + c.px(space::S), name, text::META, Some(sw));
+    }
+    r.y + r.h
+}
+
+fn statuses(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let (r, body) = framed(c, x, y, w, DOTS.len() as f32, "Status");
+    let mark_x = body.x + body.w * 0.55;
+    for (i, dot) in DOTS.iter().enumerate() {
+        let cy = row_cy(c, body, i);
+        status_chip(c, body.x, cy, *dot, dot_name(*dot));
+        status_mark(c, mark_x, cy, *dot);
+        let shape = format!("{:?}", theme::status_icon(*dot));
+        c.text(
+            mark_x + c.px(space::XL),
+            cy,
+            &shape,
+            text::DATA.color(SILVER),
+            None,
+        );
+    }
+    r.y + r.h
+}
+
+fn meters(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let (r, body) = framed(c, x, y, w, 4.0, "Meters");
+    let label_w = c.px(SWATCH_W / 2.0);
+    for (i, f) in [0.4_f32, 0.85, 1.1].into_iter().enumerate() {
+        let cy = row_cy(c, body, i);
+        c.text(body.x, cy, &format!("{f:.2}"), text::DATA, None);
+        let bar = rect(
+            body.x + label_w,
+            cy - c.px(ROW) / 2.0,
+            (body.w - label_w).max(0.0),
+            c.px(ROW),
+        );
+        meter(c, bar, f);
+    }
+    let cy = row_cy(c, body, 3);
+    c.text(body.x, cy, "cpu", text::DATA, None);
+    let (sw, sh) = (c.px(size::SPARK_W), c.px(size::SPARK_H));
+    let samples = [0.2, 0.5, 0.3, 0.9, 0.6, 0.1, 0.0, 0.7, 0.4, 1.0, 0.8, 0.5];
+    sparkline(
+        c,
+        rect(body.x + label_w, cy - sh / 2.0, sw, sh),
+        &samples,
+        WORKING,
+    );
+    r.y + r.h
+}
+
+fn text_roles(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let roles: [(&str, Style); 7] = [
+        ("BRAND", text::BRAND),
+        ("TITLE", text::TITLE),
+        ("BODY", text::BODY),
+        ("LABEL", text::LABEL),
+        ("META", text::META),
+        ("SECTION", text::SECTION),
+        ("DATA", text::DATA),
+    ];
+    let (r, body) = framed(c, x, y, w, roles.len() as f32, "Text roles");
+    let name_w = c.px(SWATCH_W);
+    for (i, (name, st)) in roles.iter().enumerate() {
+        let cy = row_cy(c, body, i);
+        c.text(body.x, cy, name, text::DATA.color(SILVER), Some(name_w));
+        c.text(
+            body.x + name_w,
+            cy,
+            "Sessions 12.3% 145 MB",
+            *st,
+            Some((body.w - name_w).max(0.0)),
+        );
+    }
+    r.y + r.h
+}
+
+fn controls(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let (r, body) = framed(c, x, y, w, 3.0, "Controls");
+    let h = c.px(size::CONTROL_H);
+    let right = body.x + body.w;
+    let top = row_cy(c, body, 0) - h / 2.0;
+    let secondary = button(c, right, top, "Dismiss", ButtonKind::Secondary);
+    button(
+        c,
+        secondary.x - c.px(space::M),
+        top,
+        "Open",
+        ButtonKind::Primary,
+    );
+
+    let cy = row_cy(c, body, 1);
+    let pill = badge(c, body.x + c.px(space::XXL), cy, 3, CYAN);
+    badge(c, pill.x + pill.w + c.px(space::XXL), cy, 12, WAITING);
+    kbd(c, body.x + body.w / 2.0, cy, "Ctrl+K");
+
+    let cy = row_cy(c, body, 2);
+    kbd(c, body.x, cy, "Ctrl+Shift+P");
+    r.y + r.h
+}
+
+fn rows_and_brand(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let (r, body) = framed(c, x, y, w, 4.5, "Rows and brand");
+    let h = c.px(ROW);
+    let pad = c.px(space::L);
+    for (i, selected) in [true, false].into_iter().enumerate() {
+        let cy = row_cy(c, body, i);
+        list_row(c, rect(body.x, cy - h / 2.0, body.w, h), selected);
+        let name = if selected {
+            "selected row"
+        } else {
+            "plain row"
+        };
+        c.text(
+            body.x + pad,
+            cy,
+            name,
+            text::LABEL,
+            Some((body.w - 2.0 * pad).max(0.0)),
+        );
+    }
+    let cy = row_cy(c, body, 2);
+    lockup(c, body.x, cy);
+    let cy = row_cy(c, body, 3);
+    let mut sx = body.x + body.w / 2.0;
+    for side in [SYMBOL_SMALL, SYMBOL_LARGE] {
+        let s = c.px(side);
+        c.icon(rect(sx, cy - s / 2.0, s, s), Icon::Symbol, CYAN);
+        sx += s + c.px(space::XL);
+    }
+    r.y + r.h
+}

@@ -26,8 +26,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
 use menel_ipc::msg::{
-    ClientMsg, ErrorCode, HostMsg, MetricsScope, PROTOCOL_VERSION, SessionId, SessionInfo,
-    SessionKind, SessionSpec, SessionState, Size,
+    BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, HostMsg, MetricsScope, PROTOCOL_VERSION, SessionId,
+    SessionInfo, SessionKind, SessionSpec, SessionState, Size, check_session_name,
 };
 use menel_ipc::transport::Connection;
 
@@ -231,6 +231,18 @@ struct Session {
     /// When the session ended; after `Limits::finished_retain` without an attached client its
     /// engine and ring are dropped (the metadata stays until `Forget`).
     finished_at: Option<Instant>,
+    /// Wall-clock time (ms) of the last `Bell` broadcast; see [`bell_due`].
+    last_bell_ms: Option<u64>,
+}
+
+/// Whether a bell at `now_ms` may be broadcast, given the time of the last one sent.
+/// Due when there was none, or `BELL_MIN_INTERVAL_MS` or more has passed. A clock that went
+/// backwards (`now_ms < last_ms`) counts as due, so a wall-clock jump cannot mute a session.
+fn bell_due(last_ms: Option<u64>, now_ms: u64) -> bool {
+    match last_ms {
+        None => true,
+        Some(last) => now_ms < last || now_ms - last >= BELL_MIN_INTERVAL_MS,
+    }
 }
 
 impl Session {
@@ -332,6 +344,7 @@ impl Core {
                     kill_requested: false,
                     boot: None,
                     finished_at: Some(Instant::now()),
+                    last_bell_ms: None,
                 },
             );
         }
@@ -542,6 +555,7 @@ impl Core {
             }
             ClientMsg::Shutdown => self.begin_shutdown(),
             ClientMsg::Forget { session } => self.forget(id, session),
+            ClientMsg::Rename { session, name } => self.rename(id, session, name),
         }
     }
 
@@ -581,6 +595,40 @@ impl Core {
         self.broadcast(HostMsg::SessionRemoved { session: id });
         let out = self.agents.forget_session(id);
         self.broadcast_agent_msgs(out);
+    }
+
+    /// Renames a session and broadcasts `SessionRenamed`; see `ClientMsg::Rename`.
+    fn rename(&mut self, client: ClientId, id: SessionId, name: String) {
+        let Some(current) = self.sessions.get(&id).map(|s| s.info.name.clone()) else {
+            return self.deliver(
+                client,
+                err(ErrorCode::UnknownSession, format!("no session {}", id.0)),
+            );
+        };
+        if current.contains('/') {
+            return self.deliver(
+                client,
+                err(
+                    ErrorCode::BadRequest,
+                    "workspace sessions keep the name from menel.toml",
+                ),
+            );
+        }
+        let name = match check_session_name(&name) {
+            Ok(n) => n,
+            Err(e) => return self.deliver(client, err(ErrorCode::BadRequest, e)),
+        };
+        if name == current {
+            return;
+        }
+        if self.sessions.values().any(|s| s.info.name == name) {
+            return self.deliver(client, err(ErrorCode::BadRequest, "name already in use"));
+        }
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.info.name = name.clone();
+        }
+        self.dirty = true;
+        self.broadcast(HostMsg::SessionRenamed { session: id, name });
     }
 
     // ----- requests ---------------------------------------------------------------------
@@ -625,6 +673,7 @@ impl Core {
             created_ms: now_ms(),
             pid: None,
             last_seq: 0,
+            cwd: None,
         };
         self.sessions.insert(
             id,
@@ -640,6 +689,7 @@ impl Core {
                     early_exit: None,
                 }),
                 finished_at: None,
+                last_bell_ms: None,
             },
         );
         let (events, cmd_tx) = (self.events_tx.clone(), self.cmd_tx.clone());
@@ -886,6 +936,7 @@ impl Core {
             .iter()
             .any(|c| self.clients.get(c).is_some_and(|c| c.tty));
         let io_tx = s.io.as_ref().map(|io| io.tx.clone());
+        let last_bell = s.last_bell_ms;
         for c in attached {
             self.deliver(
                 c,
@@ -898,8 +949,16 @@ impl Core {
         }
         let now = now_ms();
         let mut out = self.agents.on_output(id, &bytes, now);
+        let mut ring_bell = false;
+        let mut cwd_reports = Vec::new();
         for ev in events {
             match ev {
+                EngineEvent::Bell => {
+                    ring_bell |= bell_due(last_bell, now);
+                    out.extend(self.agents.on_engine_event(id, &EngineEvent::Bell, now));
+                }
+                // The UI's own engine handles OSC 52 copies; the host has nothing to do.
+                EngineEvent::ClipboardStore(_) => {}
                 EngineEvent::Reply(reply) => {
                     // Host policy (see `TerminalEngine`): answer queries only when no real
                     // terminal is attached to answer them itself.
@@ -907,10 +966,31 @@ impl Core {
                         let _ = tx.send(IoCmd::Write(reply));
                     }
                 }
+                EngineEvent::WorkingDir(path) => cwd_reports.push(path),
                 other => out.extend(self.agents.on_engine_event(id, &other, now)),
             }
         }
         self.broadcast_agent_msgs(out);
+        for path in cwd_reports {
+            let Some(s) = self.sessions.get_mut(&id) else {
+                break;
+            };
+            if s.info.cwd.as_ref() == Some(&path) {
+                continue;
+            }
+            s.info.cwd = Some(path.clone());
+            self.dirty = true;
+            self.broadcast(HostMsg::SessionCwd {
+                session: id,
+                cwd: path,
+            });
+        }
+        if ring_bell {
+            if let Some(s) = self.sessions.get_mut(&id) {
+                s.last_bell_ms = Some(now);
+            }
+            self.broadcast(HostMsg::Bell { session: id });
+        }
     }
 
     /// The leader of `id` is gone: record the final state and tell everyone.
@@ -943,4 +1023,23 @@ fn kill_in_background(handle: Arc<dyn SessionHandle>) {
         .spawn(move || {
             let _ = handle.kill();
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bell_due_follows_the_interval() {
+        assert!(bell_due(None, 0));
+        assert!(!bell_due(Some(5_000), 5_000));
+        assert!(!bell_due(Some(5_000), 5_000 + BELL_MIN_INTERVAL_MS - 1));
+        assert!(bell_due(Some(5_000), 5_000 + BELL_MIN_INTERVAL_MS));
+        assert!(bell_due(Some(5_000), 60_000));
+    }
+
+    #[test]
+    fn bell_due_survives_a_clock_going_backwards() {
+        assert!(bell_due(Some(10_000), 3_000));
+    }
 }

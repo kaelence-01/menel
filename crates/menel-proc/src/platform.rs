@@ -106,6 +106,55 @@ pub fn detach_background(cmd: &mut std::process::Command) {
     }
 }
 
+/// Opens `url` with the user's default handler (the browser for `http`/`https`) and returns
+/// without waiting for it. The caller decides which schemes are safe to open: on Windows the
+/// shell would also run a `file://` program.
+///
+/// Windows: `ShellExecuteW` with the `open` verb. Linux: `xdg-open`, macOS: `open`, both
+/// started detached with their stdio closed. `Unsupported` elsewhere.
+///
+/// An empty URL or one with a NUL byte is `InvalidInput`. The URL is always a single argument,
+/// never passed through a shell, so `&` or `;` in it cannot run commands.
+pub fn open_url(url: &str) -> io::Result<()> {
+    if url.is_empty() || url.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "URL is empty or contains a NUL byte",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        sys::open_url(url)
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let mut cmd = std::process::Command::new(program);
+        cmd.arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        detach_background(&mut cmd);
+        let mut child = cmd.spawn()?;
+        // Reaped off-thread so the launcher never lingers as a zombie.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "opening URLs is not supported on this platform",
+        ))
+    }
+}
+
 /// Name of the process-control mechanism used on this platform.
 pub fn mechanism() -> &'static str {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -151,6 +200,14 @@ pub(crate) fn sample(pid: u32) -> io::Result<ProcSample> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn open_url_rejects_empty_and_nul() {
+        for bad in ["", "http://a/\0b"] {
+            let e = super::open_url(bad).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
     #[test]
     fn mechanism_is_named() {
         assert!(!super::mechanism().is_empty());

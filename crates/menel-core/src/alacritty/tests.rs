@@ -145,6 +145,39 @@ fn title_and_bell_events() {
 }
 
 #[test]
+fn osc7_split_across_feeds_emits_one_working_dir() {
+    let mut e = AlacrittyEngine::new(20, 2);
+    e.feed(b"\x1b]7;file://host/ho");
+    assert!(e.drain_events().is_empty());
+    e.feed(b"me/a%20b\x07");
+    assert_eq!(
+        e.drain_events(),
+        [EngineEvent::WorkingDir("/home/a b".into())]
+    );
+    assert_eq!(e.snapshot_text()[0], "");
+}
+
+#[test]
+fn osc7_terminator_is_not_a_bell_but_plain_bel_is() {
+    let mut e = AlacrittyEngine::new(20, 2);
+    e.feed(b"\x1b]7;file:///tmp\x07");
+    assert_eq!(e.drain_events(), [EngineEvent::WorkingDir("/tmp".into())]);
+    e.feed(b"\x07");
+    assert_eq!(e.drain_events(), [EngineEvent::Bell]);
+}
+
+#[test]
+fn osc9_9_emits_working_dir() {
+    let mut e = AlacrittyEngine::new(20, 2);
+    e.feed(b"\x1b]9;9;\"C:\\work\"\x1b\\");
+    assert_eq!(
+        e.drain_events(),
+        [EngineEvent::WorkingDir("C:\\work".into())]
+    );
+    assert_eq!(e.snapshot_text()[0], "");
+}
+
+#[test]
 fn osc_title_split_across_feeds() {
     let mut e = AlacrittyEngine::new(10, 2);
     e.feed(b"\x1b]0;spl");
@@ -478,4 +511,242 @@ fn text_range_clamps_columns_and_skips_outside_lines() {
     assert_eq!(e.text_range((0, 0), (500, 0)), "l7");
     assert_eq!(e.text_range((0, 100), (3, 200)), "");
     assert_eq!(e.text_range((0, -500), (3, -400)), "");
+}
+
+fn found(e: &AlacrittyEngine, query: &str) -> Vec<((u16, i64), (u16, i64))> {
+    e.search(query).iter().map(|m| (m.start, m.end)).collect()
+}
+
+#[test]
+fn search_finds_match_on_screen() {
+    let e = engine(20, 3, "hello world");
+    assert_eq!(found(&e, "world"), [((6, 0), (10, 0))]);
+    assert_eq!(found(&e, "lo wo"), [((3, 0), (7, 0))]);
+    assert!(found(&e, "absent").is_empty());
+}
+
+#[test]
+fn search_finds_match_in_scrollback_regardless_of_display_offset() {
+    let mut e = numbered();
+    e.scroll_display(3);
+    assert_eq!(found(&e, "l2"), [((0, -5), (1, -5))]);
+    assert_eq!(e.search("l").len(), 10);
+    assert_eq!(e.search("l")[0].start, (0, -7));
+}
+
+#[test]
+fn search_smart_case() {
+    let e = engine(20, 3, "Foo foo FOO");
+    assert_eq!(found(&e, "foo").len(), 3);
+    assert_eq!(found(&e, "Foo"), [((0, 0), (2, 0))]);
+    assert_eq!(found(&e, "FOO"), [((8, 0), (10, 0))]);
+}
+
+#[test]
+fn search_crosses_soft_wrap() {
+    let e = engine(5, 3, "abcdefgh");
+    assert_eq!(found(&e, "cdef"), [((2, 0), (0, 1))]);
+}
+
+#[test]
+fn search_does_not_cross_hard_line_end() {
+    let e = engine(5, 3, "abc\r\ndef");
+    assert!(found(&e, "cd").is_empty());
+    let e = engine(5, 3, "abcde\r\nfgh");
+    assert!(found(&e, "ef").is_empty());
+}
+
+#[test]
+fn search_wide_chars_keep_columns() {
+    let e = engine(10, 2, "日本 foo bar");
+    assert_eq!(found(&e, "foo"), [((5, 0), (7, 0))]);
+    assert_eq!(found(&e, "foo bar"), [((5, 0), (1, 1))]);
+    assert_eq!(found(&e, "日本"), [((0, 0), (2, 0))]);
+}
+
+#[test]
+fn search_matches_do_not_overlap() {
+    let e = engine(10, 2, "aaaa");
+    assert_eq!(found(&e, "aa"), [((0, 0), (1, 0)), ((2, 0), (3, 0))]);
+}
+
+#[test]
+fn search_empty_query_finds_nothing() {
+    let e = engine(10, 2, "abc");
+    assert!(e.search("").is_empty());
+}
+
+#[test]
+fn search_caps_to_newest_matches() {
+    let n = crate::MAX_SEARCH_MATCHES + 5;
+    let e = engine(100, 2, &"x".repeat(n));
+    let hits = e.search("x");
+    assert_eq!(hits.len(), crate::MAX_SEARCH_MATCHES);
+    assert_eq!(hits.last().unwrap().start, (4, 1));
+}
+
+type LinkParts = (String, (u16, i64), (u16, i64));
+
+fn link(e: &AlacrittyEngine, at: (u16, i64)) -> Option<LinkParts> {
+    e.link_at(at).map(|l| (l.uri, l.start, l.end))
+}
+
+#[test]
+fn link_at_finds_url_from_first_middle_and_last_cell() {
+    let e = engine(20, 2, "go https://a.io/x ok");
+    let expected = Some(("https://a.io/x".to_string(), (3, 0), (16, 0)));
+    for col in [3, 9, 16] {
+        assert_eq!(link(&e, (col, 0)), expected, "col {col}");
+    }
+}
+
+#[test]
+fn link_at_cells_next_to_the_url_are_none() {
+    let e = engine(20, 2, "go https://a.io/x ok");
+    assert_eq!(link(&e, (2, 0)), None);
+    assert_eq!(link(&e, (17, 0)), None);
+    assert_eq!(link(&e, (0, 0)), None);
+    assert_eq!(link(&e, (5, 1)), None);
+}
+
+#[test]
+fn link_at_excludes_trailing_punctuation() {
+    let e = engine(30, 2, "(see https://a.io/x).");
+    assert_eq!(
+        link(&e, (6, 0)),
+        Some(("https://a.io/x".to_string(), (5, 0), (18, 0)))
+    );
+    assert_eq!(link(&e, (19, 0)), None);
+}
+
+#[test]
+fn link_at_crosses_soft_wrap() {
+    let e = engine(12, 4, "see https://example.com/path end");
+    let expected = Some(("https://example.com/path".to_string(), (4, 0), (3, 2)));
+    for at in [(4, 0), (11, 0), (0, 1), (11, 1), (3, 2)] {
+        assert_eq!(link(&e, at), expected, "{at:?}");
+    }
+    assert_eq!(link(&e, (5, 2)), None);
+}
+
+#[test]
+fn link_at_does_not_cross_hard_line_end() {
+    let e = engine(12, 3, "https://a.io\r\nb.io/x");
+    assert_eq!(
+        link(&e, (0, 0)),
+        Some(("https://a.io".to_string(), (0, 0), (11, 0)))
+    );
+    assert_eq!(link(&e, (0, 1)), None);
+}
+
+#[test]
+fn link_at_finds_url_in_scrollback() {
+    let mut e = engine(30, 2, "https://a.io/x\r\n1\r\n2\r\n3");
+    let expected = Some(("https://a.io/x".to_string(), (0, -2), (13, -2)));
+    assert_eq!(link(&e, (5, -2)), expected);
+    e.scroll_display(2);
+    assert_eq!(link(&e, (5, -2)), expected);
+}
+
+#[test]
+fn link_at_osc8_covers_the_linked_cells() {
+    let e = engine(
+        20,
+        2,
+        "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ x",
+    );
+    let expected = Some(("https://example.com".to_string(), (0, 0), (3, 0)));
+    for col in 0..4 {
+        assert_eq!(link(&e, (col, 0)), expected, "col {col}");
+    }
+    assert_eq!(link(&e, (4, 0)), None);
+}
+
+#[test]
+fn link_at_osc8_wins_over_url_in_text() {
+    let e = engine(
+        40,
+        2,
+        "\x1b]8;;https://example.com\x1b\\see https://other.io\x1b]8;;\x1b\\",
+    );
+    assert_eq!(
+        link(&e, (10, 0)),
+        Some(("https://example.com".to_string(), (0, 0), (19, 0)))
+    );
+}
+
+#[test]
+fn link_at_osc8_follows_soft_wrap() {
+    let e = engine(
+        6,
+        3,
+        "\x1b]8;;https://example.com\x1b\\abcdefgh\x1b]8;;\x1b\\",
+    );
+    let expected = Some(("https://example.com".to_string(), (0, 0), (1, 1)));
+    assert_eq!(link(&e, (5, 0)), expected);
+    assert_eq!(link(&e, (1, 1)), expected);
+    assert_eq!(link(&e, (2, 1)), None);
+}
+
+#[test]
+fn link_at_out_of_range_is_none() {
+    let e = engine(20, 3, "https://a.io/x");
+    assert_eq!(link(&e, (0, 3)), None);
+    assert_eq!(link(&e, (0, -1)), None);
+    assert_eq!(link(&e, (20, 0)), None);
+    assert_eq!(link(&e, (u16::MAX, i64::MAX)), None);
+    assert_eq!(link(&e, (0, i64::MIN)), None);
+}
+
+#[test]
+fn link_at_wide_char_before_url_keeps_columns() {
+    let e = engine(30, 2, "日 https://a.io/x");
+    let expected = Some(("https://a.io/x".to_string(), (3, 0), (16, 0)));
+    assert_eq!(link(&e, (3, 0)), expected);
+    assert_eq!(link(&e, (16, 0)), expected);
+    assert_eq!(link(&e, (0, 0)), None);
+    assert_eq!(link(&e, (1, 0)), None);
+}
+
+#[test]
+fn link_at_wide_char_inside_url_resolves_spacer_cell() {
+    let e = engine(30, 2, "https://a.io/日x");
+    let expected = Some(("https://a.io/日x".to_string(), (0, 0), (15, 0)));
+    assert_eq!(link(&e, (13, 0)), expected);
+    assert_eq!(link(&e, (14, 0)), expected);
+}
+
+fn clipboard_stores(e: &mut AlacrittyEngine) -> Vec<String> {
+    e.drain_events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            EngineEvent::ClipboardStore(t) => Some(t),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn osc52_copy_emits_clipboard_store() {
+    let mut e = engine(10, 2, "\x1b]52;c;aG9sYQ==\x07");
+    assert_eq!(clipboard_stores(&mut e), ["hola"]);
+    e.feed(b"\x1b]52;p;aG9sYQ==\x1b\\");
+    assert_eq!(clipboard_stores(&mut e), ["hola"]);
+}
+
+#[test]
+fn osc52_read_produces_no_event_and_no_reply() {
+    let mut e = engine(10, 2, "\x1b]52;c;?\x07");
+    assert!(e.drain_events().is_empty());
+}
+
+#[test]
+fn osc52_copy_over_the_limit_is_dropped() {
+    // "QUFB" decodes to "AAA".
+    let payload = "QUFB".repeat(MAX_CLIPBOARD_BYTES / 3 + 1);
+    let mut e = engine(10, 2, &format!("\x1b]52;c;{payload}\x07"));
+    assert!(e.drain_events().is_empty());
+    let payload = "QUFB".repeat(MAX_CLIPBOARD_BYTES / 3);
+    e.feed(format!("\x1b]52;c;{payload}\x07").as_bytes());
+    assert_eq!(clipboard_stores(&mut e).len(), 1);
 }

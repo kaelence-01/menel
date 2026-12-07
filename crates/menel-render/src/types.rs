@@ -75,15 +75,60 @@ pub struct RectPrim {
     pub color: Rgba,
     /// Corner radius in pixels (0 = square corners).
     pub radius: f32,
+    /// Drawn inside the rectangle's edge, following the radius. A transparent `color` gives an
+    /// outline only.
+    pub border: Option<Border>,
 }
 
-/// Which font family a text run uses.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Border {
+    /// Physical pixels.
+    pub width: f32,
+    pub color: Rgba,
+}
+
+/// Which font family a text run uses. The families are bundled (ADR-0009); `Mono` can be
+/// replaced by `Renderer::set_mono_family`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontRole {
-    /// The monospace family (terminal text).
+    /// JetBrains Mono: terminal text and numbers.
     Mono,
-    /// The UI family (chrome).
+    /// Inter: chrome.
     Ui,
+    /// Space Grotesk: the wordmark only.
+    Brand,
+}
+
+/// A weight the bundled faces provide. Inter has Regular, Medium and Semibold; JetBrains Mono and
+/// Space Grotesk fall back to the nearest face they have (Medium → Regular, Semibold → Bold).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FontWeight {
+    #[default]
+    Regular,
+    Medium,
+    Semibold,
+    Bold,
+}
+
+/// A vector shape the renderer rasterises at the exact size and colour of each [`IconPrim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Icon {
+    /// The MENEL symbol: an orbital arc open at the top right, and a four-point star.
+    Symbol,
+    Dot,
+    Ring,
+    Square,
+    OpenSquare,
+    /// Pointing up.
+    Triangle,
+}
+
+/// An icon drawn in `rect` (physical pixels, kept square by centring the shape).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IconPrim {
+    pub rect: Rect,
+    pub icon: Icon,
+    pub color: Rgba,
 }
 
 /// One line of chrome text.
@@ -101,8 +146,9 @@ pub struct TextRun {
     pub size: f32,
     /// Font family role.
     pub role: FontRole,
-    /// Bold weight.
-    pub bold: bool,
+    pub weight: FontWeight,
+    /// Extra space after each character, in em (0.14 = 14 % of `size`).
+    pub tracking: f32,
     /// When the text is wider, it is cut and ends with `…`.
     pub max_width: Option<f32>,
 }
@@ -126,7 +172,16 @@ pub struct GridLayer {
     pub clip: Rect,
 }
 
-/// Everything to draw in one frame, back to front: `rects`, `grids`, `texts`, `overlay`.
+/// Rectangles, icons and text drawn together, in that order.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Layer {
+    pub rects: Vec<RectPrim>,
+    pub icons: Vec<IconPrim>,
+    pub texts: Vec<TextRun>,
+}
+
+/// Everything to draw in one frame, back to front: `rects`, `grids`, `icons`, `texts`, `overlay`,
+/// `popup`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Frame {
     /// Clear colour.
@@ -135,10 +190,13 @@ pub struct Frame {
     pub rects: Vec<RectPrim>,
     /// Terminal grids (cell backgrounds, text, decorations, cursor).
     pub grids: Vec<GridLayer>,
+    pub icons: Vec<IconPrim>,
     /// Chrome text.
     pub texts: Vec<TextRun>,
-    /// On top of everything (focus borders, badges).
+    /// On top of the chrome (focus borders, badges).
     pub overlay: Vec<RectPrim>,
+    /// Over everything else, terminals included: dialogs and bars that sit on a pane.
+    pub popup: Layer,
 }
 
 impl Default for Rgba {

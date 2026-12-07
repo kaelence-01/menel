@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 pub mod guest;
 
 /// Version of the client/host protocol announced in the `Hello` messages.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Version 2 added `SessionInfo::cwd`, which changes the wire encoding of `SessionInfo`.
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Identifier of a terminal session, unique within a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -97,6 +98,12 @@ pub struct SessionInfo {
     pub pid: Option<u32>,
     /// Sequence number of the last output chunk produced.
     pub last_seq: u64,
+    /// Working directory as last reported by the shell (OSC 7 / OSC 9;9), as a path in the
+    /// session's own system. `None` until the first report: the spawn's `cwd` is not used, since
+    /// it goes stale after the first `cd` in a shell that never reports. Defaults to `None` in
+    /// `state.json` files written before it existed.
+    #[serde(default)]
+    pub cwd: Option<String>,
 }
 
 /// Kind of agent, named after its detection template (for example `"claude"`).
@@ -278,6 +285,10 @@ pub enum ClientMsg {
         /// Finished session to forget.
         session: SessionId,
     },
+    /// Give a session a new display name (checked with [`check_session_name`]). Refused with
+    /// `BadRequest` for workspace sessions (their name holds a `/`) and for a name another
+    /// session already has. Answered by a broadcast `SessionRenamed`.
+    Rename { session: SessionId, name: String },
 }
 
 /// Error category in [`HostMsg::Error`].
@@ -375,6 +386,43 @@ pub enum HostMsg {
         /// Session removed.
         session: SessionId,
     },
+    /// A session got a new name (`Rename`).
+    SessionRenamed { session: SessionId, name: String },
+    /// The program of a session rang the bell (BEL), whether or not the session is attached.
+    /// At most one per session every [`BELL_MIN_INTERVAL_MS`]; the bells in between are dropped.
+    /// Appended last to keep the wire encoding of the earlier variants.
+    Bell { session: SessionId },
+    /// A session's working directory changed (see [`SessionInfo::cwd`]). Sent only on a change,
+    /// not on every prompt. Appended last to keep the wire encoding of the earlier variants.
+    SessionCwd { session: SessionId, cwd: String },
+}
+
+/// Shortest time between two [`HostMsg::Bell`] of the same session, in milliseconds.
+pub const BELL_MIN_INTERVAL_MS: u64 = 1_000;
+
+/// Longest session name accepted by `Rename`, in characters.
+pub const MAX_SESSION_NAME: usize = 64;
+
+/// Checks a new name for `Rename`: 1 to [`MAX_SESSION_NAME`] characters once trimmed, no control
+/// characters and no `/` (reserved for `<workspace>/<session>`). Returns the trimmed name, or a
+/// one-line reason for the user.
+pub fn check_session_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("the name is empty".into());
+    }
+    if name.chars().count() > MAX_SESSION_NAME {
+        return Err(format!(
+            "the name is longer than {MAX_SESSION_NAME} characters"
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("the name has control characters".into());
+    }
+    if name.contains('/') {
+        return Err("`/` is reserved for workspace sessions".into());
+    }
+    Ok(name.to_owned())
 }
 
 /// Returns true if `next` directly follows `prev` in the output sequence.
@@ -473,6 +521,21 @@ mod tests {
     }
 
     #[test]
+    fn session_name_is_trimmed_and_checked() {
+        assert_eq!(
+            check_session_name("  api server ").as_deref(),
+            Ok("api server")
+        );
+        assert!(check_session_name("   ").is_err());
+        assert!(check_session_name("a/b").is_err());
+        assert!(check_session_name("a\nb").is_err());
+        assert!(check_session_name("a\u{7f}").is_err());
+        let max = "ñ".repeat(MAX_SESSION_NAME);
+        assert_eq!(check_session_name(&max), Ok(max.clone()));
+        assert!(check_session_name(&format!("{max}x")).is_err());
+    }
+
+    #[test]
     fn messages_round_trip() {
         let spec = SessionSpec {
             name: "dev".into(),
@@ -546,6 +609,36 @@ mod tests {
             bytes[0], 14,
             "SessionRemoved must stay appended after Error"
         );
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+    }
+
+    #[test]
+    fn bell_round_trips_and_is_appended_after_session_renamed() {
+        let rename = HostMsg::SessionRenamed {
+            session: SessionId(3),
+            name: "x".into(),
+        };
+        let m = HostMsg::Bell {
+            session: SessionId(3),
+        };
+        let idx = |m: &HostMsg| postcard::to_stdvec(m).unwrap()[0];
+        assert_eq!(idx(&m), idx(&rename) + 1);
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+    }
+
+    #[test]
+    fn session_cwd_round_trips_and_is_appended_after_bell() {
+        let bell = HostMsg::Bell {
+            session: SessionId(3),
+        };
+        let m = HostMsg::SessionCwd {
+            session: SessionId(3),
+            cwd: "/home/u/src".into(),
+        };
+        let idx = |m: &HostMsg| postcard::to_stdvec(m).unwrap()[0];
+        assert_eq!(idx(&m), idx(&bell) + 1);
+        let bytes = postcard::to_stdvec(&m).unwrap();
         assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
     }
 }

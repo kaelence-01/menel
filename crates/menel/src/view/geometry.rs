@@ -2,6 +2,7 @@
 
 use menel_render::Rect;
 
+use super::theme::size;
 use super::vm::{LayoutMode, ViewConfig};
 
 /// Chrome size in physical pixels: logical px × scale, rounded.
@@ -28,18 +29,29 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     }
 }
 
-/// Splits the window into header, sidebar, optional right panel, centre and status line.
+/// Splits the window into the full-width header and command line, and between them the body:
+/// sidebar card, centre and optional right card, `size::GAP` apart and from the window edge.
 pub(crate) fn regions(width: f32, height: f32, show_right: bool, cfg: &ViewConfig) -> Regions {
     let s = cfg.scale;
-    let (hh, sw, st) = (px(40.0, s), px(248.0, s), px(24.0, s));
-    let rw = if show_right { px(300.0, s) } else { 0.0 };
-    let body_h = height - hh - st;
-    let right = show_right.then(|| rect(width - rw, hh, rw, body_h));
+    let gap = px(size::GAP, s);
+    let (hh, st) = (px(size::HEADER_H, s), px(size::STATUS_H, s));
+    let (sw, rw) = (
+        px(size::SIDEBAR_W, s),
+        if show_right {
+            px(size::RIGHT_W, s)
+        } else {
+            0.0
+        },
+    );
+    let (top, body_h) = (hh + gap, height - hh - st - 2.0 * gap);
+    let right = show_right.then(|| rect(width - gap - rw, top, rw, body_h));
+    let centre_x = gap + sw + gap;
+    let centre_right = right.map_or(width - gap, |r| r.x - gap);
     Regions {
         header: rect(0.0, 0.0, width, hh),
-        sidebar: rect(0.0, hh, sw, body_h),
+        sidebar: rect(gap, top, sw, body_h),
         right,
-        centre: rect(sw, hh, width - sw - rw, body_h),
+        centre: rect(centre_x, top, centre_right - centre_x, body_h),
         status: rect(0.0, height - st, width, st),
     }
 }
@@ -69,13 +81,8 @@ pub(crate) fn pane_geoms(
         return Vec::new();
     }
     let centre = regions(width, height, show_right, cfg).centre;
-    let (pad, gap) = (px(8.0, s), px(8.0, s));
-    let area = rect(
-        centre.x + pad,
-        centre.y + pad,
-        (centre.w - 2.0 * pad).floor(),
-        (centre.h - 2.0 * pad).floor(),
-    );
+    let gap = px(size::GAP, s);
+    let area = rect(centre.x, centre.y, centre.w.floor(), centre.h.floor());
     let half_w = ((area.w - gap) / 2.0).floor().max(0.0);
     let half_h = ((area.h - gap) / 2.0).floor().max(0.0);
     let col2 = area.x + half_w + gap;
@@ -98,7 +105,7 @@ pub(crate) fn pane_geoms(
             v
         }
     };
-    let (header, inset) = (px(28.0, s), px(6.0, s));
+    let (header, inset) = (px(size::PANE_HEADER_H, s), px(size::PANE_INSET, s));
     let (cw, ch) = (cfg.cell.0.max(1.0), cfg.cell.1.max(1.0));
     outers
         .into_iter()

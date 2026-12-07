@@ -12,8 +12,8 @@ Dates are estimates for one part-time developer plus agents, and are recalculate
 | **M1 — Measurement tools** ✅ | `menel-bench`, `menel-sample`, `menel-latency`, harness, inventory | Nov 2026 | Done (running the baseline is optional, see below) |
 | **M2 — Transport spikes** | ConPTY spike + `menel-guest` WSL2 path; validate the stack | Dec 2026 | ConPTY acceptance tests green; ADR-0002; ADR-0005 v1 (session and agent model) |
 | **M3 — Headless core and session host** | Core, persistent session host, protocol, per-session metrics, agent detection v0 | Jan – Feb 2027 | 4 sessions with real agents for 1 h, no loss or leaks; reconnection; agent status visible through `menel-cli` |
-| **M4 — Internal alpha** | UI with MENEL identity, sessions/agents panel, `menel.toml` workspaces, background sessions not rendered | Mar – Apr 2027 | 2 weeks of daily use with 3–4 agents; a workspace restores in one command |
-| **M5 — Multi-agent workflows** | Parallel agents with per-agent git worktrees, attention queue and notifications, agent templates, resource budgets and priorities | Apr – May 2027 | Daily use with parallel agents launched from a workspace; budgets enforced; attention events reliable |
+| **M4 — Internal alpha** | A terminal that works for real daily use: UI with MENEL identity, sessions panel, `menel.toml` workspaces, background sessions not rendered, everyday utilities easy to reach | Mar – Apr 2027 | 2 weeks as the owner's main terminal with nothing blocking; a workspace restores in one command |
+| **M5 — Multi-agent workflows** | Agent detection calibrated with real agents, parallel agents with per-agent git worktrees, attention queue and notifications, agent templates, resource budgets and priorities | Apr – May 2027 | Detection calibrated with real agents; daily use with parallel agents launched from a workspace; budgets enforced; attention events reliable |
 | **M6 — Public beta (MVP)** | Installer, docs, public repository | Jun 2027 | MVP success criteria met |
 | **M7 — Native Linux** | Full support on any distribution (X11, Wayland) | After MVP | Agent workflows working on Linux |
 | **M8 — macOS** | Full support on macOS | After M7 | Agent workflows working on macOS |
@@ -70,7 +70,7 @@ and input latency per session. Running them is **optional** and never blocks a m
 - [x] `menel-agent` detection v0 wired into the host: agent states and attention queue
 - [x] `menel-cli`: ls, spawn, attach, dump, send, kill, forget, agents, attention, ack, notify, watch, shutdown
 - [x] Gate: 60-minute soak, 4 synthetic agents (2 Windows + 2 WSL): 28/28 checks, 281 prompts detected and answered, 64 reconnections without gaps, host memory plateau ~200 MB
-- [ ] Calibrate detection with real agents (claude, codex, qwen, opencode) — carried into M4 dogfooding
+- [ ] Calibrate detection with real agents (claude, codex, qwen, opencode) — moved to M5
 
 ## M4 checklist
 
@@ -80,5 +80,19 @@ and input latency per session. Running them is **optional** and never blocks a m
 - [x] Wave 3: workspace from the UI (`menel --workspace`), `menel --selftest`, `make dev-install`, mouse selection and mouse reports; Windows smoke run by the owner
 - [x] Calibration tooling: opt-in agent traces in the host, `MENEL_SESSION_ID` in every session, offline replay scored against marks (`menel-cli agents replay|mark`), [calibration guide](guide/calibration.md)
 - [x] Alpha polish: copy with scrollback, selection auto-scroll, mouse drag/motion reports, sidebar and attention scrolling, `menel.exe` console output, `dev-install` requirements check
-- [ ] Calibrate detection with the owner's traces (templates, prompt hints, windows, CPU as activity) and keep them as regression fixtures
-- [ ] Gate: 2 weeks of daily use with 3–4 agents (owner); a workspace restores in one command; detection calibrated with real agents
+- [x] Daily-driver wave 1: `config.toml` (font, size, default shell, profiles), zoom, sessions with another shell or in a folder, command palette (Ctrl+Shift+P)
+- [x] Daily-driver wave 2: rename sessions (UI, host, `menel-cli rename`), scrollback search (Ctrl+Shift+F), remembered zoom
+- [x] Daily-driver wave 3: clickable links (URLs and OSC 8), clipboard from programs (OSC 52, copy only), visual bell with a mark on background sessions, confirmation before a multi-line paste
+- [x] UI design system (ADR-0009): bundled fonts, tokens, components, vector icons and window icon, UI gallery
+- [x] UI restyle: every screen built from the design system (the approved canvas)
+- [x] Session folder: OSC 7 / OSC 9;9 tracked by the host (protocol 2), shown in the pane header, **New session here**, `menel-cli ls`/`watch`; shell lines in the alpha guide
+- [ ] Terminal usable every day: fix what gets in the way during daily use (rendering, keys, scrollback, copy and paste, resize, sessions), from the owner's notes
+- [ ] Everyday utilities easy to reach from the UI, picked from the owner's daily use
+- [ ] Gate: 2 weeks as the owner's main terminal with nothing blocking; a workspace restores in one command
+
+Agent detection calibration moved to M5 (2026-11-30): M4 makes MENEL a working terminal first.
+Agents still run in it as ordinary programs, and the calibration tooling stays in place.
+
+## M5 checklist
+
+- [ ] Calibrate detection with the owner's traces (templates, prompt hints, windows, CPU as activity) and keep them as regression fixtures ([calibration guide](guide/calibration.md))

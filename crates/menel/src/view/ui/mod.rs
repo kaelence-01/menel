@@ -1,0 +1,233 @@
+//! Components of the MENEL design system (ADR-0009, `docs/product/ui.md`). Screens compose these
+//! instead of drawing raw rectangles and text; every colour and size comes from `super::theme`.
+//!
+//! Conventions: positions and sizes are physical pixels (as `Canvas` uses them) except where a
+//! parameter says logical; text is vertically centred on `cy`; a component returns the rectangle
+//! it covered, so callers can place the next one and register hit regions.
+
+use menel_render::{Icon, Rect, Rgba};
+
+use super::canvas::{Canvas, Style, rect};
+use super::theme::{
+    CYAN, FAILED, NEBULA, NEBULA_2, OBSIDIAN, SILVER, STAR, VOID, WAITING, WORKING, radius, size,
+    space, status_color, status_icon, text,
+};
+use super::vm::Dot;
+
+mod catalogue;
+#[cfg(test)]
+mod tests;
+
+const BADGE_TEXT: f32 = 10.0;
+
+/// Fill of controls drawn only as an outline.
+fn transparent() -> Rgba {
+    VOID.with_alpha(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ButtonKind {
+    /// CYAN fill: the one main action of a card or dialog.
+    Primary,
+    Secondary,
+}
+
+/// A card: OBSIDIAN fill, NEBULA border, `radius::CARD`.
+pub(crate) fn card(c: &mut Canvas<'_>, r: Rect) {
+    c.fill_bordered(r, OBSIDIAN, radius::CARD, NEBULA);
+}
+
+/// A `size::SECTION_H` band at the top of a card: `title` in capitals with `text::SECTION`, and a
+/// NEBULA divider under it. Returns the band; the caller may put an action at its right.
+pub(crate) fn section_heading(c: &mut Canvas<'_>, card: Rect, title: &str) -> Rect {
+    let band = rect(card.x, card.y, card.w, c.px(size::SECTION_H));
+    let pad = c.px(space::L);
+    let cy = band.y + band.h / 2.0;
+    c.text(
+        band.x + pad,
+        cy,
+        &title.to_uppercase(),
+        text::SECTION,
+        Some((band.w - 2.0 * pad).max(0.0)),
+    );
+    let line = c.px(size::BORDER);
+    c.fill(
+        rect(band.x, band.y + band.h - line, band.w, line),
+        NEBULA,
+        0.0,
+    );
+    band
+}
+
+/// The status shape alone (`theme::status_icon`, `theme::status_color`), `size::STATUS_MARK`
+/// wide, centred on `(cx, cy)`. The shell dot is drawn at 5/7 of that.
+pub(crate) fn status_mark(c: &mut Canvas<'_>, cx: f32, cy: f32, dot: Dot) {
+    let full = c.px(size::STATUS_MARK);
+    // The shell dot is a quiet "a shell is running", so it is smaller than an agent's mark.
+    let side = if dot == Dot::Shell {
+        (full * 5.0 / 7.0).round()
+    } else {
+        full
+    };
+    let r = rect(cx - side / 2.0, cy - side / 2.0, side, side);
+    c.icon(r, status_icon(dot), status_color(dot));
+}
+
+/// A status chip from its left edge `x`: NEBULA_2 border, `radius::CONTROL`, `size::CHIP_H` high,
+/// the status mark and `label` in `text::LABEL` at 11 px, both in the status colour, except Shell
+/// and Ended labels in SILVER.
+pub(crate) fn status_chip(c: &mut Canvas<'_>, x: f32, cy: f32, dot: Dot, label: &str) -> Rect {
+    let color = status_color(dot);
+    let label_color = if matches!(dot, Dot::Shell | Dot::Ended) {
+        SILVER
+    } else {
+        color
+    };
+    let st = chip_label_style().color(label_color);
+    let (pad, gap, mark) = (c.px(space::S), c.px(space::XS), c.px(size::STATUS_MARK));
+    let h = c.px(size::CHIP_H);
+    let w = status_chip_width(c, label);
+    let r = rect(x, cy - h / 2.0, w, h);
+    c.fill_bordered(r, transparent(), radius::CONTROL, NEBULA_2);
+    status_mark(c, r.x + pad + mark / 2.0, cy, dot);
+    c.text(r.x + pad + mark + gap, cy, label, st, None);
+    r
+}
+
+/// The width [`status_chip`] takes for `label`, to lay out a row before drawing it.
+pub(crate) fn status_chip_width(c: &mut Canvas<'_>, label: &str) -> f32 {
+    let (pad, gap, mark) = (c.px(space::S), c.px(space::XS), c.px(size::STATUS_MARK));
+    pad + mark + gap + c.width(label, chip_label_style()) + pad
+}
+
+fn chip_label_style() -> Style {
+    Style {
+        size: text::META.size,
+        ..text::LABEL
+    }
+}
+
+/// A button whose right edge is `right` and top is `top`, `size::CONTROL_H` high, label in
+/// `text::LABEL`. Primary: CYAN fill, VOID label. Secondary: NEBULA fill, NEBULA_2 border, STAR
+/// label.
+pub(crate) fn button(
+    c: &mut Canvas<'_>,
+    right: f32,
+    top: f32,
+    label: &str,
+    kind: ButtonKind,
+) -> Rect {
+    let st = text::LABEL;
+    let pad = c.px(space::XL);
+    let h = c.px(size::CONTROL_H);
+    let w = c.width(label, st) + 2.0 * pad;
+    let r = rect(right - w, top, w, h);
+    let label_color = match kind {
+        ButtonKind::Primary => {
+            c.fill(r, CYAN, radius::CONTROL);
+            VOID
+        }
+        ButtonKind::Secondary => {
+            c.fill_bordered(r, NEBULA, radius::CONTROL, NEBULA_2);
+            STAR
+        }
+    };
+    c.text(r.x + pad, top + h / 2.0, label, st.color(label_color), None);
+    r
+}
+
+/// A count pill whose right edge is `right`: `size::BADGE` high, at least as wide, `count` in
+/// `text::DATA` at 10 px, VOID on `fill`.
+pub(crate) fn badge(c: &mut Canvas<'_>, right: f32, cy: f32, count: u32, fill: Rgba) -> Rect {
+    let st = Style {
+        size: BADGE_TEXT,
+        ..text::DATA.color(VOID)
+    };
+    let label = count.to_string();
+    let h = c.px(size::BADGE);
+    let w = (c.width(&label, st) + 2.0 * c.px(space::S)).max(h);
+    let r = rect(right - w, cy - h / 2.0, w, h);
+    c.fill(r, fill, size::BADGE / 2.0);
+    c.text_centred(r.x, r.w, cy, &label, st);
+    r
+}
+
+/// A keyboard shortcut from its left edge `x`: `keys` in `text::DATA` SILVER, NEBULA_2 border,
+/// `radius::CONTROL`.
+pub(crate) fn kbd(c: &mut Canvas<'_>, x: f32, cy: f32, keys: &str) -> Rect {
+    let st = text::DATA.color(SILVER);
+    let pad = c.px(space::S);
+    let h = c.px(size::CHIP_H);
+    let r = rect(x, cy - h / 2.0, c.width(keys, st) + 2.0 * pad, h);
+    c.fill_bordered(r, transparent(), radius::CONTROL, NEBULA_2);
+    c.text(r.x + pad, cy, keys, st, None);
+    r
+}
+
+/// A horizontal bar `size::METER_H` high, vertically centred in `r`: NEBULA track and a fill of
+/// `fraction` (clamped to 0..=1) in WORKING, WAITING from 0.8, FAILED from 1.0 (unclamped value).
+pub(crate) fn meter(c: &mut Canvas<'_>, r: Rect, fraction: f32) {
+    let h = c.px(size::METER_H);
+    let y = r.y + (r.h - h) / 2.0;
+    let radius = size::METER_H / 2.0;
+    c.fill(rect(r.x, y, r.w, h), NEBULA, radius);
+    let value = if fraction.is_finite() { fraction } else { 0.0 };
+    let w = r.w * value.clamp(0.0, 1.0);
+    if w <= 0.0 {
+        return;
+    }
+    let color = if value >= 1.0 {
+        FAILED
+    } else if value >= 0.8 {
+        WAITING
+    } else {
+        WORKING
+    };
+    c.fill(rect(r.x, y, w, h), color, radius);
+}
+
+/// The newest samples (oldest first) as thin bars along the bottom of `r`, scaled to the largest
+/// sample; one bar per physical column pair at most, the newest at the right. Nothing for an
+/// empty slice or all zeros.
+pub(crate) fn sparkline(c: &mut Canvas<'_>, r: Rect, samples: &[f32], color: Rgba) {
+    let max = samples.iter().copied().fold(0.0_f32, f32::max);
+    let fit = (r.w / 2.0).floor() as usize;
+    if samples.is_empty() || max <= 0.0 || fit == 0 {
+        return;
+    }
+    let shown = &samples[samples.len().saturating_sub(fit)..];
+    let n = shown.len() as f32;
+    let pitch = (r.w / n).min(c.px(space::XS));
+    let bar_w = (pitch - c.px(size::BORDER)).max(1.0);
+    for (i, v) in shown.iter().enumerate() {
+        if v.is_nan() || *v <= 0.0 {
+            continue;
+        }
+        let h = (r.h * v / max).max(1.0);
+        let x = r.x + r.w - (n - i as f32) * pitch;
+        c.fill(rect(x, r.y + r.h - h, bar_w, h), color, 0.0);
+    }
+}
+
+/// A list row background: NEBULA with a CYAN `size::ROW_EDGE` left edge when `selected`, nothing
+/// otherwise. `radius::CONTROL`.
+pub(crate) fn list_row(c: &mut Canvas<'_>, r: Rect, selected: bool) {
+    if !selected {
+        return;
+    }
+    c.fill(r, NEBULA, radius::CONTROL);
+    c.fill(rect(r.x, r.y, c.px(size::ROW_EDGE), r.h), CYAN, 0.0);
+}
+
+/// The brand lockup from its left edge `x`: the symbol (`size::SYMBOL`, CYAN) and `MENEL` in
+/// `text::BRAND`, `space::M` apart.
+pub(crate) fn lockup(c: &mut Canvas<'_>, x: f32, cy: f32) -> Rect {
+    let sym = c.px(size::SYMBOL);
+    let gap = c.px(space::M);
+    let top = cy - sym / 2.0;
+    c.icon(rect(x, top, sym, sym), Icon::Symbol, CYAN);
+    let w = c.text(x + sym + gap, cy, "MENEL", text::BRAND, None);
+    rect(x, top, sym + gap + w, sym)
+}
+
+pub(crate) use catalogue::catalogue;

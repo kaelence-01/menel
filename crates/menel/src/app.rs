@@ -24,10 +24,13 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
+use crate::config::{self, Config, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::input::{self, Key, Mods, MouseBtn, MouseEvent};
 use crate::keys::{self, KillConfirm, Shortcut};
+use crate::links;
+use crate::palette::{self, Action, Outcome, Palette};
 use crate::selection::{self, ClickTracker};
 use crate::state::State;
 use crate::view;
@@ -37,8 +40,6 @@ use crate::workspace;
 /// Client name announced to the host. It does not start with `tty:`: the host answers terminal
 /// queries on behalf of this UI.
 const CLIENT_NAME: &str = "ui:menel";
-/// Terminal font size in logical pixels.
-const TERM_FONT_LOGICAL: f32 = 14.0;
 /// How long the connector waits for the host to start.
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(8);
 /// Pause before reconnecting.
@@ -66,7 +67,8 @@ pub fn run(host: String, workspace: Option<PathBuf>) -> ExitCode {
         }
     };
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = App::new(host, workspace, event_loop.create_proxy());
+    let loaded = config::load(std::env::consts::OS);
+    let mut app = App::new(host, workspace, event_loop.create_proxy(), loaded);
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("menel: event loop error: {e}");
         return ExitCode::FAILURE;
@@ -130,6 +132,9 @@ enum Held {
     Report(SessionId, MouseBtn),
 }
 
+/// Minimum time between samples of MENEL's own CPU and memory.
+const OVERHEAD_EVERY: Duration = Duration::from_secs(2);
+
 struct App {
     host: String,
     /// `--workspace` still to start (taken once, with the first session list).
@@ -138,6 +143,9 @@ struct App {
     held: Option<Held>,
     /// Last cell reported to a program as pointer motion, to report only changes.
     last_motion: Option<(SessionId, (u16, u16))>,
+    /// Cell of the last link lookup while Ctrl is held, so a still pointer costs nothing.
+    hover_probe: Option<(SessionId, (u16, u16))>,
+    pointer_cursor: bool,
     /// Fraction of a wheel notch not reported yet.
     wheel_accum: f32,
     proxy: EventLoopProxy<UserEvent>,
@@ -152,6 +160,12 @@ struct App {
     clipboard: Option<arboard::Clipboard>,
     kill: KillConfirm,
     cfg: ViewConfig,
+    config: Config,
+    /// Current terminal font size in logical px: the config's, moved by zoom.
+    font_px: f32,
+    palette: Option<Palette>,
+    /// When MENEL's own processes were last sampled.
+    last_overhead: Option<Instant>,
     /// Surface size in physical pixels.
     size: (u32, u32),
     /// Startup or fatal render failure: exit with an error code.
@@ -159,18 +173,31 @@ struct App {
 }
 
 impl App {
-    fn new(host: String, workspace: Option<PathBuf>, proxy: EventLoopProxy<UserEvent>) -> Self {
+    fn new(
+        host: String,
+        workspace: Option<PathBuf>,
+        proxy: EventLoopProxy<UserEvent>,
+        (config, _path, messages): (Config, Option<PathBuf>, Vec<String>),
+    ) -> Self {
+        let zoom = config::load_zoom(std::env::consts::OS).unwrap_or(config.font_size);
+        let mut state = State::new();
+        state.set_home(user_home());
+        if !messages.is_empty() {
+            state.set_banner(messages.join("; "), Instant::now());
+        }
         Self {
             host,
             workspace,
             clicks: ClickTracker::default(),
             held: None,
             last_motion: None,
+            hover_probe: None,
+            pointer_cursor: false,
             wheel_accum: 0.0,
             proxy,
             window: None,
             renderer: None,
-            state: State::new(),
+            state,
             client: None,
             retry_tx: None,
             hits: Vec::new(),
@@ -180,9 +207,13 @@ impl App {
             kill: KillConfirm::default(),
             cfg: ViewConfig {
                 scale: 1.0,
-                term_font_px: TERM_FONT_LOGICAL,
+                term_font_px: zoom,
                 cell: (8.0, 16.0),
             },
+            font_px: zoom,
+            config,
+            palette: None,
+            last_overhead: None,
             size: (1, 1),
             failed: false,
         }
@@ -215,7 +246,7 @@ impl App {
             return;
         };
         let scale = window.scale_factor() as f32;
-        let font = TERM_FONT_LOGICAL * scale;
+        let font = self.font_px * scale;
         let cell = renderer.cell_size(font);
         self.cfg = ViewConfig {
             scale,
@@ -288,7 +319,38 @@ impl App {
         if got_list {
             out.extend(self.start_workspace());
         }
+        for (id, text) in self.state.take_clipboard() {
+            let from = self.state.sessions.get(&id).map(|s| s.info.name.clone());
+            self.copy_text(text, Some(from.unwrap_or_default()));
+        }
+        self.sample_overhead();
         self.after_change(out);
+    }
+
+    /// Samples this process and the host at most every [`OVERHEAD_EVERY`]. A failed sample
+    /// (process gone, unsupported platform) keeps the previous value.
+    fn sample_overhead(&mut self) {
+        let now = Instant::now();
+        let Some(host_pid) = self.state.host_pid() else {
+            return;
+        };
+        if self
+            .last_overhead
+            .is_some_and(|t| now.saturating_duration_since(t) < OVERHEAD_EVERY)
+        {
+            return;
+        }
+        self.last_overhead = Some(now);
+        if let (Ok(ui), Ok(host)) = (
+            menel_proc::sample(std::process::id()),
+            menel_proc::sample(host_pid),
+        ) {
+            self.state.set_overhead(
+                ui.cpu_ms.saturating_add(host.cpu_ms),
+                ui.rss_bytes.saturating_add(host.rss_bytes),
+                now,
+            );
+        }
     }
 
     /// Loads `--workspace` (once) and returns the `Spawn` of its sessions that are not running.
@@ -348,11 +410,12 @@ impl App {
         self.clipboard.as_mut()
     }
 
-    fn copy_text(&mut self, text: String) {
+    /// `from` names the session when a program set the clipboard (OSC 52).
+    fn copy_text(&mut self, text: String, from: Option<String>) {
         let lines = text.lines().count();
         if let Some(cb) = self.clipboard() {
             match cb.set_text(text) {
-                Ok(()) => self.banner(format!("Copied {lines} lines")),
+                Ok(()) => self.banner(copied_banner(lines, from.as_deref())),
                 Err(e) => self.banner(format!("copy failed: {e}")),
             }
         }
@@ -364,7 +427,17 @@ impl App {
         match text {
             Some(Ok(t)) if !t.is_empty() => {
                 let modes = self.state.focused_modes().unwrap_or_default();
-                self.send_input(input::encode_paste(&t, modes));
+                let lines = input::paste_needs_confirm(&t, modes);
+                if let (true, Some(n)) = (self.config.warn_multiline_paste, lines) {
+                    self.state.close_search();
+                    self.palette = Some(Palette::confirm_paste(t, n));
+                    self.held = None;
+                    self.last_motion = None;
+                    self.update_hover();
+                    self.redraw();
+                } else {
+                    self.send_input(input::encode_paste(&t, modes));
+                }
             }
             Some(Err(e)) => {
                 self.banner(format!("paste failed: {e}"));
@@ -377,6 +450,18 @@ impl App {
     fn run_shortcut(&mut self, sc: Shortcut) {
         match sc {
             Shortcut::NewSession => self.spawn_session(),
+            Shortcut::ZoomIn => self.set_font_px(self.font_px + 1.0),
+            Shortcut::ZoomOut => self.set_font_px(self.font_px - 1.0),
+            Shortcut::ZoomReset => self.set_font_px(self.config.font_size),
+            Shortcut::Palette => self.toggle_palette(),
+            Shortcut::Find => {
+                let was_open = self.state.search_open();
+                if !self.state.toggle_search() && !was_open {
+                    self.banner("No session to search".into());
+                }
+                self.redraw();
+            }
+            Shortcut::Rename => self.start_rename(),
             Shortcut::KillFocused => {
                 if let Some(id) = self.state.focused {
                     let name = self.state.focused_name().unwrap_or_default();
@@ -416,7 +501,7 @@ impl App {
                     .selected_text()
                     .or_else(|| self.state.focused_text())
                 {
-                    self.copy_text(text);
+                    self.copy_text(text, None);
                 }
             }
             Shortcut::Paste => self.paste(),
@@ -438,15 +523,180 @@ impl App {
         }
     }
 
+    fn start_rename(&mut self) {
+        match self.state.focused_name() {
+            None => self.banner("No session to rename".into()),
+            Some(name) if name.contains('/') => {
+                self.banner("Workspace sessions keep the name from menel.toml".into());
+            }
+            Some(name) => {
+                self.state.close_search();
+                self.palette = Some(Palette::rename(&name));
+                self.held = None;
+                self.last_motion = None;
+                self.update_hover();
+            }
+        }
+        self.redraw();
+    }
+
+    /// Remembers the zoom for the next start; the file is removed when it equals the config.
+    fn save_zoom(&self) {
+        let zoom = (self.font_px != self.config.font_size).then_some(self.font_px);
+        if let Err(e) = config::save_zoom(std::env::consts::OS, zoom) {
+            eprintln!("menel: cannot save the zoom: {e}");
+        }
+    }
+
+    fn set_font_px(&mut self, px: f32) {
+        let px = px.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        if px == self.font_px {
+            return;
+        }
+        self.font_px = px;
+        self.relayout();
+        self.banner(format!("Font size {px} px"));
+        self.redraw();
+    }
+
+    fn default_shell(&self) -> String {
+        self.config.shell.clone().unwrap_or_else(|| {
+            let env_shell = std::env::var("SHELL").ok();
+            menel_workspace::default_shell_for(std::env::consts::OS, env_shell.as_deref())
+        })
+    }
+
     fn spawn_session(&mut self) {
-        let shell = std::env::var("SHELL").ok();
-        let home = std::env::var("USERPROFILE")
-            .or_else(|_| std::env::var("HOME"))
-            .ok();
+        let shell = self.default_shell();
+        self.spawn(&shell, None, None);
+    }
+
+    fn spawn(&mut self, shell: &str, cwd: Option<&str>, name: Option<&str>) {
+        let home = user_home();
         let spec =
             self.state
-                .new_session_spec(std::env::consts::OS, shell.as_deref(), home.as_deref());
+                .new_session_spec(std::env::consts::OS, shell, cwd, name, home.as_deref());
         self.send(vec![ClientMsg::Spawn(spec)]);
+    }
+
+    // ----- command palette -------------------------------------------------------------------
+
+    fn toggle_palette(&mut self) {
+        if self.palette.take().is_none() {
+            let env_shell = std::env::var("SHELL").ok();
+            let here = self.state.here(
+                &self.default_shell(),
+                env_shell.as_deref(),
+                std::env::consts::OS,
+            );
+            let entries = palette::entries(
+                &self.default_shell(),
+                &self.config.profiles,
+                std::env::consts::OS,
+                here,
+            );
+            self.palette = Some(Palette::new(entries));
+            self.held = None;
+            self.last_motion = None;
+            self.update_hover();
+        }
+        self.redraw();
+    }
+
+    fn palette_outcome(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Stay => {}
+            Outcome::Close => self.palette = None,
+            Outcome::Run(action) => {
+                self.palette = None;
+                self.run_action(action);
+            }
+        }
+        self.redraw();
+    }
+
+    fn run_action(&mut self, action: Action) {
+        match action {
+            Action::Shortcut(sc) => self.run_shortcut(sc),
+            Action::NewSession { shell, cwd, name } => {
+                self.spawn(&shell, cwd.as_deref(), name.as_deref());
+            }
+            Action::ReloadConfig => self.reload_config(),
+            Action::Rename { name } => match self.state.rename_focused(&name) {
+                Ok(Some(msg)) => self.send(vec![msg]),
+                Ok(None) => {}
+                Err(e) => self.banner(e),
+            },
+            Action::Paste { text } => {
+                let modes = self.state.focused_modes().unwrap_or_default();
+                self.send_input(input::encode_paste(&text, modes));
+            }
+        }
+    }
+
+    fn palette_key(&mut self, key: Key) {
+        if keys::shortcut(&key, self.mods) == Some(Shortcut::Paste) {
+            let text = self.clipboard().and_then(|cb| cb.get_text().ok());
+            if let (Some(t), Some(p)) = (text, self.palette.as_mut()) {
+                p.insert_text(&t);
+            }
+            self.redraw();
+            return;
+        }
+        let mods = self.mods;
+        let Some(outcome) = self.palette.as_mut().map(|p| p.key(&key, mods)) else {
+            return;
+        };
+        self.palette_outcome(outcome);
+    }
+
+    fn palette_click(&mut self) {
+        let (x, y) = self.cursor;
+        let hit = self
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.rect.contains(x, y))
+            .map(|h| h.hit);
+        let outcome = match (hit, self.palette.as_mut()) {
+            (Some(Hit::PaletteItem(i)), Some(p)) => p.click(i),
+            (Some(Hit::PaletteDismiss), _) => Outcome::Close,
+            _ => return,
+        };
+        self.palette_outcome(outcome);
+    }
+
+    /// Applies `font_family` to the renderer; the warning when the font is not installed.
+    fn apply_font_family(&mut self) -> Option<String> {
+        let family = self.config.font_family.clone();
+        let renderer = self.renderer.as_mut()?;
+        if renderer.set_mono_family(family.as_deref()) {
+            None
+        } else {
+            Some(format!(
+                "font `{}` is not installed, using the default",
+                family.unwrap_or_default()
+            ))
+        }
+    }
+
+    fn reload_config(&mut self) {
+        let (config, path, mut messages) = config::load(std::env::consts::OS);
+        self.config = config;
+        self.font_px = self.config.font_size;
+        messages.extend(self.apply_font_family());
+        self.relayout();
+        let text = if messages.is_empty() {
+            match &path {
+                Some(p) if p.exists() => format!("Config reloaded from {}", p.display()),
+                Some(p) => format!("No config file at {}, using defaults", p.display()),
+                None => "No config location (set MENEL_CONFIG)".to_owned(),
+            }
+        } else {
+            messages.join("; ")
+        };
+        self.banner(text);
+        self.redraw();
     }
 
     fn click(&mut self) {
@@ -483,6 +733,13 @@ impl App {
                 let msg = self.state.ack(id);
                 self.send(vec![msg]);
             }
+            Hit::OpenPalette => {
+                if self.palette.is_none() {
+                    self.toggle_palette();
+                }
+            }
+            // Handled by `palette_click` before a click gets here.
+            Hit::PaletteItem(_) | Hit::PaletteDismiss => {}
         }
     }
 
@@ -515,6 +772,12 @@ impl App {
     }
 
     fn mouse_button(&mut self, st: ElementState, button: MouseButton) {
+        if self.palette.is_some() {
+            if st == ElementState::Pressed && button == MouseButton::Left {
+                self.palette_click();
+            }
+            return;
+        }
         let btn = match button {
             MouseButton::Left => MouseBtn::Left,
             MouseButton::Right => MouseBtn::Right,
@@ -568,6 +831,12 @@ impl App {
         if self.state.focus(id) {
             self.after_change(Vec::new());
         }
+        if opens_link(btn, self.mods)
+            && let Some(link) = self.state.link_at(id, col, row)
+        {
+            self.open_link(&link.uri);
+            return;
+        }
         // Shift always selects, whatever the program asked for.
         if modes.mouse_reporting && !self.mods.shift {
             if let Some(bytes) =
@@ -588,7 +857,7 @@ impl App {
             MouseBtn::Right => {
                 if self.state.selection.is_some() {
                     if let Some(text) = self.state.selected_text() {
-                        self.copy_text(text);
+                        self.copy_text(text, None);
                     }
                     self.state.clear_selection();
                     self.redraw();
@@ -600,7 +869,61 @@ impl App {
         }
     }
 
+    fn open_link(&mut self, uri: &str) {
+        let text = if !links::openable(uri) {
+            "MENEL only opens http and https links".to_owned()
+        } else {
+            match menel_proc::open_url(uri) {
+                Ok(()) => format!("Opening {uri}"),
+                Err(e) => format!("cannot open the link: {e}"),
+            }
+        };
+        self.banner(text);
+        self.redraw();
+    }
+
+    /// Highlights the link under the pointer while Ctrl is held (Shift means "select").
+    fn update_hover(&mut self) {
+        let eligible =
+            self.mods.ctrl && !self.mods.shift && self.palette.is_none() && self.held.is_none();
+        let target = if eligible { self.pane_at() } else { None }.map(|(id, _, cell)| (id, cell));
+        // The state drops the link on output or scroll; look again then, even in the same cell.
+        if target == self.hover_probe && self.state.has_hover_link() == self.pointer_cursor {
+            return;
+        }
+        self.hover_probe = target;
+        let link =
+            target.and_then(|(id, (col, row))| self.state.link_at(id, col, row).map(|l| (id, l)));
+        self.apply_hover(link);
+    }
+
+    fn clear_hover(&mut self) {
+        self.hover_probe = None;
+        self.apply_hover(None);
+    }
+
+    fn apply_hover(&mut self, link: Option<(SessionId, menel_core::Link)>) {
+        let hovered = link.is_some();
+        if self.state.set_hover_link(link) {
+            self.redraw();
+        }
+        if hovered != self.pointer_cursor {
+            self.pointer_cursor = hovered;
+            if let Some(w) = &self.window {
+                w.set_cursor(if hovered {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Default
+                });
+            }
+        }
+    }
+
     fn pointer_moved(&mut self) {
+        if self.palette.is_some() {
+            return;
+        }
+        self.update_hover();
         match self.held {
             Some(Held::Select) => self.drag_selection(),
             Some(Held::Report(session, btn)) => self.report_motion(session, Some(btn)),
@@ -704,6 +1027,16 @@ impl App {
     }
 
     fn wheel(&mut self, delta: MouseScrollDelta) {
+        if self.mods.ctrl && !self.mods.shift {
+            let n = self.wheel_notches(delta);
+            if n != 0 {
+                self.set_font_px(self.font_px + n as f32);
+            }
+            return;
+        }
+        if self.palette.is_some() {
+            return;
+        }
         let Some((id, rect, (col, row))) = self.pane_at() else {
             self.wheel_panel(delta);
             return;
@@ -752,13 +1085,14 @@ impl App {
 
     fn draw(&mut self) {
         let now = Instant::now();
-        let vm = self.state.view_model(now);
+        let mut vm = self.state.view_model(now);
+        vm.palette = self.palette.as_ref().map(Palette::view);
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
-        let (frame, hits) = view::build(&vm, w, h, &self.cfg, &mut |t, s, r, b| {
-            renderer.measure(t, s, r, b)
+        let (frame, hits) = view::build(&vm, w, h, &self.cfg, &mut |t, s, r, wt, tr| {
+            renderer.measure(t, s, r, wt, tr)
         });
         self.hits = hits;
         if let Err(e) = renderer.render(&frame) {
@@ -819,6 +1153,22 @@ fn map_key(event: &winit::event::KeyEvent, mods: Mods) -> Option<Key> {
     })
 }
 
+fn opens_link(btn: MouseBtn, mods: Mods) -> bool {
+    btn == MouseBtn::Left && mods.ctrl && !mods.shift
+}
+
+/// `from` is the session whose program set the clipboard; the Ctrl+Shift+C text stays as is.
+fn copied_banner(lines: usize, from: Option<&str>) -> String {
+    match from {
+        None => format!("Copied {lines} lines"),
+        Some(name) => {
+            let n = lines.max(1);
+            let noun = if n == 1 { "line" } else { "lines" };
+            format!("Copied {n} {noun} from {name}")
+        }
+    }
+}
+
 fn mods_from(m: ModifiersState) -> Mods {
     Mods {
         ctrl: m.control_key(),
@@ -832,10 +1182,14 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title("MENEL")
             .with_inner_size(LogicalSize::new(1440.0, 900.0))
             .with_min_inner_size(LogicalSize::new(900.0, 560.0));
+        match winit::window::Icon::from_rgba(menel_render::icons::app_icon(64), 64, 64) {
+            Ok(icon) => attrs = attrs.with_window_icon(Some(icon)),
+            Err(e) => eprintln!("menel: cannot build the window icon: {e}"),
+        }
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -859,6 +1213,13 @@ impl ApplicationHandler<UserEvent> for App {
         self.size = (size.width.max(1), size.height.max(1));
         self.window = Some(window);
         self.renderer = Some(renderer);
+        if let Some(warning) = self.apply_font_family() {
+            let text = match &self.state.banner {
+                Some((prev, _)) => format!("{prev}; {warning}"),
+                None => warning,
+            };
+            self.banner(text);
+        }
         self.relayout();
 
         let (tx, rx) = channel();
@@ -892,10 +1253,16 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.save_zoom();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         event_loop.set_control_flow(if self.state.needs_tick(now) {
-            ControlFlow::WaitUntil(now + Duration::from_secs(1))
+            let tick = now + Duration::from_secs(1);
+            let wake = self.state.flash_deadline(now).map_or(tick, |d| d.min(tick));
+            ControlFlow::WaitUntil(wake)
         } else {
             ControlFlow::Wait
         });
@@ -925,7 +1292,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
             }
             WindowEvent::RedrawRequested => self.draw(),
-            WindowEvent::ModifiersChanged(m) => self.mods = mods_from(m.state()),
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = mods_from(m.state());
+                self.update_hover();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
                     return;
@@ -933,11 +1303,35 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some(key) = map_key(&event, self.mods) else {
                     return;
                 };
-                if let Some(sc) = keys::shortcut(&key, self.mods) {
+                if self.palette.is_some() {
+                    self.palette_key(key);
+                } else if self.state.search_open() {
+                    match keys::shortcut(&key, self.mods) {
+                        Some(Shortcut::Paste) => {
+                            let text = self.clipboard().and_then(|cb| cb.get_text().ok());
+                            if let Some(t) = text {
+                                self.state.search_insert(&t);
+                            }
+                        }
+                        Some(sc) => self.run_shortcut(sc),
+                        None => self.state.search_key(&key, self.mods),
+                    }
+                    self.redraw();
+                } else if let Some(sc) = keys::shortcut(&key, self.mods) {
                     self.run_shortcut(sc);
                 } else {
                     self.type_key(key);
                 }
+            }
+            WindowEvent::Ime(Ime::Commit(s)) if self.palette.is_some() => {
+                if let Some(p) = self.palette.as_mut() {
+                    p.insert_text(&s);
+                }
+                self.redraw();
+            }
+            WindowEvent::Ime(Ime::Commit(s)) if self.state.search_open() => {
+                self.state.search_insert(&s);
+                self.redraw();
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
                 let modes = self.state.focused_modes().unwrap_or_default();
@@ -946,6 +1340,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.clear_hover();
+                }
                 if self
                     .state
                     .focused_modes()
@@ -962,10 +1359,48 @@ impl ApplicationHandler<UserEvent> for App {
                 self.cursor = (position.x as f32, position.y as f32);
                 self.pointer_moved();
             }
-            WindowEvent::CursorLeft { .. } => self.last_motion = None,
+            WindowEvent::CursorLeft { .. } => {
+                self.last_motion = None;
+                self.clear_hover();
+            }
             WindowEvent::MouseInput { state, button, .. } => self.mouse_button(state, button),
             WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             _ => {}
         }
+    }
+}
+
+fn user_home() -> Option<String> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mods(ctrl: bool, shift: bool) -> Mods {
+        Mods {
+            ctrl,
+            shift,
+            ..Mods::default()
+        }
+    }
+
+    #[test]
+    fn ctrl_left_click_opens_links() {
+        assert!(opens_link(MouseBtn::Left, mods(true, false)));
+        assert!(!opens_link(MouseBtn::Left, mods(false, false)));
+        assert!(!opens_link(MouseBtn::Left, mods(true, true)));
+        assert!(!opens_link(MouseBtn::Right, mods(true, false)));
+    }
+
+    #[test]
+    fn copy_banners() {
+        assert_eq!(copied_banner(3, None), "Copied 3 lines");
+        assert_eq!(copied_banner(1, Some("a")), "Copied 1 line from a");
+        assert_eq!(copied_banner(0, Some("a")), "Copied 1 line from a");
+        assert_eq!(copied_banner(4, Some("a")), "Copied 4 lines from a");
     }
 }
