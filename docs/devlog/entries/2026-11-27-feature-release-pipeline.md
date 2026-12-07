@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # Tagged releases: ADR-0008 and the release workflow

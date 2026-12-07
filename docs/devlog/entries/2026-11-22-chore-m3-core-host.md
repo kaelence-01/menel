@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos Jacome
 agents: claude:orchestrator, claude:sonnet (m3-a-ipc, m3-b-platform, m3-c-core, m3-d1-host, m3-d2-guest, m3-e-agent, m3-f1-host-agents, m3-f2-cli, m3-g-soak), opencode:deepseek-v4.1-flash-free (runners)
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # M3: headless core, persistent session host, agent detection and menel-cli

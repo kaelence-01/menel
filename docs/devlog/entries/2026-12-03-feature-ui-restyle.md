@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: "claude:orchestrator, claude:implementer-E1, claude:implementer-E2, claude:implementer-E3, claude:implementer-E4"
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # UI restyle: every screen on the design system

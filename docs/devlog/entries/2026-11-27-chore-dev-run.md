@@ -5,7 +5,7 @@ type: chore
 author: Marcos Ramos
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # One-command dev install and run

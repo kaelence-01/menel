@@ -30,4 +30,5 @@ Types (same prefixes as commits): `feat`, `fix`, `chore`, `docs`, `refactor`, `p
 <!-- releases:start -->
 | Version | Date | Type | Entries |
 |---|---|---|---|
+| [v0.1.0](releases/v0.1.0.md) | 2026-12-06 | minor | 25 |
 <!-- releases:end -->

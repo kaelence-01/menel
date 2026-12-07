@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: "claude:orchestrator, claude:implementer-A, claude:implementer-B, claude:implementer-C, claude:implementer-D, claude:implementer-E"
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # Rename sessions, scrollback search and remembered zoom

@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude:orchestrator, claude:sonnet (t1-replay, t2-host-trace, t3-cli)
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # M4: detection calibration tooling (traces, replay, marks)

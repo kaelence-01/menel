@@ -5,7 +5,7 @@ type: docs
 author: Marcos Ramos
 agents: "claude:orchestrator"
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # M4 is a working terminal, calibration moves to M5, and comments only when needed

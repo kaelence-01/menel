@@ -5,7 +5,7 @@ type: docs
 author: Marcos Ramos Jacome
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # M1 measurement plan and Apache-2.0 license

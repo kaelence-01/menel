@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos Jacome
 agents: claude:orchestrator, claude-sonnet:T1, claude-sonnet:T2, claude-sonnet:T3, claude-sonnet:T4
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # In-app updates: version mark, update dialog and menel-cli update (ADR-0010)

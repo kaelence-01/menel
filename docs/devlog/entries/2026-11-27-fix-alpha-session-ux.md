@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude:orchestrator, claude:sonnet (session-ux)
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # Session UX: the pane says what happened, and a finished session can be removed

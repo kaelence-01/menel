@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos Jacome
 agents: claude:orchestrator, claude:sonnet (t1-fixtures, t2-sampler, t3-suite-c), opencode:deepseek-v4.1-flash-free (runner)
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # M1 wave 1: benchmark fixtures, process sampler and Suite C

@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos Jacome
 agents: claude:orchestrator, claude:sonnet (m2-t1-conpty, m2-t2-guest, m2-t3-adr0005), opencode:deepseek-v4.1-flash-free (runner)
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # M2 wave 1: ConPTY and menel-guest spikes, ADR-0002, ADR-0005 v1

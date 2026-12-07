@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: "claude:orchestrator, claude:implementer-A, claude:implementer-B, claude:implementer-C, claude:implementer-D, claude:implementer-E, claude:implementer-F"
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # Daily-driver terminal: config file, zoom, shell choice and command palette
