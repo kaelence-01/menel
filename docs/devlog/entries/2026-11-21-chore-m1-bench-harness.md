@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos Jacome
 agents: claude:orchestrator, claude:sonnet (t4-latency, t5-harness, t6-inventory), opencode:deepseek-v4.1-flash-free (runner)
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # M1 wave 2: latency probe, scenario harness and inventory

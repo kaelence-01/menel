@@ -185,6 +185,42 @@ pub struct ViewModel {
     pub palette: Option<PaletteView>,
     /// The scrollback search bar, drawn at the top right of its session's pane.
     pub search: Option<SearchView>,
+    /// The version mark in the header and the update dialog.
+    pub update: UpdateView,
+}
+
+/// The version mark next to the wordmark and the update dialog (ADR-0010). The app fills it in.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UpdateView {
+    /// This build's version without "v", e.g. "0.1.0". Empty: no mark is drawn.
+    pub current: String,
+    pub state: UpdateState,
+    /// The dialog is open. Only drawn in `Available` and `Failed`.
+    pub dialog: bool,
+}
+
+/// Where the update flow is. Versions are written without "v".
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Available {
+        version: String,
+        /// Installing ends the running sessions because the session host changes too.
+        restarts_host: bool,
+    },
+    /// `fraction` in 0.0..=1.0.
+    Downloading {
+        version: String,
+        fraction: f32,
+    },
+    Installing {
+        version: String,
+    },
+    Failed {
+        version: String,
+        message: String,
+    },
 }
 
 /// The scrollback search bar. The app paints the matches into the pane's grid; the bar only
@@ -242,6 +278,14 @@ pub enum Hit {
     OpenPalette,
     /// A click outside the palette box: close the palette.
     PaletteDismiss,
+    /// Click on the version mark: open the update dialog.
+    UpdateOpen,
+    /// The dialog's Update or Retry button.
+    UpdateConfirm,
+    /// The dialog's Later or Close button, or a click outside its card.
+    UpdateLater,
+    /// The dialog's link to the release notes.
+    UpdateNotes,
 }
 
 /// A clickable area of the last frame.

@@ -13,7 +13,7 @@ use menel_render::{GridSnapshot, OffscreenRenderer, RenderError, icons};
 
 use crate::view::vm::{
     AttentionRow, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaletteItem, PaletteView, PaneView,
-    ResourceRow, SessionRow, ViewConfig, ViewModel,
+    ResourceRow, SessionRow, UpdateState, UpdateView, ViewConfig, ViewModel,
 };
 use crate::view::{self, pane_rects};
 
@@ -36,6 +36,7 @@ enum SceneKind {
     FocusPalette,
     Empty,
     Catalogue,
+    Update,
 }
 
 /// Renders every scene into `dir` and returns the exit code.
@@ -59,6 +60,7 @@ fn render_all(dir: &Path) -> Result<(), String> {
         ("window-empty.png", 1.0, SceneKind::Empty),
         ("catalogue.png", 1.0, SceneKind::Catalogue),
         ("window-grid@1.5.png", 1.5, SceneKind::Grid),
+        ("window-update.png", 1.0, SceneKind::Update),
     ] {
         let height = if kind == SceneKind::Catalogue {
             CATALOGUE_HEIGHT
@@ -81,6 +83,7 @@ fn render_all(dir: &Path) -> Result<(), String> {
             SceneKind::Grid => Some(grid_scene(&cfg, w, h, &theme)),
             SceneKind::FocusPalette => Some(focus_palette_scene(&cfg, w, h, &theme)),
             SceneKind::Empty => Some(empty_scene()),
+            SceneKind::Update => Some(update_scene(&cfg, w, h, &theme)),
             SceneKind::Catalogue => None,
         };
         let mut measure = |t: &str, s, role, wt, tr| r.measure(t, s, role, wt, tr);
@@ -254,6 +257,10 @@ fn base_vm() -> ViewModel {
         attention_scroll: 0,
         palette: None,
         search: None,
+        update: UpdateView {
+            current: "0.1.0".into(),
+            ..Default::default()
+        },
     }
 }
 
@@ -380,6 +387,20 @@ fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewM
     }
 }
 
+fn update_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
+    ViewModel {
+        update: UpdateView {
+            current: "0.1.0".into(),
+            state: UpdateState::Available {
+                version: "0.2.0".into(),
+                restarts_host: false,
+            },
+            dialog: true,
+        },
+        ..grid_scene(cfg, width, height, theme)
+    }
+}
+
 fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
     let mut sessions = sessions();
     sessions[0].visible = true;
@@ -431,6 +452,14 @@ mod tests {
             term_font_px: FONT_PX * scale,
             cell: (8.0 * scale, 17.0 * scale),
         }
+    }
+
+    #[test]
+    fn update_scene_has_an_open_dialog() {
+        let vm = update_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
+        assert!(vm.update.dialog);
+        assert!(matches!(vm.update.state, UpdateState::Available { .. }));
+        assert_eq!(vm.panes.len(), 4);
     }
 
     #[test]

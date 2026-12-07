@@ -20,6 +20,9 @@
 //!
 //! [paste]
 //! warn_multiline = true      # ask before pasting several lines without bracketed paste
+//!
+//! [updates]
+//! check = true               # look for new MENEL releases (ADR-0010)
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -45,6 +48,9 @@ pub struct Config {
     /// `[paste] warn_multiline`: ask before pasting several lines into a program without
     /// bracketed paste, where each line break runs a command.
     pub warn_multiline_paste: bool,
+    /// `[updates] check`: look for new releases in the background. The manual check from the
+    /// palette works either way.
+    pub check_updates: bool,
 }
 
 impl Default for Config {
@@ -55,6 +61,7 @@ impl Default for Config {
             shell: None,
             profiles: Vec::new(),
             warn_multiline_paste: true,
+            check_updates: true,
         }
     }
 }
@@ -239,7 +246,7 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
     let mut config = Config::default();
     warn_unknown(
         &root,
-        &["font", "shell", "profile", "paste"],
+        &["font", "shell", "profile", "paste", "updates"],
         "",
         &mut warnings,
     );
@@ -264,6 +271,14 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
             Some(_) => warnings.push(msg(
                 "paste.warn_multiline must be true or false, using true",
             )),
+        }
+    }
+    if let Some(updates) = sub_table(&root, "updates")? {
+        warn_unknown(updates, &["check"], "updates", &mut warnings);
+        match updates.get("check") {
+            None => {}
+            Some(toml::Value::Boolean(b)) => config.check_updates = *b,
+            Some(_) => warnings.push(msg("updates.check must be true or false, using true")),
         }
     }
     Ok((config, warnings))
@@ -594,6 +609,36 @@ cwd = "~/kaelence/menel"
         let (c, w) = parse("[paste]\nconfirm = true\n").unwrap();
         assert!(c.warn_multiline_paste);
         assert_eq!(w, vec!["config.toml: unknown key `paste.confirm`"]);
+    }
+
+    #[test]
+    fn update_check_defaults_to_true() {
+        assert!(parse("").unwrap().0.check_updates);
+        assert!(parse("[updates]\n").unwrap().0.check_updates);
+    }
+
+    #[test]
+    fn update_check_false_is_parsed() {
+        let (c, w) = parse("[updates]\ncheck = false\n").unwrap();
+        assert!(!c.check_updates);
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn update_check_wrong_type_warns_and_keeps_true() {
+        let (c, w) = parse("[updates]\ncheck = 0\n").unwrap();
+        assert!(c.check_updates);
+        assert_eq!(
+            w,
+            vec!["config.toml: updates.check must be true or false, using true"]
+        );
+    }
+
+    #[test]
+    fn unknown_updates_key_warns() {
+        let (c, w) = parse("[updates]\nchannel = \"beta\"\n").unwrap();
+        assert!(c.check_updates);
+        assert_eq!(w, vec!["config.toml: unknown key `updates.channel`"]);
     }
 
     #[test]

@@ -290,6 +290,7 @@ mod tests {
             attention_scroll: 0,
             palette: None,
             search: None,
+            update: Default::default(),
         }
     }
 

@@ -23,7 +23,7 @@ use crate::search::{self, Search, SearchOutcome};
 use crate::selection::{self, Selection};
 use crate::view::vm::{
     AttentionRow, BELL_FLASH, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaneView, ResourceRow,
-    SessionRow, ViewModel,
+    SessionRow, UpdateView, ViewModel,
 };
 
 /// How long a banner stays on the status line.
@@ -1586,6 +1586,8 @@ impl State {
             // The palette belongs to the app, which fills this in before drawing.
             palette: None,
             search: self.search.as_ref().map(Search::view),
+            // The app fills this in, like the palette.
+            update: UpdateView::default(),
         }
     }
 

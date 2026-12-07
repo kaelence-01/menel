@@ -1,6 +1,6 @@
 # ADR-0008 — Distribution and updates: tagged releases, MENEL updates itself
 
-- **Status:** Proposed
+- **Status:** Accepted; points 3 and 4 (how MENEL updates itself) superseded by [ADR-0010](0010-in-app-updates.md)
 - **Date:** 2026-11-27
 
 ## Context

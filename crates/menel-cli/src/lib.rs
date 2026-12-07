@@ -11,4 +11,5 @@ pub mod calibrate;
 pub mod client;
 pub mod commands;
 pub mod format;
+mod update;
 pub mod workspace;

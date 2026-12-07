@@ -1,0 +1,21 @@
+[package]
+name = "menel-update"
+description = "MENEL - in-app updates (ADR-0010)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+menel-client = { path = "../menel-client" }
+menel-ipc = { path = "../menel-ipc" }
+menel-proc = { path = "../menel-proc" }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }

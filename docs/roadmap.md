@@ -86,6 +86,9 @@ and input latency per session. Running them is **optional** and never blocks a m
 - [x] UI design system (ADR-0009): bundled fonts, tokens, components, vector icons and window icon, UI gallery
 - [x] UI restyle: every screen built from the design system (the approved canvas)
 - [x] Session folder: OSC 7 / OSC 9;9 tracked by the host (protocol 2), shown in the pane header, **New session here**, `menel-cli ls`/`watch`; shell lines in the alpha guide
+- [x] Releases: `make release-prep` → `make promote` → `make release` publishes a tagged GitHub Release with the binaries ([releasing guide](guide/releasing.md))
+- [x] In-app updates (ADR-0010): version mark in the header, update dialog, *Check for updates* / *Update MENEL*, `menel-cli update`, sessions kept when the protocol is unchanged
+- [ ] First public release: v0.1.0
 - [ ] Terminal usable every day: fix what gets in the way during daily use (rendering, keys, scrollback, copy and paste, resize, sessions), from the owner's notes
 - [ ] Everyday utilities easy to reach from the UI, picked from the owner's daily use
 - [ ] Gate: 2 weeks as the owner's main terminal with nothing blocking; a workspace restores in one command

@@ -59,6 +59,8 @@ Commands:
   up [PATH] [--json]               start the sessions declared in menel.toml (and the host)
   down [PATH] [--forget] [--json]  stop the sessions of a workspace
   status [PATH] [--json]           declared vs running sessions of a workspace
+  update [--check] [--yes] [--json]
+                                   check for a new MENEL release and install it
 
 Options:
   --host NAME   host to talk to (default: default)
@@ -124,6 +126,9 @@ session is a workspace one (`<workspace>/<session>`, named by menel.toml).
         }
         "status" => {
             "Usage: menel-cli status [PATH] [--json]\n\nPrints SESSION STATE ID AGENT for every session declared in menel.toml (`not running` when\nthe host has none) and for the host's `<workspace>/...` sessions that are not declared\n(marked `(undeclared)`). Without a host every session is `not running` (exit 0).\n"
+        }
+        "update" => {
+            "Usage: menel-cli update [--check] [--yes] [--json]\n\nLooks for a newer MENEL release on GitHub and installs it into the folder of this\nmenel-cli. It stops the session host first only when the new release speaks another\nprotocol, which ends the running sessions; it says so and asks before doing it.\n  --check   only report whether a newer release exists\n  --yes     install without asking\n  --json    with --check: print {\"current\",\"latest\",\"restarts_host\",\"notes\"}\n"
         }
         _ => return None,
     })
@@ -387,6 +392,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
         "up" => crate::workspace::cmd_up(&host, rest, io),
         "down" => crate::workspace::cmd_down(&host, rest, io),
         "status" => crate::workspace::cmd_status(&host, rest, io),
+        "update" => crate::update::cmd_update(&host, rest, io),
         _ => unreachable!("command_help covers every command"),
     }
 }

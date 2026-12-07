@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude:orchestrator, claude:sonnet (a-core, b-mouse-copy, c-console, d-scroll)
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # M4: alpha polish (scrollback copy, mouse drag and motion, panel scrolling, console output)

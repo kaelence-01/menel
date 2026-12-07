@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: "claude:orchestrator, claude:implementer-A, claude:implementer-B, claude:implementer-C"
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # Session folder: OSC 7 / OSC 9;9 from the shell to the pane header

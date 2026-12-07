@@ -22,6 +22,7 @@ path = "src/lib.rs"
 menel-agent = { path = "../menel-agent" }
 menel-client = { path = "../menel-client" }
 menel-ipc = { path = "../menel-ipc" }
+menel-update = { path = "../menel-update" }
 menel-workspace = { path = "../menel-workspace" }
 crossterm = "0.29"
 serde_json = "1"

@@ -71,15 +71,53 @@ jobs:
           (cd dist && zip -qr "$PKG.zip" "$PKG")
           ls -l "dist/$PKG.zip"
 
+      # The in-app updater reads this from releases/latest/download (ADR-0010). Its checksum is
+      # what protects the download: the SHA256SUMS inside the archive cannot. `protocol` tells
+      # the updater whether the running host can be kept.
+      - name: Write the update manifest
+        run: |
+          set -e
+          protocol=$(sed -nE 's/^pub const PROTOCOL_VERSION: u16 = ([0-9]+);/\1/p' crates/menel-ipc/src/msg.rs)
+          [ -n "$protocol" ] || { echo "PROTOCOL_VERSION not found in crates/menel-ipc/src/msg.rs"; exit 1; }
+          sha=$(sha256sum "dist/$PKG.zip" | cut -d' ' -f1)
+          size=$(stat -c %s "dist/$PKG.zip")
+          jq -n --arg version "${TAG#v}" --arg tag "$TAG" --argjson protocol "$protocol" \
+            --arg name "$PKG.zip" --arg sha "$sha" --argjson size "$size" \
+            '{version: $version, tag: $tag, protocol: $protocol,
+              assets: [{platform: "windows-x86_64", name: $name, sha256: $sha, size: $size}]}' \
+            >dist/menel-update.json
+          cat dist/menel-update.json
+
+      # Rerunnable: when the release already exists (a rerun after a failed upload, or a
+      # workflow_dispatch), only the assets are replaced and the notes are left as they are.
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          notes="docs/devlog/releases/$TAG.md"
-          if [ -f "$notes" ]; then
-            gh release create "$TAG" --title "$TAG" --notes-file "$notes" "dist/$PKG.zip"
-          else
-            echo "no devlog release card at $notes; using generated notes"
-            gh release create "$TAG" --title "$TAG" --generate-notes "dist/$PKG.zip"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/$PKG.zip" dist/menel-update.json --clobber
+            exit 0
           fi
+          card="docs/devlog/releases/$TAG.md"
+          notes=dist/notes.md
+          if [ -f "$card" ]; then
+            # Drop the card's front matter, which GitHub would show as text, and make its entry
+            # links absolute: they are relative to the card, which a release page cannot resolve.
+            awk 'NR == 1 && /^---$/ { fm = 1; next } fm && /^---$/ { fm = 0; next } !fm' "$card" |
+              sed "s#](\.\./entries/#](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/devlog/entries/#g" >"$notes"
+          else
+            echo "no devlog release card at $card; the notes only carry the install section"
+            : >"$notes"
+          fi
+          cat >>"$notes" <<EOF
+
+          ## Install
+
+          Download \`$PKG.zip\`, unpack it and follow its \`README.md\`: three Windows programs go to
+          \`%LOCALAPPDATA%\\menel\\bin\` and \`menel-guest\` goes inside your WSL distro. The
+          binaries are not code-signed yet, so SmartScreen may warn; check them against
+          \`SHA256SUMS\` first.
+          EOF
+          gh release create "$TAG" --verify-tag --title "MENEL $TAG" --notes-file "$notes" \
+            "dist/$PKG.zip" dist/menel-update.json

@@ -22,6 +22,7 @@ mod search;
 mod selection;
 mod selftest;
 mod state;
+mod update;
 mod view;
 mod workspace;
 

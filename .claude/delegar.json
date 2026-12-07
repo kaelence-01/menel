@@ -14,6 +14,6 @@
   "build": null,
   "entrega": "git add -A && git commit -m \"<mensaje>\" && make ship",
   "instalar": null,
-  "comandos_denegados": ["make ship*", "make push*", "make pr*", "make merge*", "make finish*", "make start*"],
+  "comandos_denegados": ["make ship*", "make push*", "make pr*", "make merge*", "make finish*", "make start*", "make promote*", "make release*", "git tag*"],
   "archivos_orquestador": ["docs/devlog/", "docs/roadmap.md", "docs/adr/README.md", "CLAUDE.md", "README.md", ".claude/", "Makefile", ".github/"]
 }

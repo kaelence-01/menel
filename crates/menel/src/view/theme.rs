@@ -78,6 +78,8 @@ pub mod size {
     pub const SPARK_W: f32 = 44.0;
     pub const SPARK_H: f32 = 14.0;
     pub const PALETTE_W: f32 = 560.0;
+    /// The update dialog's card.
+    pub const DIALOG_W: f32 = 440.0;
     /// The command button at the left of the command line.
     pub const COMMAND_W: f32 = 260.0;
     pub const SEARCH_W: f32 = 340.0;
