@@ -5,7 +5,7 @@ type: chore
 author: Marcos Ramos Jacome
 agents: claude:orchestrator, opencode:deepseek-v4.1-flash-free (runner)
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # Team delegation settings (delegar v2)

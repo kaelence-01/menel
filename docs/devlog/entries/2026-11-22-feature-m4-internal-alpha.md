@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos Jacome
 agents: claude:orchestrator, claude:sonnet (m4-a-render, m4-c-core, m4-d-client, m4-f-host, m4-b-workspace, m4-e1-app, m4-e2-view, m4-g-app), opencode:deepseek-v4.1-flash-free (runner)
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # M4: first MENEL UI (internal alpha), workspaces and host autostart

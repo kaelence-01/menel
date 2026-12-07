@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: "claude:orchestrator, claude:implementer-A, claude:implementer-B, claude:implementer-C, claude:implementer-D"
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # UI design system: bundled fonts, tokens, components, vector icons and the UI gallery

@@ -5,7 +5,7 @@ type: chore
 author: Marcos Ramos Jacome
 agents: claude:orchestrator, claude:sonnet-scaffolding
 pr: pending
-version: unreleased
+version: v0.1.0
 ---
 
 # M0 foundations: workspace, CI and ADRs
