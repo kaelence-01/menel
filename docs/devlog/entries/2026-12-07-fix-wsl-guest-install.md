@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude:tl
 pr: pending
-version: unreleased
+version: v0.1.2
 ---
 
 # WSL guest install from the Windows setup
