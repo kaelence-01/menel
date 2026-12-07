@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude:tl
 pr: pending
-version: unreleased
+version: v0.1.2
 ---
 
 # Application icon in menel.exe and the setup
