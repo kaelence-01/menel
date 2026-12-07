@@ -115,9 +115,14 @@ pub(crate) fn pane_geoms(
             // Epsilon guards against `x / cell` landing just under an integer.
             let cols = (aw / cw + 1e-4).floor();
             let rows = (ah / ch + 1e-4).floor();
+            let (w, h) = (cols * cw, rows * ch);
+            // The leftover of less than one cell is split around the grid so the padding on
+            // opposite sides differs by at most one pixel; floor keeps the origin on whole pixels.
+            let dx = ((aw - w) / 2.0).floor().max(0.0);
+            let dy = ((ah - h) / 2.0).floor().max(0.0);
             PaneGeom {
                 outer: o,
-                content: rect(o.x + inset, o.y + header + inset, cols * cw, rows * ch),
+                content: rect(o.x + inset + dx, o.y + header + inset + dy, w, h),
             }
         })
         .collect()

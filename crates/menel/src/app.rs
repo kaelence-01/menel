@@ -48,6 +48,8 @@ const HOST_START_TIMEOUT: Duration = Duration::from_secs(8);
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 /// Lines scrolled per wheel step.
 const WHEEL_LINES: f32 = 3.0;
+/// Largest scale zoom applies to the chrome (2.0 = 200 %).
+const MAX_CHROME_ZOOM: f32 = 2.0;
 /// Wait before the first update check, so startup is not slowed down.
 const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(5);
 /// Time between automatic update checks.
@@ -328,8 +330,10 @@ impl App {
         let scale = window.scale_factor() as f32;
         let font = self.font_px * scale;
         let cell = renderer.cell_size(font);
+        // Zoom scales the whole window, chrome included, by how far the font moved from the
+        // configured size; a configured size alone leaves the chrome at 100 %.
         self.cfg = ViewConfig {
-            scale,
+            scale: scale * self.zoom(),
             term_font_px: font,
             cell,
         };
@@ -644,8 +648,15 @@ impl App {
         }
         self.font_px = px;
         self.relayout();
-        self.banner(format!("Font size {px} px"));
+        let percent = (self.zoom() * 100.0).round();
+        self.banner(format!("Zoom {percent} % · font {px} px"));
         self.redraw();
+    }
+
+    /// Chrome scale from the zoom, capped at [`MAX_CHROME_ZOOM`]: past it only the font grows,
+    /// so the side panels do not crowd out the terminals.
+    fn zoom(&self) -> f32 {
+        (self.font_px / self.config.font_size).min(MAX_CHROME_ZOOM)
     }
 
     fn default_shell(&self) -> String {
