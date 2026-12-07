@@ -200,11 +200,36 @@ fn pane_contents_sit_below_the_pane_header_in_whole_cells() {
         );
         for count in 1..=4 {
             for g in geometry::pane_geoms(W, H, LayoutMode::Grid, count, true, &cfg) {
-                assert_eq!(g.content.x, g.outer.x + inset);
-                assert_eq!(g.content.y, g.outer.y + header + inset);
+                assert!(g.content.x >= g.outer.x + inset);
+                assert!(g.content.y >= g.outer.y + header + inset);
                 assert!(inside(&g.content, &g.outer));
                 assert_eq!(g.content.w % cfg.cell.0, 0.0);
                 assert_eq!(g.content.h % cfg.cell.1, 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn pane_contents_are_centred_in_the_pane_body() {
+    // 15/14: a zoom step on top of 100 % gives a scale that is not a round number.
+    for scale in [1.0, 15.0 / 14.0, 1.25, 1.5] {
+        let cfg = cfg(scale);
+        let (header, inset) = (
+            geometry::px(theme::size::PANE_HEADER_H, scale),
+            geometry::px(theme::size::PANE_INSET, scale),
+        );
+        for count in 1..=4 {
+            for g in geometry::pane_geoms(W, H, LayoutMode::Grid, count, true, &cfg) {
+                let (o, c) = (g.outer, g.content);
+                let left = c.x - (o.x + inset);
+                let right = (o.x + o.w - inset) - (c.x + c.w);
+                let top = c.y - (o.y + header + inset);
+                let bottom = (o.y + o.h - inset) - (c.y + c.h);
+                assert!((right - left).abs() <= 1.0, "left {left} right {right}");
+                assert!((bottom - top).abs() <= 1.0, "top {top} bottom {bottom}");
+                assert_eq!(c.x.fract(), 0.0);
+                assert_eq!(c.y.fract(), 0.0);
             }
         }
     }
