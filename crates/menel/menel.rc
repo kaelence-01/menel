@@ -1,0 +1,3 @@
+// The first icon group is the one Explorer, shortcuts and the taskbar show for menel.exe.
+// assets/menel.ico is generated: `make icon`.
+1 ICON "assets/menel.ico"

@@ -28,12 +28,15 @@ pub fn decode_wsl_list(bytes: &[u8]) -> Vec<String> {
 
 /// Arguments for `wsl.exe` that copy the staged guest (a Windows path) into the distro, writing
 /// next to the old file and renaming over it, which Linux allows while the guest runs.
+///
+/// Uses `-e`, never `--`: `--` hands the line to the user's login shell, which expands the
+/// script's `$d`, `$src` and `$1` to empty strings before `sh -c` sees them.
 pub fn guest_install_args(distro: Option<&str>, windows_path: &str) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(d) = distro {
         args.extend(["-d".to_string(), d.to_string()]);
     }
-    args.extend(["--", "sh", "-c", INSTALL_SCRIPT, "sh", windows_path].map(str::to_string));
+    args.extend(["-e", "sh", "-c", INSTALL_SCRIPT, "sh", windows_path].map(str::to_string));
     args
 }
 
@@ -41,7 +44,7 @@ pub fn guest_probe_args(distro: &str) -> Vec<String> {
     [
         "-d",
         distro,
-        "--",
+        "-e",
         "sh",
         "-c",
         "test -x \"$HOME/.local/share/menel/bin/menel-guest\"",
@@ -129,7 +132,7 @@ mod tests {
             vec![
                 "-d",
                 "Ubuntu",
-                "--",
+                "-e",
                 "sh",
                 "-c",
                 SCRIPT,
@@ -139,7 +142,7 @@ mod tests {
         );
         assert_eq!(
             guest_install_args(None, "C:\\t\\menel-guest"),
-            vec!["--", "sh", "-c", SCRIPT, "sh", "C:\\t\\menel-guest"]
+            vec!["-e", "sh", "-c", SCRIPT, "sh", "C:\\t\\menel-guest"]
         );
     }
 
@@ -150,7 +153,7 @@ mod tests {
             vec![
                 "-d",
                 "Ubuntu",
-                "--",
+                "-e",
                 "sh",
                 "-c",
                 "test -x \"$HOME/.local/share/menel/bin/menel-guest\""

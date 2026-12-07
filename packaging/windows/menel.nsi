@@ -18,6 +18,9 @@ ShowUninstDetails show
 !ifndef OUTFILE
   !error "OUTFILE is required: makensis -DVERSION=x.y.z -DSTAGE=dir -DOUTFILE=file menel.nsi (use scripts/build-setup.sh)"
 !endif
+!ifndef ICON
+  !error "ICON is required: makensis -DICON=file.ico ... menel.nsi (use scripts/build-setup.sh)"
+!endif
 
 !include "MUI2.nsh"
 !include "x64.nsh"
@@ -33,6 +36,10 @@ VIProductVersion "${VERSION}.0"
 VIFileVersion "${VERSION}.0"
 
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MENEL"
+
+; The icon menel.exe embeds (make icon); shortcuts and Settings → Apps take it from menel.exe.
+!define MUI_ICON "${ICON}"
+!define MUI_UNICON "${ICON}"
 
 !define MUI_WELCOMEPAGE_TEXT "$(WelcomeText)"
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW WelcomeShow

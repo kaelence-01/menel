@@ -42,12 +42,55 @@ pub fn rasterize(icon: Icon, size: u32, color: Rgba) -> Vec<u8> {
     straight_rgba(&pixmap)
 }
 
+/// Image sizes in the Windows icon: 16–64 cover lists, shortcuts and the taskbar from 100 % to
+/// 400 % scaling; 128 and 256 cover the large Explorer views.
+pub const APP_ICON_SIZES: [u32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
+
 /// The application icon (window, taskbar): the symbol in Celestial Cyan on an Obsidian rounded
 /// square, `size`×`size` RGBA8 like [`rasterize`].
 pub fn app_icon(size: u32) -> Vec<u8> {
-    let Some(mut pixmap) = Pixmap::new(size, size) else {
-        return Vec::new();
-    };
+    app_icon_pixmap(size)
+        .map(|p| straight_rgba(&p))
+        .unwrap_or_default()
+}
+
+/// Windows `.ico` file bytes of [`app_icon`] at every [`APP_ICON_SIZES`] size, each image stored
+/// as PNG (accepted by Windows Vista and later, and by `windres`/`rc`).
+pub fn app_icon_ico() -> Result<Vec<u8>, String> {
+    const HEADER: usize = 6;
+    const ENTRY: usize = 16;
+    let images = APP_ICON_SIZES
+        .iter()
+        .map(|&size| {
+            let pixmap = app_icon_pixmap(size).ok_or("icon size must be non-zero")?;
+            let png = pixmap.encode_png().map_err(|e| e.to_string())?;
+            Ok((size, png))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let mut out = Vec::new();
+    out.extend(0u16.to_le_bytes());
+    out.extend(1u16.to_le_bytes()); // 1 = icon (2 would be a cursor)
+    out.extend((images.len() as u16).to_le_bytes());
+    let mut offset = HEADER + ENTRY * images.len();
+    for (size, png) in &images {
+        // One byte per dimension: 0 stands for 256.
+        let side = if *size >= 256 { 0 } else { *size as u8 };
+        out.extend([side, side, 0, 0]);
+        out.extend(1u16.to_le_bytes()); // colour planes
+        out.extend(32u16.to_le_bytes()); // bits per pixel
+        out.extend((png.len() as u32).to_le_bytes());
+        out.extend((offset as u32).to_le_bytes());
+        offset += png.len();
+    }
+    for (_, png) in &images {
+        out.extend_from_slice(png);
+    }
+    Ok(out)
+}
+
+fn app_icon_pixmap(size: u32) -> Option<Pixmap> {
+    let mut pixmap = Pixmap::new(size, size)?;
     let s = size as f32;
     let background = rounded_rect_at(0.0, 0.0, s, s, s * 0.22);
     fill(
@@ -62,7 +105,7 @@ pub fn app_icon(size: u32) -> Vec<u8> {
     let offset = s / 2.0 - CENTER * scale;
     let transform = Transform::from_row(scale, 0.0, 0.0, scale, offset, offset);
     draw_symbol(&mut pixmap, transform, scale, &paint(CELESTIAL_CYAN));
-    straight_rgba(&pixmap)
+    Some(pixmap)
 }
 
 /// PNG file bytes of an RGBA8 image (straight alpha, rows without padding), for the UI gallery.
@@ -317,6 +360,51 @@ mod tests {
         assert_eq!(px(&buf, 64, 63, 63)[3], 0);
         assert_eq!(px(&buf, 64, 3, 32), color(OBSIDIAN));
         assert_eq!(px(&buf, 64, 32, 32), color(CELESTIAL_CYAN));
+    }
+
+    fn ico_images(ico: &[u8]) -> Vec<(u8, Pixmap)> {
+        assert_eq!(&ico[..4], &[0, 0, 1, 0], "not an .ico file");
+        let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        (0..count)
+            .map(|i| {
+                let e = &ico[6 + 16 * i..6 + 16 * (i + 1)];
+                let len = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as usize;
+                let at = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as usize;
+                let png = Pixmap::decode_png(&ico[at..at + len]).expect("entry is a PNG");
+                (e[0], png)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ico_holds_every_size() {
+        let images = ico_images(&app_icon_ico().unwrap());
+        assert_eq!(images.len(), APP_ICON_SIZES.len());
+        for ((side, png), size) in images.iter().zip(APP_ICON_SIZES) {
+            assert_eq!((png.width(), png.height()), (size, size));
+            assert_eq!(u32::from(*side), size % 256);
+        }
+    }
+
+    /// The `.ico` embedded in `menel.exe` is committed; it must still be this drawing. Compared
+    /// with a small tolerance because anti-aliasing may differ by a step between CPUs.
+    #[test]
+    fn committed_windows_icon_matches_app_icon() {
+        const STALE: &str = "crates/menel/assets/menel.ico is out of date: run `make icon`";
+        let images = ico_images(include_bytes!("../../menel/assets/menel.ico"));
+        assert_eq!(images.len(), APP_ICON_SIZES.len(), "{STALE}");
+        for ((_, png), size) in images.iter().zip(APP_ICON_SIZES) {
+            let want = app_icon_pixmap(size).unwrap();
+            assert_eq!((png.width(), png.height()), (size, size), "{STALE}");
+            let worst = png
+                .data()
+                .iter()
+                .zip(want.data())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(worst <= 4, "{size} px differs by {worst}: {STALE}");
+        }
     }
 
     #[test]
