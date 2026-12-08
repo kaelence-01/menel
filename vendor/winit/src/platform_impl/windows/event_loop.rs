@@ -2279,6 +2279,7 @@ unsafe fn public_window_callback_inner(
                 false => old_physical_inner_size,
             };
 
+            let default_physical_inner_size = new_physical_inner_size;
             let new_inner_size = Arc::new(Mutex::new(new_physical_inner_size));
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
@@ -2303,6 +2304,28 @@ unsafe fn public_window_callback_inner(
                         f.set(WindowFlags::MAXIMIZED, false)
                     });
                 }
+            }
+
+            // MENEL patch: Windows' suggested rect already keeps the logical size and keeps the
+            // window under the cursor on the monitor with the new DPI. The rect computed below
+            // instead made a dragged window bounce between monitors of different scale (and
+            // shrink on each round trip), and the burst of monitor changes left the taskbar
+            // button on the other monitor's taskbar. Use the suggestion unless the app asked
+            // for another size in `ScaleFactorChanged`.
+            if allow_resize && new_physical_inner_size == default_physical_inner_size {
+                unsafe {
+                    SetWindowPos(
+                        window,
+                        0,
+                        suggested_rect.left,
+                        suggested_rect.top,
+                        suggested_rect.right - suggested_rect.left,
+                        suggested_rect.bottom - suggested_rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+                result = ProcResult::Value(0);
+                return;
             }
 
             let new_outer_rect: RECT;
