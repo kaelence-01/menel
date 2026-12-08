@@ -5,7 +5,7 @@ type: feature
 author: Marcos Ramos
 agents: claude:tl
 pr: pending
-version: unreleased
+version: v0.1.3
 ---
 
 # No header band: the terminals start under the title bar
