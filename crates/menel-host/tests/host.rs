@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use menel_core::{AlacrittyEngine, TerminalEngine};
+use menel_host::backend::{Backend, BackendEvent, SessionHandle};
 use menel_host::state::{self, StateFile};
 use menel_host::{HostConfig, Limits, run};
 use menel_ipc::SeqTracker;
@@ -68,8 +69,13 @@ impl Host {
     }
 
     fn start_with(name: String, dir: PathBuf, limits: Limits) -> Host {
-        let mut cfg = HostConfig::new(name.clone(), dir.clone());
+        let mut cfg = HostConfig::new(name, dir);
         cfg.limits = limits;
+        Host::start_config(cfg)
+    }
+
+    fn start_config(cfg: HostConfig) -> Host {
+        let (name, dir) = (cfg.name.clone(), cfg.state_dir.clone());
         let thread = thread::spawn(move || run(cfg));
         let deadline = Instant::now() + WAIT;
         while Connection::connect(&name).is_err() {
@@ -886,6 +892,79 @@ fn restart_marks_running_sessions_lost() {
     drop(c2);
     host2.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// WSL backend whose sessions are lost (like a dying guest) right after they start.
+struct LosingBackend;
+
+struct IdleHandle;
+
+impl SessionHandle for IdleHandle {
+    fn write(&self, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn resize(&self, _: Size) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn kill(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+}
+
+impl Backend for LosingBackend {
+    fn name(&self) -> &'static str {
+        "losing"
+    }
+
+    fn spawn(
+        &self,
+        session: SessionId,
+        _: &SessionSpec,
+        events: std::sync::mpsc::Sender<BackendEvent>,
+    ) -> std::io::Result<Box<dyn SessionHandle>> {
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            let _ = events.send(BackendEvent::Lost {
+                session,
+                reason: "guest process exited (exit status: 1)".into(),
+            });
+        });
+        Ok(Box::new(IdleHandle))
+    }
+}
+
+#[test]
+fn backend_loss_marks_the_session_lost() {
+    let mut cfg = HostConfig::new(
+        unique("losing"),
+        std::env::temp_dir().join(unique("losing")),
+    );
+    cfg.guest = Some(Box::new(LosingBackend));
+    let mut host = Host::start_config(cfg);
+    let mut c = host.client("t");
+    let mut spec = shell_spec("wsl");
+    spec.kind = SessionKind::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    c.send(ClientMsg::Spawn(spec));
+    let id = c.expect(|m| match m {
+        HostMsg::SessionCreated(i) => Some(i.id),
+        HostMsg::Error { message, .. } => panic!("spawn failed: {message}"),
+        _ => None,
+    });
+    let state = c.expect(|m| match m {
+        HostMsg::SessionState { session, state } if *session == id => Some(*state),
+        _ => None,
+    });
+    assert_eq!(state, SessionState::Lost);
+    // Input to it is refused like for any finished session.
+    c.input(id, "x");
+    c.expect(|m| matches!(m, HostMsg::Error { .. }).then_some(()));
+    drop(c);
+    host.shutdown();
 }
 
 #[test]

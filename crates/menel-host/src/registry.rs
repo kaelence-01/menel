@@ -34,6 +34,7 @@ use menel_ipc::transport::Connection;
 use crate::Limits;
 use crate::agents::Agents;
 use crate::backend::{Backend, BackendEvent, SessionHandle};
+use crate::hostlog;
 use crate::state::{self, StateFile};
 use menel_agent::{AgentTemplate, SESSION_ENV};
 
@@ -215,8 +216,15 @@ struct Io {
 /// Spawn in progress.
 struct Boot {
     requester: ClientId,
-    /// The leader exited before the spawn worker reported back; applied at `SpawnDone`.
-    early_exit: Option<Option<i32>>,
+    /// The session ended before the spawn worker reported back; applied at `SpawnDone`.
+    early_end: Option<End>,
+}
+
+/// How a session's process tree ended, as reported by its backend.
+enum End {
+    Exited(Option<i32>),
+    /// The backend lost it; the reason is logged.
+    Lost(String),
 }
 
 struct Session {
@@ -258,6 +266,21 @@ struct Client {
     sink: Sink,
     /// The client is a real terminal (`Hello.client` starts with `tty:`).
     tty: bool,
+    /// `Hello.client`, for log lines about requests that end sessions.
+    name: String,
+}
+
+/// `session 12 "api"`, for log lines.
+fn session_label(info: &SessionInfo) -> String {
+    format!("session {} {:?}", info.id.0, info.name)
+}
+
+fn kind_label(kind: &SessionKind) -> String {
+    match kind {
+        SessionKind::Native => "native".into(),
+        SessionKind::Wsl { distro } if distro.is_empty() => "WSL (default distro)".into(),
+        SessionKind::Wsl { distro } => format!("WSL `{distro}`"),
+    }
 }
 
 /// The pieces the core needs from the outside world.
@@ -453,7 +476,7 @@ impl Core {
             sessions: self.sessions.values().map(|s| s.info.clone()).collect(),
         };
         if let Err(e) = state::save(&self.state_dir, &file) {
-            eprintln!("menel-host: cannot write state: {e}");
+            hlog!("cannot write state: {e}");
         }
         self.dirty = false;
         self.last_save = Instant::now();
@@ -467,7 +490,7 @@ impl Core {
             None => return,
         };
         if !ok {
-            eprintln!("menel-host: client {id} is too slow; disconnected");
+            hlog!("client {id} is too slow; disconnected");
             self.remove_client(id);
         }
     }
@@ -489,6 +512,10 @@ impl Core {
         }
     }
 
+    fn client_name(&self, id: ClientId) -> &str {
+        self.clients.get(&id).map_or("?", |c| c.name.as_str())
+    }
+
     fn remove_client(&mut self, id: ClientId) {
         if let Some(c) = self.clients.remove(&id) {
             c.sink.alive.store(false, Ordering::Release);
@@ -506,7 +533,7 @@ impl Core {
             Cmd::Backend(ev) => self.on_backend(ev),
             Cmd::Connect { id, name, sink } => {
                 let tty = name.starts_with("tty:");
-                self.clients.insert(id, Client { sink, tty });
+                self.clients.insert(id, Client { sink, tty, name });
                 self.deliver(
                     id,
                     HostMsg::Hello {
@@ -553,7 +580,14 @@ impl Core {
                 let out = self.agents.on_notify(session, &text, now_ms());
                 self.broadcast_agent_msgs(out);
             }
-            ClientMsg::Shutdown => self.begin_shutdown(),
+            ClientMsg::Shutdown => {
+                let running = self.sessions.values().filter(|s| s.is_active()).count();
+                hlog!(
+                    "shutdown requested by client {id} ({}); {running} running session(s) will be killed",
+                    self.client_name(id)
+                );
+                self.begin_shutdown();
+            }
             ClientMsg::Forget { session } => self.forget(id, session),
             ClientMsg::Rename { session, name } => self.rename(id, session, name),
         }
@@ -588,7 +622,11 @@ impl Core {
                     ),
                 );
             }
-            Some(_) => {}
+            Some(s) => hlog!(
+                "{} forgotten by client {client} ({})",
+                session_label(&s.info),
+                self.client_name(client)
+            ),
         }
         self.sessions.remove(&id);
         self.dirty = true;
@@ -686,11 +724,18 @@ impl Core {
                 kill_requested: false,
                 boot: Some(Boot {
                     requester: client,
-                    early_exit: None,
+                    early_end: None,
                 }),
                 finished_at: None,
                 last_bell_ms: None,
             },
+        );
+        hlog!(
+            "session {} {:?} starting: {} `{}`",
+            id.0,
+            spec.name,
+            kind_label(&spec.kind),
+            spec.program
         );
         let (events, cmd_tx) = (self.events_tx.clone(), self.cmd_tx.clone());
         let worker = thread::Builder::new()
@@ -723,6 +768,7 @@ impl Core {
         };
         match result {
             Err(e) => {
+                hlog!("{} failed to start: {e}", session_label(&s.info));
                 self.sessions.remove(&id);
                 self.dirty = true;
                 self.deliver(boot.requester, err(ErrorCode::SpawnFailed, e.to_string()));
@@ -749,6 +795,10 @@ impl Core {
                 }
                 s.info.pid = handle.pid();
                 s.info.state = SessionState::Running;
+                match s.info.pid {
+                    Some(pid) => hlog!("{} running (pid {pid})", session_label(&s.info)),
+                    None => hlog!("{} running", session_label(&s.info)),
+                }
                 let kill_now = s.kill_requested;
                 if kill_now {
                     kill_in_background(handle.clone());
@@ -757,8 +807,8 @@ impl Core {
                 let info = s.info.clone();
                 self.broadcast(HostMsg::SessionCreated(info));
                 self.persist();
-                if let Some(code) = boot.early_exit {
-                    self.finish(id, code);
+                if let Some(end) = boot.early_end {
+                    self.finish(id, end);
                 }
             }
         }
@@ -816,6 +866,11 @@ impl Core {
         if let Some(io) = &s.io {
             kill_in_background(io.handle.clone());
         }
+        let label = session_label(&s.info);
+        hlog!(
+            "{label}: kill requested by client {client} ({})",
+            self.client_name(client)
+        );
     }
 
     fn attach(&mut self, client: ClientId, id: SessionId, from_seq: Option<u64>) {
@@ -886,16 +941,8 @@ impl Core {
     fn on_backend(&mut self, ev: BackendEvent) {
         match ev {
             BackendEvent::Output { session, bytes } => self.on_output(session, bytes),
-            BackendEvent::Exited { session, code } => {
-                let Some(s) = self.sessions.get_mut(&session) else {
-                    return;
-                };
-                if let Some(boot) = &mut s.boot {
-                    boot.early_exit = Some(code);
-                } else {
-                    self.finish(session, code);
-                }
-            }
+            BackendEvent::Exited { session, code } => self.on_end(session, End::Exited(code)),
+            BackendEvent::Lost { session, reason } => self.on_end(session, End::Lost(reason)),
             BackendEvent::Metrics { session, metrics } => {
                 if self.sessions.get(&session).is_some_and(Session::is_active) {
                     if let MetricsScope::Session(s) = metrics.scope {
@@ -912,9 +959,20 @@ impl Core {
                 }
             }
             BackendEvent::BackendError { session, message } => match session {
-                Some(s) => eprintln!("menel-host: backend error (session {}): {message}", s.0),
-                None => eprintln!("menel-host: backend error: {message}"),
+                Some(s) => hlog!("backend error (session {}): {message}", s.0),
+                None => hlog!("backend error: {message}"),
             },
+        }
+    }
+
+    fn on_end(&mut self, id: SessionId, end: End) {
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        if let Some(boot) = &mut s.boot {
+            boot.early_end = Some(end);
+        } else {
+            self.finish(id, end);
         }
     }
 
@@ -994,7 +1052,7 @@ impl Core {
     }
 
     /// The leader of `id` is gone: record the final state and tell everyone.
-    fn finish(&mut self, id: SessionId, code: Option<i32>) {
+    fn finish(&mut self, id: SessionId, end: End) {
         let Some(s) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -1002,10 +1060,29 @@ impl Core {
             return;
         }
         let killed = s.kill_requested;
-        s.info.state = if killed {
-            SessionState::Killed
-        } else {
-            SessionState::Exited(code)
+        let lived = hostlog::duration_text(now_ms().saturating_sub(s.info.created_ms));
+        let label = session_label(&s.info);
+        let code = match &end {
+            End::Exited(code) => *code,
+            End::Lost(_) => None,
+        };
+        s.info.state = match end {
+            _ if killed => {
+                hlog!("{label} killed on request after {lived}");
+                SessionState::Killed
+            }
+            End::Exited(Some(c)) => {
+                hlog!("{label} exited with code {c} after {lived}");
+                SessionState::Exited(Some(c))
+            }
+            End::Exited(None) => {
+                hlog!("{label} exited (no exit code reported) after {lived}");
+                SessionState::Exited(None)
+            }
+            End::Lost(reason) => {
+                hlog!("{label} lost after {lived}: {reason}");
+                SessionState::Lost
+            }
         };
         let state = s.info.state;
         s.io = None;

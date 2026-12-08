@@ -42,7 +42,7 @@ pub enum BackendEvent {
         /// The bytes exactly as read from the PTY.
         bytes: Vec<u8>,
     },
-    /// The session leader exited (or the backend lost it: `code: None`).
+    /// The session leader exited; `code: None` when the platform did not report one.
     Exited {
         /// Session that ended.
         session: SessionId,
@@ -64,9 +64,16 @@ pub enum BackendEvent {
         /// Processes in the tree, the session leader first.
         procs: Vec<ProcObservation>,
     },
-    /// The backend (or one of its sessions) failed, for example the guest process died or output
-    /// chunks were lost. The core only logs it: sessions that ended because of it follow with
-    /// `Exited { code: None }`.
+    /// The backend lost the session's process tree without seeing it exit, for example because
+    /// the WSL guest died. Final, like `Exited`: the session becomes `SessionState::Lost`.
+    Lost {
+        /// Session that ended.
+        session: SessionId,
+        /// Why, for the host log (for example the guest's last error and exit status).
+        reason: String,
+    },
+    /// The backend (or one of its sessions) failed without ending it, for example output chunks
+    /// were lost. The core only logs it.
     BackendError {
         /// Session concerned when known; `None` for failures of the backend as a whole.
         session: Option<SessionId>,
@@ -93,8 +100,8 @@ pub trait Backend: Send + Sync {
     fn name(&self) -> &'static str;
 
     /// Starts a session. Every event for it (output, metrics, process trees, exit) is sent on
-    /// `events` from backend-owned threads, until `Exited` has been sent. Must not block on the
-    /// session's output.
+    /// `events` from backend-owned threads, until `Exited` or `Lost` has been sent. Must not
+    /// block on the session's output.
     fn spawn(
         &self,
         session: SessionId,

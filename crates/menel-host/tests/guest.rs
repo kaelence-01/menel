@@ -220,10 +220,13 @@ fn guest_death_ends_sessions_and_next_spawn_restarts() {
         .status()
         .unwrap();
     assert!(status.success());
-    r.until("BackendError", |e, _| {
-        matches!(e, BackendEvent::BackendError { .. })
-    });
-    assert_eq!(r.until_exit(), None);
+    let lost = r.until("Lost", |e, _| matches!(e, BackendEvent::Lost { .. }));
+    let BackendEvent::Lost { session, reason } = lost else {
+        unreachable!()
+    };
+    assert_eq!(session, SessionId(1));
+    // Killed with SIGKILL: the reason carries the guest's real exit status, not a kill of ours.
+    assert!(reason.contains("guest process exited"), "{reason}");
     // The session's PTY closed with the guest, so its tree gets SIGHUP.
     assert!(
         wait_sleeper("84.3", false),
