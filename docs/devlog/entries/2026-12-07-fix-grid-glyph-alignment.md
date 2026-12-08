@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude:tl
 pr: pending
-version: unreleased
+version: v0.1.3
 ---
 
 # Terminal text lines up with the cursor and fills its pane; zoom scales the whole window
