@@ -1036,8 +1036,8 @@ impl State {
 
     // ----- workspace ---------------------------------------------------------------------------
 
-    /// Records the workspace given with `--workspace`: its name becomes the header title and
-    /// the session named `first` (host name) takes the focus once it exists.
+    /// Records the workspace given with `--workspace`: its name is shown at the top of the
+    /// sidebar and the session named `first` (host name) takes the focus once it exists.
     pub fn set_workspace(&mut self, name: String, first: Option<String>) {
         self.workspace = Some(WorkspaceInfo {
             name,

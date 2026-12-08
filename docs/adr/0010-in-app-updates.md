@@ -62,7 +62,8 @@ Two technical constraints shape the HTTP client:
    it, which Linux allows while it runs. A guest failure does not undo the Windows update: it is
    reported, and the install README says how to copy the guest by hand.
 6. **The UI shows the version and offers updates without interrupting.**
-   - The header shows `v0.1.0` in a dim style right after the wordmark.
+   - The version mark `v0.1.0` sits in a dim style right after the wordmark, at the top of
+     the sidebar (in the window header until 2026-12-07).
    - When a newer release exists, that mark becomes `v0.1.0 → v0.2.0` with a cyan dot. Nothing
      opens by itself.
    - Clicking it opens a small dialog with the versions, what happens to the sessions, a link

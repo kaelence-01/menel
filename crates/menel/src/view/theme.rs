@@ -50,7 +50,8 @@ pub mod radius {
 
 /// Fixed chrome sizes.
 pub mod size {
-    pub const HEADER_H: f32 = 44.0;
+    /// The band at the top of the sidebar with the lockup, the version mark and the workspace.
+    pub const BRAND_H: f32 = 44.0;
     /// The command line at the bottom of the window.
     pub const STATUS_H: f32 = 30.0;
     pub const SIDEBAR_W: f32 = 240.0;

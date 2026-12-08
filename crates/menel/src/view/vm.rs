@@ -154,7 +154,7 @@ pub struct ResourceRow {
 /// Everything drawn in one frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewModel {
-    /// Title in the header: the workspace name, or `"MENEL"`.
+    /// Workspace name at the top of the sidebar; empty without a workspace.
     pub title: String,
     /// Host connection.
     pub host: HostStatus,
@@ -170,7 +170,7 @@ pub struct ViewModel {
     pub resources: Vec<ResourceRow>,
     /// Totals over all sessions.
     pub total: ResourceRow,
-    /// MENEL itself (this window and `menel-host`), for the header and the resources panel;
+    /// MENEL itself (this window and `menel-host`), for the command line and the resources panel;
     /// `None` until a CPU % can be computed (the second sample, about 2 s after connecting).
     pub overhead: Option<ResourceRow>,
     /// Transient message for the status line (errors, hints), if any.
@@ -185,7 +185,7 @@ pub struct ViewModel {
     pub palette: Option<PaletteView>,
     /// The scrollback search bar, drawn at the top right of its session's pane.
     pub search: Option<SearchView>,
-    /// The version mark in the header and the update dialog.
+    /// The version mark at the top of the sidebar and the update dialog.
     pub update: UpdateView,
 }
 
