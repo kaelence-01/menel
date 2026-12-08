@@ -29,7 +29,7 @@ pub(crate) fn accept_loop(
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
-                eprintln!("menel-host: accept failed: {e}");
+                hlog!("accept failed: {e}");
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }
@@ -43,11 +43,11 @@ pub(crate) fn accept_loop(
             .name(format!("menel-client-{id}"))
             .spawn(move || {
                 if let Err(e) = serve_connection(conn, id, cmd_tx, limits) {
-                    eprintln!("menel-host: client {id}: {e}");
+                    hlog!("client {id}: {e}");
                 }
             });
         if let Err(e) = spawned {
-            eprintln!("menel-host: cannot start client thread: {e}");
+            hlog!("cannot start client thread: {e}");
         }
     }
 }

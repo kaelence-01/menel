@@ -79,6 +79,10 @@ fn main() {
             }
             Ok(BackendEvent::Exited { code: c, .. }) => code = Some(c),
             Ok(BackendEvent::BackendError { message, .. }) => eprintln!("backend error: {message}"),
+            Ok(BackendEvent::Lost { reason, .. }) => {
+                eprintln!("session lost: {reason}");
+                code = Some(None);
+            }
             Ok(_) => {}
             Err(_) => {
                 eprintln!("timeout");

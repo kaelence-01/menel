@@ -27,7 +27,8 @@ it asks first, because open sessions end.
 
 *Settings → Apps → MENEL → Uninstall*. This removes the programs, the shortcuts and the `Path`
 entry, and ends open sessions. It keeps your settings (`%APPDATA%\menel\config.toml`) and your
-list of sessions (`%LOCALAPPDATA%\menel\state.json`). It also leaves `menel-guest` inside WSL;
+list of sessions (`%LOCALAPPDATA%\menel\state.json`), and the host log in
+`%LOCALAPPDATA%\menel\logs`. It also leaves `menel-guest` inside WSL;
 delete `~/.local/share/menel/bin` there to remove it.
 
 ## From the zip (manual)

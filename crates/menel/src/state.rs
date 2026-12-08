@@ -377,8 +377,24 @@ fn pane_note(s: SessionState) -> String {
         SessionState::Exited(None) => "Session ended · Ctrl+Shift+W removes it".into(),
         SessionState::Killed => "Session killed · Ctrl+Shift+W removes it".into(),
         SessionState::Lost => {
-            "Lost when the host restarted; its screen is gone · Ctrl+Shift+W removes it".into()
+            "Session lost (WSL stopped or the host restarted); its screen is gone · Ctrl+Shift+W \
+             removes it"
+                .into()
         }
+    }
+}
+
+/// Status-line text for typing into a finished session; `None` while it runs.
+fn ended_note(s: SessionState) -> Option<String> {
+    match s {
+        SessionState::Booting | SessionState::Running => None,
+        // Unlike in `pane_note`, the screen may still be there: a guest that died leaves it.
+        SessionState::Lost => Some(
+            "Session lost (WSL stopped or the host restarted); the host log says why · \
+             Ctrl+Shift+W removes it"
+                .into(),
+        ),
+        other => Some(pane_note(other)),
     }
 }
 
@@ -993,6 +1009,12 @@ impl State {
         self.focused
             .and_then(|id| self.sessions.get(&id))
             .is_some_and(|s| is_active(s.info.state))
+    }
+
+    /// Why input to the focused session goes nowhere, when it has finished.
+    pub fn focused_ended_note(&self) -> Option<String> {
+        let id = self.focused?;
+        ended_note(self.sessions.get(&id)?.info.state)
     }
 
     /// Message that closes the focused session: `Kill` while it runs, `Forget` once it has
@@ -2206,7 +2228,9 @@ mod tests {
             (SessionState::Killed, format!("Session killed · {rm}")),
             (
                 SessionState::Lost,
-                format!("Lost when the host restarted; its screen is gone · {rm}"),
+                format!(
+                    "Session lost (WSL stopped or the host restarted); its screen is gone · {rm}"
+                ),
             ),
         ];
         for (state, note) in cases {
@@ -2215,6 +2239,31 @@ mod tests {
             let vm = st.view_model(Instant::now());
             assert_eq!(vm.panes[0].note, note, "{state:?}");
         }
+    }
+
+    #[test]
+    fn typing_into_a_finished_session_explains_why_nothing_happens() {
+        let rm = "Ctrl+Shift+W removes it";
+        let cases = [
+            (SessionState::Running, None),
+            (
+                SessionState::Exited(Some(0)),
+                Some(format!("Session ended (exit code 0) · {rm}")),
+            ),
+            (SessionState::Killed, Some(format!("Session killed · {rm}"))),
+            (
+                SessionState::Lost,
+                Some(format!(
+                    "Session lost (WSL stopped or the host restarted); the host log says why · {rm}"
+                )),
+            ),
+        ];
+        for (state, note) in cases {
+            let mut st = with_sessions(1);
+            set_state(&mut st, 1, state);
+            assert_eq!(st.focused_ended_note(), note, "{state:?}");
+        }
+        assert_eq!(State::new().focused_ended_note(), None);
     }
 
     #[test]

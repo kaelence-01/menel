@@ -52,14 +52,18 @@ impl Default for StateFile {
 impl StateFile {
     /// Marks sessions that were `Booting` or `Running` as `Lost` (their process is not attached
     /// to this host instance) and makes sure the allocator stays ahead of every known id.
-    pub fn recover(&mut self) {
+    /// Returns how many sessions were marked.
+    pub fn recover(&mut self) -> usize {
+        let mut lost = 0;
         for s in &mut self.sessions {
             if matches!(s.state, SessionState::Booting | SessionState::Running) {
                 s.state = SessionState::Lost;
                 s.pid = None;
+                lost += 1;
             }
             self.next_session_id = self.next_session_id.max(s.id.0 + 1);
         }
+        lost
     }
 
     /// Drops the oldest finished sessions beyond the retention limit.
@@ -99,11 +103,7 @@ pub fn load(dir: &Path) -> io::Result<StateFile> {
     match serde_json::from_str::<StateFile>(&text) {
         Ok(s) if s.version == STATE_VERSION => Ok(s),
         _ => {
-            eprintln!(
-                "menel-host: unreadable {}; moved to {}.corrupt",
-                p.display(),
-                STATE_FILE
-            );
+            hlog!("unreadable {}; moved to {STATE_FILE}.corrupt", p.display());
             let _ = fs::rename(&p, dir.join(format!("{STATE_FILE}.corrupt")));
             Ok(StateFile::default())
         }
