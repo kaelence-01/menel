@@ -27,7 +27,9 @@ use glyphon::{
 
 use crate::fonts::{self, LINE_HEIGHT};
 use crate::icon_pipeline::IconPipeline;
-use crate::layout::{cursor_fg_override, fit_with_ellipsis, grid_rects, row_hash, text_spans_with};
+use crate::layout::{
+    RowSegment, cursor_fg_override, fit_with_ellipsis, grid_rects, row_hash, row_segments,
+};
 use crate::rect_pipeline::{RectInstance, RectPipeline};
 use crate::types::{FontRole, FontWeight, Frame, GridLayer, RenderError, Rgba, TextRun};
 use menel_core::grid::Rgb;
@@ -58,6 +60,37 @@ const BRAND_PREFERENCE: [&str; 6] = [
 
 /// Cached chrome buffers are dropped all at once past this many entries.
 const CHROME_CACHE_LIMIT: usize = 512;
+/// Cached [`glyph_fits`] answers are dropped all at once past this many entries.
+const FITS_CACHE_LIMIT: usize = 8192;
+
+/// Terminal cell of one monospace font size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CellMetrics {
+    /// `(width, height)` in whole pixels.
+    cell: (f32, f32),
+    /// Natural advance of the monospace font, `<= cell.0`.
+    advance: f32,
+    font_size: f32,
+}
+
+impl CellMetrics {
+    /// Letter spacing (em) that stretches the natural advance to exactly one cell.
+    ///
+    /// cosmic-text's `set_monospace_width` cannot do this: without its `monospace_fallback`
+    /// feature it never resizes glyphs, and its final rounding divides pixels by em, so glyphs
+    /// drifted up to 0.64 px per column away from the cursor and the cell backgrounds.
+    fn tracking(&self) -> f32 {
+        (self.cell.0 - self.advance) / self.font_size
+    }
+
+    /// Offset that centres a stretched glyph in its cell.
+    fn pad(&self) -> f32 {
+        (self.cell.0 - self.advance) / 2.0
+    }
+}
+
+/// Shaped text of one row: buffers with their x offset from the grid origin.
+type ShapedRow = Vec<(f32, Buffer)>;
 
 #[derive(Hash, PartialEq, Eq)]
 struct ChromeKey {
@@ -75,7 +108,7 @@ struct GridCache {
     cols: u16,
     font_size: u32,
     cell: (u32, u32),
-    rows: Vec<Option<(u64, Buffer)>>,
+    rows: Vec<Option<(u64, ShapedRow)>>,
 }
 
 pub(crate) struct Engine {
@@ -97,7 +130,9 @@ pub(crate) struct Engine {
     mono: FamilyOwned,
     ui: FamilyOwned,
     brand: FamilyOwned,
-    cell_sizes: HashMap<u32, (f32, f32)>,
+    cell_sizes: HashMap<u32, CellMetrics>,
+    /// [`glyph_fits`] by `(character, font size bits)`.
+    fits: HashMap<(char, u32), bool>,
     grids: HashMap<u64, GridCache>,
     chrome: HashMap<ChromeKey, Buffer>,
 }
@@ -143,46 +178,109 @@ fn pick_family(
     (family, found)
 }
 
-fn mono_attrs(family: &FamilyOwned, bold: bool, italic: bool) -> Attrs<'_> {
+fn mono_attrs(family: &FamilyOwned, bold: bool, italic: bool, tracking: f32) -> Attrs<'_> {
     let w = if bold {
         FontWeight::Bold
     } else {
         FontWeight::Regular
     };
-    fonts::attrs(family, fonts::weight(FontRole::Mono, w), italic, 0.0)
+    fonts::attrs(family, fonts::weight(FontRole::Mono, w), italic, tracking)
 }
 
-fn build_row_buffer(
+fn cell_metrics(fs: &mut FontSystem, mono: &FamilyOwned, font_size: f32) -> CellMetrics {
+    let mut advance = fonts::shaped_width(fs, mono, "M", font_size, Weight::NORMAL, 0.0);
+    if advance <= 0.0 {
+        // No usable font at all: fall back to a typical monospace advance.
+        advance = font_size * 0.6;
+    }
+    CellMetrics {
+        cell: (advance.ceil(), (font_size * LINE_HEIGHT).ceil()),
+        advance,
+        font_size,
+    }
+}
+
+/// Whether `c` shaped alone with the cell tracking advances exactly one cell.
+fn glyph_fits(fs: &mut FontSystem, mono: &FamilyOwned, c: char, m: CellMetrics) -> bool {
+    let mut buffer = Buffer::new(fs, Metrics::new(m.font_size, m.cell.1));
+    buffer.set_wrap(Wrap::None);
+    buffer.set_size(None, None);
+    let mut s = [0u8; 4];
+    buffer.set_text(
+        c.encode_utf8(&mut s),
+        &mono_attrs(mono, false, false, m.tracking()),
+        Shaping::Advanced,
+        None,
+    );
+    buffer.shape_until_scroll(fs, false);
+    let mut glyphs = buffer.layout_runs().flat_map(|r| r.glyphs.iter());
+    match (glyphs.next(), glyphs.next()) {
+        (Some(g), None) => (g.w - m.cell.0).abs() < 0.01,
+        _ => false,
+    }
+}
+
+fn shape_segment(
     fs: &mut FontSystem,
     mono: &FamilyOwned,
-    row: &[menel_core::grid::RenderCell],
-    fg_override: Option<(u16, Rgb)>,
-    font_size: f32,
-    cell: (f32, f32),
+    spans: &[(String, Rgb, bool, bool)],
+    m: CellMetrics,
+    tracking: f32,
 ) -> Buffer {
-    let mut buffer = Buffer::new(fs, Metrics::new(font_size, cell.1));
+    let mut buffer = Buffer::new(fs, Metrics::new(m.font_size, m.cell.1));
     buffer.set_wrap(Wrap::None);
-    buffer.set_size(None, Some(cell.1));
-    // Pin every glyph to the cell width so columns line up even when the cell width was rounded up.
-    buffer.set_monospace_width(Some(cell.0));
-    let spans = text_spans_with(row, fg_override);
+    buffer.set_size(None, Some(m.cell.1));
     let rich: Vec<(&str, Attrs<'_>)> = spans
         .iter()
         .map(|(text, fg, bold, italic)| {
             (
                 text.as_str(),
-                mono_attrs(mono, *bold, *italic).color(Color::rgb(fg.r, fg.g, fg.b)),
+                mono_attrs(mono, *bold, *italic, tracking).color(Color::rgb(fg.r, fg.g, fg.b)),
             )
         })
         .collect();
     buffer.set_rich_text(
         rich,
-        &mono_attrs(mono, false, false),
+        &mono_attrs(mono, false, false, tracking),
         Shaping::Advanced,
         None,
     );
     buffer.shape_until_scroll(fs, false);
     buffer
+}
+
+/// Shapes one grid row so that the text of column `n` starts at `n × cell width`.
+fn shape_row(
+    fs: &mut FontSystem,
+    mono: &FamilyOwned,
+    fits: &mut HashMap<(char, u32), bool>,
+    row: &[menel_core::grid::RenderCell],
+    fg_override: Option<(u16, Rgb)>,
+    m: CellMetrics,
+) -> ShapedRow {
+    if fits.len() > FITS_CACHE_LIMIT {
+        fits.clear();
+    }
+    let size_bits = m.font_size.to_bits();
+    let segs = row_segments(row, fg_override, |c| {
+        *fits
+            .entry((c, size_bits))
+            .or_insert_with(|| glyph_fits(fs, mono, c, m))
+    });
+    segs.iter()
+        .map(|seg: &RowSegment| {
+            let x = f32::from(seg.col) * m.cell.0;
+            if seg.fitted {
+                let buffer = shape_segment(fs, mono, &seg.spans, m, m.tracking());
+                (x + m.pad(), buffer)
+            } else {
+                let buffer = shape_segment(fs, mono, &seg.spans, m, 0.0);
+                let w = buffer.layout_runs().map(|r| r.line_w).fold(0.0, f32::max);
+                let room = f32::from(seg.cells) * m.cell.0;
+                (x + ((room - w) / 2.0).max(0.0), buffer)
+            }
+        })
+        .collect()
 }
 
 /// Rows of `layer` that intersect its clip rectangle.
@@ -272,6 +370,7 @@ impl Engine {
             ui,
             brand,
             cell_sizes: HashMap::new(),
+            fits: HashMap::new(),
             grids: HashMap::new(),
             chrome: HashMap::new(),
         })
@@ -309,30 +408,23 @@ impl Engine {
         );
         self.mono = mono;
         self.cell_sizes.clear();
+        self.fits.clear();
         self.grids.clear();
         self.chrome.clear();
         found
     }
 
     pub(crate) fn cell_size(&mut self, font_size: f32) -> (f32, f32) {
-        if let Some(c) = self.cell_sizes.get(&font_size.to_bits()) {
-            return *c;
+        self.metrics(font_size).cell
+    }
+
+    fn metrics(&mut self, font_size: f32) -> CellMetrics {
+        if let Some(m) = self.cell_sizes.get(&font_size.to_bits()) {
+            return *m;
         }
-        let mut width = fonts::shaped_width(
-            &mut self.font_system,
-            &self.mono,
-            "M",
-            font_size,
-            Weight::NORMAL,
-            0.0,
-        );
-        if width <= 0.0 {
-            // No usable font at all: fall back to a typical monospace advance.
-            width = font_size * 0.6;
-        }
-        let cell = (width.ceil(), (font_size * LINE_HEIGHT).ceil());
-        self.cell_sizes.insert(font_size.to_bits(), cell);
-        cell
+        let m = cell_metrics(&mut self.font_system, &self.mono, font_size);
+        self.cell_sizes.insert(font_size.to_bits(), m);
+        m
     }
 
     pub(crate) fn measure(
@@ -399,7 +491,9 @@ impl Engine {
         }
     }
 
-    fn ensure_rows(&mut self, layer: &GridLayer, cell: (f32, f32)) {
+    fn ensure_rows(&mut self, layer: &GridLayer) {
+        let m = self.metrics(layer.font_size);
+        let cell = m.cell;
         let grid = &layer.grid;
         let cols = grid.cols as usize;
         let cache = self.grids.entry(layer.id).or_default();
@@ -425,15 +519,15 @@ impl Engine {
             if matches!(&cache.rows[r], Some((h, _)) if *h == hash) {
                 continue;
             }
-            let buffer = build_row_buffer(
+            let shaped = shape_row(
                 &mut self.font_system,
                 &self.mono,
+                &mut self.fits,
                 row,
                 over,
-                layer.font_size,
-                cell,
+                m,
             );
-            cache.rows[r] = Some((hash, buffer));
+            cache.rows[r] = Some((hash, shaped));
         }
     }
 
@@ -480,8 +574,8 @@ impl Engine {
         self.popup_icons.trim();
 
         // Text.
-        for (layer, cell) in frame.grids.iter().zip(&cells) {
-            self.ensure_rows(layer, *cell);
+        for layer in &frame.grids {
+            self.ensure_rows(layer);
         }
         self.ensure_chrome(frame);
         self.viewport.update(
@@ -505,10 +599,13 @@ impl Engine {
                 bottom: (clip.y + clip.h).ceil() as i32,
             };
             for r in visible_rows(layer, cell.1) {
-                if let Some((_, buffer)) = &cache.rows[r] {
+                let Some((_, shaped)) = &cache.rows[r] else {
+                    continue;
+                };
+                for (x, buffer) in shaped {
                     grid_areas.push(TextArea {
                         buffer,
-                        left: layer.origin.0,
+                        left: layer.origin.0 + x,
                         top: layer.origin.1 + r as f32 * cell.1,
                         scale: 1.0,
                         bounds,
@@ -627,9 +724,96 @@ fn text_areas<'a>(chrome: &'a HashMap<ChromeKey, Buffer>, runs: &[TextRun]) -> V
 
 #[cfg(test)]
 mod tests {
-    use super::{BRAND_PREFERENCE, MONO_PREFERENCE, UI_PREFERENCE, choose_family, pick_family};
+    use super::{
+        BRAND_PREFERENCE, MONO_PREFERENCE, UI_PREFERENCE, cell_metrics, choose_family, pick_family,
+        shape_row,
+    };
     use crate::fonts;
     use glyphon::Family;
+    use menel_core::grid::{CellFlags, RenderCell, Rgb};
+    use std::collections::HashMap;
+
+    fn row(text: &str) -> Vec<RenderCell> {
+        let mut cells = Vec::new();
+        for ch in text.chars() {
+            let wide = ch == '世';
+            cells.push(RenderCell {
+                ch,
+                fg: Rgb::hex(0xFFFFFF),
+                bg: Rgb::hex(0),
+                flags: CellFlags(if wide { CellFlags::WIDE } else { 0 }),
+            });
+            if wide {
+                cells.push(RenderCell {
+                    ch: ' ',
+                    fg: Rgb::hex(0xFFFFFF),
+                    bg: Rgb::hex(0),
+                    flags: CellFlags(CellFlags::SPACER),
+                });
+            }
+        }
+        cells
+    }
+
+    /// Left edge of every shaped glyph that starts a column, as `(column, x)`. Segments hold no
+    /// spacer, so a glyph's column is its char index plus the wide characters before it.
+    fn glyph_columns(text: &str, font_size: f32) -> (Vec<(usize, char, f32)>, f32, f32) {
+        let mut fs = fonts::new_font_system();
+        let (mono, _) = pick_family(&fs, None, &MONO_PREFERENCE, Family::Monospace);
+        let m = cell_metrics(&mut fs, &mono, font_size);
+        let cells = row(text);
+        let shaped = shape_row(&mut fs, &mono, &mut HashMap::new(), &cells, None, m);
+        let mut cols = Vec::new();
+        for (x, buffer) in &shaped {
+            let seg_col = (x / m.cell.0).floor() as usize;
+            for run in buffer.layout_runs() {
+                for g in run.glyphs {
+                    let before = &run.text[..g.start];
+                    let col = seg_col
+                        + before
+                            .chars()
+                            .map(|c| if c == '世' { 2 } else { 1 })
+                            .sum::<usize>();
+                    let ch = run.text[g.start..].chars().next().unwrap_or(' ');
+                    cols.push((col, ch, x + g.x));
+                }
+            }
+        }
+        (cols, m.cell.0, m.pad())
+    }
+
+    #[test]
+    fn glyphs_start_on_their_cell_at_common_scales() {
+        // 14 px at Windows scales of 100, 125 and 150 %: the natural advance is fractional and
+        // the cell is rounded up, which is where the old layout drifted from the cursor.
+        let line: String = "fn main() { let x = 1 -> != == ; } ".repeat(4);
+        let last = line.chars().count() - 1;
+        for size in [14.0, 17.5, 21.0] {
+            let (cols, cw, pad) = glyph_columns(&line, size);
+            assert!(cols.iter().any(|(c, ..)| *c == last), "size {size}");
+            for (col, _, x) in cols {
+                let want = col as f32 * cw + pad;
+                assert!(
+                    (x - want).abs() < 0.05,
+                    "size {size} col {col}: x {x} want {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_character_does_not_shift_the_columns_after_it() {
+        let (cols, cw, pad) = glyph_columns("ab世cd", 17.5);
+        let narrow: Vec<_> = cols.into_iter().filter(|(_, ch, _)| *ch != '世').collect();
+        assert_eq!(
+            narrow.iter().map(|(c, ..)| *c).collect::<Vec<_>>(),
+            [0, 1, 4, 5]
+        );
+        for (col, _, x) in narrow {
+            let want = col as f32 * cw + pad;
+            assert!((x - want).abs() < 0.05, "col {col}: x {x} want {want}");
+        }
+    }
 
     #[test]
     fn roles_resolve_to_bundled_families() {

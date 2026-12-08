@@ -58,20 +58,85 @@ pub(crate) fn text_spans_with(
         if cell.flags.has(CellFlags::SPACER) {
             continue;
         }
-        let fg = match fg_override {
-            Some((col, c)) if col as usize == i => c,
-            _ => cell.fg,
-        };
-        let bold = cell.flags.has(CellFlags::BOLD);
-        let italic = cell.flags.has(CellFlags::ITALIC);
-        match spans.last_mut() {
-            Some((text, color, b, it)) if *color == fg && *b == bold && *it == italic => {
-                text.push(cell.ch);
-            }
-            _ => spans.push((cell.ch.to_string(), fg, bold, italic)),
-        }
+        push_span(&mut spans, cell, cell_fg(cell, i, fg_override));
     }
     spans
+}
+
+fn cell_fg(cell: &RenderCell, col: usize, fg_override: Option<(u16, Rgb)>) -> Rgb {
+    match fg_override {
+        Some((c, rgb)) if c as usize == col => rgb,
+        _ => cell.fg,
+    }
+}
+
+fn push_span(spans: &mut Vec<(String, Rgb, bool, bool)>, cell: &RenderCell, fg: Rgb) {
+    let bold = cell.flags.has(CellFlags::BOLD);
+    let italic = cell.flags.has(CellFlags::ITALIC);
+    match spans.last_mut() {
+        Some((text, color, b, it)) if *color == fg && *b == bold && *it == italic => {
+            text.push(cell.ch);
+        }
+        _ => spans.push((cell.ch.to_string(), fg, bold, italic)),
+    }
+}
+
+/// Cells of one row shaped together and drawn from column `col`, `cells` columns wide.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RowSegment {
+    pub col: u16,
+    pub cells: u16,
+    /// Every character advances exactly one cell, so the run is laid out as is. Otherwise the
+    /// segment holds a single character that is placed in its own cells.
+    pub fitted: bool,
+    pub spans: Vec<(String, Rgb, bool, bool)>,
+}
+
+/// Splits a row into [`RowSegment`]s. Characters for which `fits` is true (their shaped advance
+/// is one cell) are grouped; a wide character or one that does not fit, typically from a
+/// fallback font, gets a segment of its own so its advance cannot shift the columns after it.
+pub(crate) fn row_segments(
+    row: &[RenderCell],
+    fg_override: Option<(u16, Rgb)>,
+    mut fits: impl FnMut(char) -> bool,
+) -> Vec<RowSegment> {
+    let mut segs: Vec<RowSegment> = Vec::new();
+    for (i, cell) in row.iter().enumerate() {
+        if cell.flags.has(CellFlags::SPACER) {
+            continue;
+        }
+        let col = i as u16;
+        let fg = cell_fg(cell, i, fg_override);
+        let wide = cell.flags.has(CellFlags::WIDE);
+        if !wide && fits(cell.ch) {
+            match segs.last_mut() {
+                Some(s) if s.fitted && s.col + s.cells == col => {
+                    push_span(&mut s.spans, cell, fg);
+                    s.cells += 1;
+                }
+                _ => {
+                    let mut spans = Vec::new();
+                    push_span(&mut spans, cell, fg);
+                    segs.push(RowSegment {
+                        col,
+                        cells: 1,
+                        fitted: true,
+                        spans,
+                    });
+                }
+            }
+        } else {
+            let mut spans = Vec::new();
+            push_span(&mut spans, cell, fg);
+            segs.push(RowSegment {
+                col,
+                cells: if wide { 2 } else { 1 },
+                fitted: false,
+                spans,
+            });
+        }
+    }
+    segs
 }
 
 /// Hash of everything that affects a row's shaped text (characters, foreground, flags and the
@@ -353,6 +418,50 @@ mod tests {
         assert_eq!(spans.len(), 3);
         assert_eq!(spans[1], ("b".to_string(), Rgb::hex(9), false, false));
         assert_ne!(row_hash(&row, None), row_hash(&row, Some((1, Rgb::hex(9)))));
+    }
+
+    #[test]
+    fn row_segments_isolate_wide_and_unfitting_characters() {
+        let row = [
+            cell('a', 1, BG, 0),
+            cell('b', 2, BG, 0),
+            cell('世', 1, BG, CellFlags::WIDE),
+            cell(' ', 1, BG, CellFlags::SPACER),
+            cell('c', 1, BG, 0),
+            cell('\u{f120}', 1, BG, 0),
+            cell('d', 1, BG, 0),
+            cell('e', 1, BG, 0),
+        ];
+        let segs = row_segments(&row, None, |c| c.is_ascii());
+        let shape: Vec<(u16, u16, bool, String)> = segs
+            .iter()
+            .map(|s| {
+                let text = s.spans.iter().map(|(t, ..)| t.as_str()).collect();
+                (s.col, s.cells, s.fitted, text)
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (0, 2, true, "ab".to_string()),
+                (2, 2, false, "世".to_string()),
+                (4, 1, true, "c".to_string()),
+                (5, 1, false, "\u{f120}".to_string()),
+                (6, 2, true, "de".to_string()),
+            ]
+        );
+        assert_eq!(segs[0].spans.len(), 2, "colours still split spans");
+    }
+
+    #[test]
+    fn row_segments_apply_the_cursor_override() {
+        let row = [cell('a', 1, BG, 0), cell('b', 1, BG, 0)];
+        let segs = row_segments(&row, Some((1, Rgb::hex(9))), |_| true);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(
+            segs[0].spans[1],
+            ("b".to_string(), Rgb::hex(9), false, false)
+        );
     }
 
     #[test]

@@ -3,14 +3,23 @@
 use menel_render::Rect;
 
 use super::canvas::{Canvas, rect};
-use super::theme::{SILVER, WAITING, format_mem, size, space, status_color, text};
+use super::theme::{
+    NEBULA, NEBULA_2, SILVER, WAITING, format_mem, size, space, status_color, text,
+};
 use super::ui::{self, ButtonKind};
 use super::vm::{Dot, Hit, SessionRow, ViewModel};
 
 /// Draws the sidebar card into `area` (physical px).
 pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
     ui::card(c, area);
-    let band = ui::section_heading(c, area, "Sessions");
+    let brand = brand_band(c, vm, area);
+    let below = rect(
+        area.x,
+        brand.y + brand.h,
+        area.w,
+        (area.h - brand.h).max(0.0),
+    );
+    let band = ui::section_heading(c, below, "Sessions");
     let new = ui::button(
         c,
         band.x + band.w - c.px(space::L),
@@ -98,6 +107,40 @@ pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
     }
 }
 
+/// The lockup, the version mark and the workspace name across the top of the card. The
+/// workspace name is dropped when less than `space::XXL` is left for it.
+fn brand_band(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) -> Rect {
+    let band = rect(area.x, area.y, area.w, c.px(size::BRAND_H).min(area.h));
+    let line = c.px(size::BORDER);
+    c.fill(
+        rect(band.x, band.y + band.h - line, band.w, line),
+        NEBULA,
+        0.0,
+    );
+    let cy = band.y + (band.h - line) / 2.0;
+    let pad = c.px(space::L);
+    let right = band.x + band.w - pad;
+
+    let mut x = band.x + pad;
+    x += ui::lockup(c, x, cy).w;
+    if !vm.update.current.is_empty() {
+        x += c.px(space::M);
+        x = super::version_mark(c, &vm.update, x, cy, right);
+    }
+    if !vm.title.is_empty() {
+        let gap = c.px(space::M);
+        let room = right - x - 2.0 * gap - line;
+        if room >= c.px(space::XXL) {
+            let sep = c.px(space::XL);
+            x += gap;
+            c.fill(rect(x, cy - sep / 2.0, line, sep), NEBULA_2, 0.0);
+            x += line + gap;
+            c.text(x, cy, &vm.title, text::DATA, Some(room));
+        }
+    }
+    band
+}
+
 fn row(c: &mut Canvas<'_>, s: &SessionRow, r: Rect) {
     ui::list_row(c, r, s.focused);
     let pad = c.px(space::L);
@@ -166,7 +209,7 @@ fn row(c: &mut Canvas<'_>, s: &SessionRow, r: Rect) {
 #[cfg(test)]
 mod tests {
     use menel_ipc::msg::SessionId;
-    use menel_render::{FontRole, FontWeight, IconPrim, RectPrim};
+    use menel_render::{FontRole, FontWeight, Icon, IconPrim, RectPrim};
 
     use super::*;
     use crate::view::theme::{CYAN, WORKING};
@@ -235,7 +278,13 @@ mod tests {
         draw(&mut c, vm, rect(0.0, 0.0, 240.0, 600.0));
         Drawn {
             rects: c.frame.rects,
-            icons: c.frame.icons,
+            // The brand band's symbol is drawn on every sidebar; the tests look at the rows.
+            icons: c
+                .frame
+                .icons
+                .into_iter()
+                .filter(|i| i.icon != Icon::Symbol)
+                .collect(),
             texts: c.frame.texts.into_iter().map(|t| t.text).collect(),
             hits: c.hits.into_iter().map(|h| h.hit).collect(),
         }

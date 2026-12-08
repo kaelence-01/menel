@@ -110,7 +110,7 @@ becomes `/home/x`).
 | Right click | Copy the selection, or paste when nothing is selected |
 | Shift+PageUp / Shift+PageDown, mouse wheel | Scroll back |
 | Shift+drag | Select even when the program uses the mouse |
-| Ctrl+= (or Ctrl++) / Ctrl+- / Ctrl+0, Ctrl+wheel | Larger / smaller / configured font size |
+| Ctrl+= (or Ctrl++) / Ctrl+- / Ctrl+0, Ctrl+wheel | Zoom the whole window in / out / back to the configured font size |
 | Ctrl+Shift+F | Search the scrollback of the focused session |
 | Ctrl+Shift+R | Rename the focused session |
 | Ctrl+click on a link | Open it in the browser (Ctrl+hover underlines it) |

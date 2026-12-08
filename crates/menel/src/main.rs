@@ -38,7 +38,7 @@ Options:
   --host NAME   Session host to connect to (started when not running). Default: default
   -w, --workspace PATH
                 Start the sessions of a workspace (a directory or a menel.toml) that are
-                not running yet, and show its name in the header
+                not running yet, and show its name at the top of the sidebar
   --selftest    Render a test frame off-screen and exit (no window, no host)
   --gallery DIR Render the UI scenes off-screen as PNG files into DIR and exit
                 (no window, no host)

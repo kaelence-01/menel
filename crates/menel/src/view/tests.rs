@@ -170,9 +170,8 @@ fn regions_add_up_with_the_gaps() {
         let gap = geometry::px(theme::size::GAP, scale);
         for show_right in [true, false] {
             let r = regions(W, H, show_right, &cfg);
-            assert_eq!(r.header.h, geometry::px(theme::size::HEADER_H, scale));
             assert_eq!(r.status.h, geometry::px(theme::size::STATUS_H, scale));
-            assert_eq!(r.header.y + r.header.h + gap, r.sidebar.y);
+            assert_eq!(r.sidebar.y, gap, "the body starts at the top of the window");
             assert_eq!(r.sidebar.y + r.sidebar.h + gap, r.status.y);
             assert_eq!(r.sidebar.x, gap);
             assert_eq!(r.sidebar.x + r.sidebar.w + gap, r.centre.x);
@@ -200,11 +199,36 @@ fn pane_contents_sit_below_the_pane_header_in_whole_cells() {
         );
         for count in 1..=4 {
             for g in geometry::pane_geoms(W, H, LayoutMode::Grid, count, true, &cfg) {
-                assert_eq!(g.content.x, g.outer.x + inset);
-                assert_eq!(g.content.y, g.outer.y + header + inset);
+                assert!(g.content.x >= g.outer.x + inset);
+                assert!(g.content.y >= g.outer.y + header + inset);
                 assert!(inside(&g.content, &g.outer));
                 assert_eq!(g.content.w % cfg.cell.0, 0.0);
                 assert_eq!(g.content.h % cfg.cell.1, 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn pane_contents_are_centred_in_the_pane_body() {
+    // 15/14: a zoom step on top of 100 % gives a scale that is not a round number.
+    for scale in [1.0, 15.0 / 14.0, 1.25, 1.5] {
+        let cfg = cfg(scale);
+        let (header, inset) = (
+            geometry::px(theme::size::PANE_HEADER_H, scale),
+            geometry::px(theme::size::PANE_INSET, scale),
+        );
+        for count in 1..=4 {
+            for g in geometry::pane_geoms(W, H, LayoutMode::Grid, count, true, &cfg) {
+                let (o, c) = (g.outer, g.content);
+                let left = c.x - (o.x + inset);
+                let right = (o.x + o.w - inset) - (c.x + c.w);
+                let top = c.y - (o.y + header + inset);
+                let bottom = (o.y + o.h - inset) - (c.y + c.h);
+                assert!((right - left).abs() <= 1.0, "left {left} right {right}");
+                assert!((bottom - top).abs() <= 1.0, "top {top} bottom {bottom}");
+                assert_eq!(c.x.fract(), 0.0);
+                assert_eq!(c.y.fract(), 0.0);
             }
         }
     }
@@ -299,12 +323,25 @@ fn focused_pane_has_cyan_border_and_labels() {
 }
 
 #[test]
-fn banner_replaces_shortcuts() {
+fn banner_shows_in_the_command_line_before_the_host_status() {
     let mut vm = sample();
     vm.banner = Some("oops".into());
     let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
-    assert!(frame.texts.iter().any(|t| t.text == "oops"));
-    assert!(!frame.texts.iter().any(|t| t.text.contains("Ctrl+Shift+T")));
+    let status = regions(W, H, true, &cfg(1.0)).status;
+    let run = |s: &str| frame.texts.iter().find(|t| t.text == s).expect(s);
+    let (banner, host) = (run("oops"), run("host connected"));
+    assert!(banner.y >= status.y && host.y >= status.y);
+    assert!(banner.x + banner.max_width.expect("bounded") <= host.x);
+}
+
+#[test]
+fn command_line_lists_no_shortcuts() {
+    for banner in [None, Some("oops".to_string())] {
+        let mut vm = sample();
+        vm.banner = banner;
+        let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
+        assert!(!frame.texts.iter().any(|t| t.text.contains("Ctrl+Shift+T")));
+    }
 }
 
 #[test]
@@ -316,17 +353,30 @@ fn command_button_opens_the_palette_from_the_bottom_line() {
     assert!(inside(&open[0].rect, &status));
     assert!(frame.texts.iter().any(|t| t.text == "Run a command…"));
     assert!(frame.texts.iter().any(|t| t.text == "Ctrl+Shift+P"));
-    assert!(
-        frame
-            .texts
-            .iter()
-            .any(|t| t.text.contains("Ctrl+Shift+F find"))
-    );
 }
 
 #[test]
-fn header_draws_the_lockup_and_the_title_only_when_set() {
-    let header = regions(W, H, true, &cfg(1.0)).header;
+fn layout_and_panel_buttons_sit_in_the_command_line() {
+    let (_, hits) = build(&sample(), W, H, &cfg(1.0), &mut measure);
+    let status = regions(W, H, true, &cfg(1.0)).status;
+    for h in [Hit::ToggleLayout, Hit::ToggleRightPanel] {
+        let r = hits.iter().find(|r| r.hit == h).expect("button").rect;
+        assert!(inside(&r, &status), "{h:?}");
+    }
+}
+
+/// The brand band at the top of the sidebar.
+fn brand_band() -> Rect {
+    let sidebar = regions(W, H, true, &cfg(1.0)).sidebar;
+    Rect {
+        h: geometry::px(theme::size::BRAND_H, 1.0),
+        ..sidebar
+    }
+}
+
+#[test]
+fn sidebar_draws_the_lockup_and_the_title_only_when_set() {
+    let band = brand_band();
     let drawn = |title: &str| {
         let mut vm = sample();
         vm.title = title.into();
@@ -334,17 +384,24 @@ fn header_draws_the_lockup_and_the_title_only_when_set() {
         let symbol = frame
             .icons
             .iter()
-            .any(|i| i.icon == Icon::Symbol && inside(&i.rect, &header));
-        let in_header = |s: &str| {
-            frame
-                .texts
-                .iter()
-                .any(|t| t.text == s && t.y < header.y + header.h)
+            .any(|i| i.icon == Icon::Symbol && inside(&i.rect, &band));
+        let in_band = |s: &str| {
+            frame.texts.iter().any(|t| {
+                t.text == s && t.x >= band.x && t.x < band.x + band.w && t.y < band.y + band.h
+            })
         };
-        (symbol, in_header("MENEL"), in_header("web"))
+        (symbol, in_band("MENEL"), in_band("web"))
     };
     assert_eq!(drawn(""), (true, true, false));
     assert_eq!(drawn("web"), (true, true, true));
+}
+
+#[test]
+fn nothing_is_drawn_above_the_cards() {
+    let (frame, _) = build(&sample(), W, H, &cfg(1.0), &mut measure);
+    let top = regions(W, H, true, &cfg(1.0)).sidebar.y;
+    assert!(frame.texts.iter().all(|t| t.y >= top));
+    assert!(frame.icons.iter().all(|i| i.rect.y >= top));
 }
 
 #[test]
@@ -554,7 +611,8 @@ fn panel_at_routes_points_to_panels() {
     assert_eq!(at(W - 100.0, 800.0, true), None);
     assert_eq!(at(W / 2.0, 300.0, true), None);
     assert_eq!(at(W - 100.0, 100.0, false), None);
-    assert_eq!(at(100.0, 10.0, true), None);
+    // The gap above the cards.
+    assert_eq!(at(100.0, 4.0, true), None);
 }
 
 #[test]
@@ -835,7 +893,8 @@ fn available_mark_is_clickable_and_opens_no_dialog_by_itself() {
 }
 
 #[test]
-fn version_mark_clears_the_title_and_host_status() {
+fn version_mark_clears_the_title_and_stays_in_the_brand_band() {
+    let band = brand_band();
     for state in [UpdateState::Idle, available(false), failed()] {
         let vm = update_vm(state, false);
         let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
@@ -857,8 +916,7 @@ fn version_mark_clears_the_title_and_host_status() {
             .find(|t| t.text == "MENEL" && t.role == FontRole::Mono)
             .map_or(f32::MAX, |t| t.x);
         assert!(title >= mark_end);
-        let host = run("host connected").0;
-        assert!(host >= mark_end);
+        assert!(mark_end <= band.x + band.w, "{:?}", vm.update.state);
     }
 }
 
@@ -919,7 +977,7 @@ fn downloading_shows_progress_without_a_click_target() {
         fraction: 0.42,
     };
     let (texts, _, hits) = update_frame(&update_vm(state, false));
-    assert!(texts.iter().any(|t| t == "Updating to v0.2.0 · 42%"));
+    assert!(texts.iter().any(|t| t == "↓ v0.2.0 · 42%"));
     assert!(!has_hit(&hits, Hit::UpdateOpen));
 }
 
