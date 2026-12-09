@@ -475,11 +475,18 @@ impl App {
 
     // ----- input -----------------------------------------------------------------------------
 
-    /// Sends user input to the focused session and returns its view to the live screen.
+    /// Sends user input to the focused session and returns its view to the live screen. A
+    /// finished session gets nothing; the status line says how it ended instead of the host's
+    /// bare "session is not running".
     fn send_input(&mut self, bytes: Vec<u8>) {
         let Some(session) = self.state.focused else {
             return;
         };
+        if let Some(note) = self.state.focused_ended_note() {
+            self.banner(note);
+            self.redraw();
+            return;
+        }
         self.state.clear_selection();
         self.state.scroll_focused_to_bottom();
         self.send(vec![ClientMsg::Input { session, bytes }]);

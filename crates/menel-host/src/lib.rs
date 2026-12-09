@@ -13,9 +13,17 @@
 //! `menel-proc` and `menel-ipc`.
 #![forbid(unsafe_code)]
 
+/// Writes a line to the host event log ([`hostlog`]); `format!` syntax.
+macro_rules! hlog {
+    ($($arg:tt)*) => {
+        $crate::hostlog::write(format_args!($($arg)*))
+    };
+}
+
 pub mod agents;
 pub mod backend;
 pub mod guest;
+pub mod hostlog;
 pub mod local;
 mod registry;
 mod server;
@@ -175,8 +183,18 @@ pub fn run(config: HostConfig) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     let mut st = state::load(&config.state_dir)?;
-    st.recover();
+    let lost = st.recover();
     state::save(&config.state_dir, &st)?;
+    hlog!(
+        "host `{}` started: version {}, pid {}, protocol {}",
+        config.name,
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        menel_ipc::PROTOCOL_VERSION
+    );
+    if lost > 0 {
+        hlog!("{lost} session(s) were still running when the previous host ended; marked lost");
+    }
 
     let (cmd_tx, rx) = channel();
     let core = Core::new(CoreParts {
@@ -206,5 +224,6 @@ pub fn run(config: HostConfig) -> io::Result<()> {
     stop.store(true, Ordering::Release);
     let _ = Connection::connect(&config.name);
     let _ = acceptor.join();
+    hlog!("host `{}` stopped", config.name);
     Ok(())
 }

@@ -253,6 +253,25 @@ of each session in `menel.toml`, or its `[defaults]`.
 MENEL never answers an agent for you. The attention panel only takes you to the session that
 needs you ("Open") or clears the item ("Dismiss").
 
+## When a session ends by itself
+
+The host records why every session ended in `%LOCALAPPDATA%\menel\logs\host-default.log`
+(on Linux, `~/.local/state/menel/logs/`), one timestamped line (UTC) per event: sessions started
+and ended with their exit code, kills and shutdowns with the client that asked, and WSL guests
+that started or were lost, with what `wsl.exe` printed and its exit status. The file is rotated
+to `host-default.log.1` at 1 MB.
+
+What the states mean:
+
+- **Exited N**: the shell or program finished by itself with exit code N.
+- **Killed**: someone asked: Ctrl+Shift+W, `menel-cli kill`, or a host shutdown
+  (`menel-cli shutdown`, `make run`).
+- **Lost**: the host lost the process without seeing it exit. Either the WSL guest died, which
+  takes every WSL session with it, or the host itself restarted.
+
+Typing into a finished session shows its state on the status line. When it happens, copy the
+lines around the time from the log into the report.
+
 ## What to note during the gate
 
 Write down anything that gets in the way, for the M4 gate review. In particular:

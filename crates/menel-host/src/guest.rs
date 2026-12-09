@@ -6,12 +6,12 @@
 //! the host holds those pipes, so unlike the spike's TCP channel nobody else can open shells.
 //!
 //! A reader thread per guest turns `GuestEvent`s into [`BackendEvent`]s. If the guest dies, every
-//! session it owned gets `BackendError` then `Exited { code: None }`, and the next spawn for that
-//! distro starts a fresh guest.
+//! session it owned gets `Lost` with the reason and the guest's exit status, and the next spawn
+//! for that distro starts a fresh guest. The guest's stderr goes to the host log.
 
 use std::collections::HashMap;
-use std::io;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::io::{self, BufRead, BufReader};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -118,6 +118,9 @@ impl GuestBackend {
                     .map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
                 let mut c = Command::new(wsl_exe);
                 c.args(args);
+                // wsl.exe's own messages (for example "the instance has terminated") are UTF-16
+                // on a pipe unless asked for UTF-8; they end up in the host log.
+                c.env("WSL_UTF8", "1");
                 // The host is usually windowless: do not flash a console for `wsl.exe`.
                 menel_proc::hide_console_window(&mut c);
                 Ok(c)
@@ -138,11 +141,16 @@ impl GuestBackend {
         {
             return Ok(Arc::clone(g));
         }
-        let guest = Guest::start(self.command(distro)?).map_err(|e| {
+        let shown = if distro.is_empty() { "default" } else { distro };
+        let label = match &self.config.launcher {
+            GuestLauncher::Wsl { .. } => format!("WSL `{shown}`"),
+            GuestLauncher::Direct { .. } => "direct".to_string(),
+        };
+        let guest = Guest::start(self.command(distro)?, label.clone()).map_err(|e| {
+            hlog!("guest {label} did not start: {e}");
             let GuestLauncher::Wsl { guest_path, .. } = &self.config.launcher else {
                 return e;
             };
-            let shown = if distro.is_empty() { "default" } else { distro };
             io::Error::new(
                 e.kind(),
                 format!(
@@ -151,6 +159,10 @@ impl GuestBackend {
                 ),
             )
         })?;
+        hlog!(
+            "guest {label} started (guest pid {})",
+            guest.pid.load(Ordering::Relaxed)
+        );
         guests.insert(distro.to_string(), Arc::clone(&guest));
         Ok(guest)
     }
@@ -230,14 +242,17 @@ struct Guest {
 }
 
 impl Guest {
-    /// Starts the process, sends the host `Hello` and waits for the guest's.
-    fn start(mut command: Command) -> io::Result<Arc<Self>> {
+    /// Starts the process, sends the host `Hello` and waits for the guest's. `label` names the
+    /// guest in host log lines.
+    fn start(mut command: Command, label: String) -> io::Result<Arc<Self>> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
             let _ = child.kill();
             let _ = child.wait();
             return Err(io::Error::other("guest pipes unavailable"));
@@ -246,10 +261,16 @@ impl Guest {
         let shared = Arc::new(Shared::default());
         let (hello_tx, hello_rx) = channel::<io::Result<u32>>();
         {
+            let label = label.clone();
+            thread::Builder::new()
+                .name("guest-stderr".into())
+                .spawn(move || forward_stderr(stderr, &label))?;
+        }
+        {
             let (shared, child) = (Arc::clone(&shared), Arc::clone(&child));
             thread::Builder::new()
                 .name("guest-reader".into())
-                .spawn(move || reader(stdout, shared, child, hello_tx))?;
+                .spawn(move || reader(stdout, shared, child, hello_tx, &label))?;
         }
         let guest = Arc::new(Self {
             stdin: Mutex::new(Some(stdin)),
@@ -328,12 +349,52 @@ impl Drop for Guest {
     }
 }
 
+/// Copies the guest's stderr (its own diagnostics, and wsl.exe's when the distro goes away) into
+/// the host log, one line at a time, until the pipe closes.
+fn forward_stderr(err: ChildStderr, label: &str) {
+    for line in BufReader::new(err).split(b'\n') {
+        let Ok(line) = line else { break };
+        // NULs survive from a wsl.exe that still wrote UTF-16 despite `WSL_UTF8`.
+        let text: String = String::from_utf8_lossy(&line)
+            .chars()
+            .filter(|&c| c != '\0' && c != '\r')
+            .collect();
+        if !text.trim().is_empty() {
+            hlog!("guest {label}: {}", text.trim_end());
+        }
+    }
+}
+
+/// How long a guest whose stdout closed gets to exit on its own, so its real exit status can be
+/// logged before it is killed.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// Waits up to [`EXIT_GRACE`] for the child to exit, then kills it; describes what happened.
+fn reap(child: &Mutex<Child>) -> String {
+    let deadline = std::time::Instant::now() + EXIT_GRACE;
+    loop {
+        let mut c = child.lock().unwrap();
+        match c.try_wait() {
+            Ok(Some(status)) => return format!("guest process exited ({status})"),
+            Ok(None) if std::time::Instant::now() < deadline => {}
+            Ok(None) | Err(_) => {
+                let _ = c.kill();
+                let _ = c.wait();
+                return "guest process still running; killed".into();
+            }
+        }
+        drop(c);
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Reads the guest's frames until its stdout ends, then fails every remaining session.
 fn reader(
     mut out: ChildStdout,
     shared: Arc<Shared>,
     child: Arc<Mutex<Child>>,
     hello_tx: Sender<io::Result<u32>>,
+    label: &str,
 ) {
     let reason = match read_frame::<_, GuestEvent>(&mut out) {
         Ok(Some(GuestEvent::Hello { version, guest_pid })) if version == PROTOCOL_VERSION => {
@@ -356,11 +417,15 @@ fn reader(
             msg
         }
     };
-    fail_all(&shared, &reason);
-    // Reap it (kill first: for `wsl.exe` the process may outlive a dead guest).
-    let mut child = child.lock().unwrap();
-    let _ = child.kill();
-    let _ = child.wait();
+    // Dead now, so no new session registers during the grace period; reap before failing the
+    // sessions so their log lines carry the exit status. `wsl.exe` may outlive a dead guest,
+    // hence the kill after the grace period.
+    shared.state.lock().unwrap().dead = true;
+    let reason = format!("{reason}; {}", reap(&child));
+    match fail_all(&shared, &reason) {
+        0 => hlog!("guest {label} stopped: {reason}"),
+        n => hlog!("guest {label} lost: {reason}; {n} session(s) ended with it"),
+    }
 }
 
 fn read_events(out: &mut ChildStdout, shared: &Shared) -> String {
@@ -373,20 +438,19 @@ fn read_events(out: &mut ChildStdout, shared: &Shared) -> String {
     }
 }
 
-/// Marks the guest dead and ends every remaining session with `BackendError` + `Exited(None)`.
-fn fail_all(shared: &Shared, reason: &str) {
+/// Marks the guest dead and ends every remaining session with `Lost`; returns how many.
+fn fail_all(shared: &Shared, reason: &str) -> usize {
     let mut st = shared.state.lock().unwrap();
     st.dead = true;
+    let mut ended = 0;
     for (id, entry) in st.sessions.drain() {
-        let _ = entry.events.send(BackendEvent::BackendError {
-            session: Some(SessionId(id)),
-            message: reason.to_string(),
-        });
-        let _ = entry.events.send(BackendEvent::Exited {
+        let _ = entry.events.send(BackendEvent::Lost {
             session: SessionId(id),
-            code: None,
+            reason: reason.to_string(),
         });
+        ended += 1;
     }
+    ended
 }
 
 fn handle(event: GuestEvent, shared: &Shared) {

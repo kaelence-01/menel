@@ -24,7 +24,8 @@ while IFS= read -r -d '' file; do
     done <<<"$hits"
     violations=1
   fi
-done < <(find . -path ./target -prune -o -type f \( -name '*.rs' -o -name Cargo.toml \) -print0)
+# vendor/ holds patched third-party crates, which keep their own platform code.
+done < <(find . \( -path ./target -o -path ./vendor \) -prune -o -type f \( -name '*.rs' -o -name Cargo.toml \) -print0)
 
 if [ "$violations" -ne 0 ]; then
   echo "portability check FAILED: OS-specific code outside allowed crates (${ALLOWED[*]})" >&2

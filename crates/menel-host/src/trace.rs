@@ -47,8 +47,8 @@ impl Recorder {
             attention: HashMap::new(),
         };
         match fs::create_dir_all(&r.dir) {
-            Ok(()) => eprintln!(
-                "menel-host: writing agent traces to {} (text tails: {})",
+            Ok(()) => hlog!(
+                "writing agent traces to {} (text tails: {})",
                 r.dir.display(),
                 if r.text { "on" } else { "off" }
             ),
@@ -80,7 +80,7 @@ impl Recorder {
 
     fn fail(&mut self, e: &io::Error) {
         if !self.disabled {
-            eprintln!("menel-host: agent trace disabled: {e}");
+            hlog!("agent trace disabled: {e}");
         }
         self.disabled = true;
         self.files.clear();

@@ -126,6 +126,10 @@ fn main() -> ExitCode {
         Err(m) => return usage(&m),
     };
 
+    // A host that cannot open its log still serves sessions; it only loses the record.
+    if let Err(e) = menel_host::hostlog::init(&state_dir, &name) {
+        eprintln!("menel-host: cannot open the host log: {e}");
+    }
     let mut config = HostConfig::new(name.clone(), state_dir);
     config.guest = launcher.map(|launcher| {
         Box::new(GuestBackend::new(GuestConfig { launcher }))
@@ -140,7 +144,7 @@ fn main() -> ExitCode {
             ExitCode::from(3)
         }
         Err(e) => {
-            eprintln!("menel-host: {e}");
+            menel_host::hostlog::write(format_args!("host `{name}` failed: {e}"));
             ExitCode::FAILURE
         }
     }
