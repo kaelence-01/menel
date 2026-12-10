@@ -33,7 +33,7 @@ use crate::keys::{self, KillConfirm, Shortcut};
 use crate::links;
 use crate::palette::{self, Action, Outcome, Palette};
 use crate::selection::{self, ClickTracker};
-use crate::state::State;
+use crate::state::{Here, State};
 use crate::update::Updater;
 use crate::view;
 use crate::view::vm::{Hit, HitRegion, ViewConfig};
@@ -549,7 +549,7 @@ impl App {
 
     fn run_shortcut(&mut self, sc: Shortcut) {
         match sc {
-            Shortcut::NewSession => self.spawn_session(),
+            Shortcut::NewTabHere => self.spawn_tab_here(),
             Shortcut::ZoomIn => self.set_font_px(self.font_px + 1.0),
             Shortcut::ZoomOut => self.set_font_px(self.font_px - 1.0),
             Shortcut::ZoomReset => self.set_font_px(self.config.font_size),
@@ -675,15 +675,58 @@ impl App {
 
     fn spawn_session(&mut self) {
         let shell = self.default_shell();
-        self.spawn(&shell, None, None);
+        self.spawn(&shell, None, None, None);
     }
 
-    fn spawn(&mut self, shell: &str, cwd: Option<&str>, name: Option<&str>) {
+    fn spawn(&mut self, shell: &str, cwd: Option<&str>, name: Option<&str>, group: Option<&str>) {
         let home = user_home();
-        let spec =
-            self.state
-                .new_session_spec(std::env::consts::OS, shell, cwd, name, home.as_deref());
+        let spec = self.state.new_session_spec(
+            std::env::consts::OS,
+            shell,
+            cwd,
+            name,
+            group,
+            home.as_deref(),
+        );
         self.send(vec![ClientMsg::Spawn(spec)]);
+    }
+
+    fn spawn_here(&mut self, here: Here) {
+        self.spawn(
+            &here.shell,
+            here.cwd.as_deref(),
+            None,
+            here.group.as_deref(),
+        );
+    }
+
+    /// New tab in the focused tab's project and folder; a plain new session with none focused.
+    fn spawn_tab_here(&mut self) {
+        let env_shell = std::env::var("SHELL").ok();
+        let here = self.state.here(
+            &self.default_shell(),
+            env_shell.as_deref(),
+            std::env::consts::OS,
+        );
+        match here {
+            Some(here) => self.spawn_here(here),
+            None => self.spawn_session(),
+        }
+    }
+
+    /// The `+` of a project block; an empty `group` is the ungrouped block.
+    fn spawn_tab_in(&mut self, group: &str) {
+        if group.is_empty() {
+            return self.spawn_session();
+        }
+        let env_shell = std::env::var("SHELL").ok();
+        let here = self.state.here_in(
+            group,
+            &self.default_shell(),
+            env_shell.as_deref(),
+            std::env::consts::OS,
+        );
+        self.spawn_here(here);
     }
 
     // ----- command palette -------------------------------------------------------------------
@@ -725,8 +768,13 @@ impl App {
     fn run_action(&mut self, action: Action) {
         match action {
             Action::Shortcut(sc) => self.run_shortcut(sc),
-            Action::NewSession { shell, cwd, name } => {
-                self.spawn(&shell, cwd.as_deref(), name.as_deref());
+            Action::NewSession {
+                shell,
+                cwd,
+                name,
+                group,
+            } => {
+                self.spawn(&shell, cwd.as_deref(), name.as_deref(), group.as_deref());
             }
             Action::ReloadConfig => self.reload_config(),
             Action::CheckUpdates => self.check_updates(),
@@ -796,7 +844,7 @@ impl App {
             .iter()
             .rev()
             .find(|h| h.rect.contains(x, y))
-            .map(|h| h.hit);
+            .map(|h| h.hit.clone());
         if let Some(
             hit @ (Hit::UpdateConfirm | Hit::UpdateLater | Hit::UpdateNotes | Hit::UpdateOpen),
         ) = hit
@@ -865,7 +913,7 @@ impl App {
             .iter()
             .rev()
             .find(|h| h.rect.contains(x, y))
-            .map(|h| h.hit);
+            .map(|h| h.hit.clone());
         let outcome = match (hit, self.palette.as_mut()) {
             (Some(Hit::PaletteItem(i)), Some(p)) => p.click(i),
             (Some(Hit::PaletteDismiss), _) => Outcome::Close,
@@ -929,7 +977,7 @@ impl App {
             .iter()
             .rev()
             .find(|h| h.rect.contains(x, y))
-            .map(|h| h.hit)
+            .map(|h| h.hit.clone())
         else {
             return;
         };
@@ -940,6 +988,11 @@ impl App {
                 }
             }
             Hit::NewSession => self.spawn_session(),
+            Hit::NewTabIn(group) => self.spawn_tab_in(&group),
+            Hit::ToggleProject(group) => {
+                self.state.toggle_group(&group);
+                self.redraw();
+            }
             Hit::ToggleLayout => {
                 self.state.toggle_layout();
                 self.after_change(Vec::new());

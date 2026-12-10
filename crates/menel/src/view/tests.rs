@@ -43,10 +43,12 @@ fn session(id: u64, group: &str, focused: bool) -> SessionRow {
         cpu_history: Vec::new(),
         id: SessionId(id),
         group: group.into(),
+        depth: 0,
+        parent: None,
         name: format!("s{id}"),
         kind_label: "native".into(),
         dot: Dot::Working,
-        agent: (id == 1).then(|| "claude · working".to_string()),
+        agent: (id == 1).then(|| "claude".to_string()),
         cpu_pct: Some(12.3),
         rss_bytes: Some(145 << 20),
         focused,
@@ -58,6 +60,7 @@ fn session(id: u64, group: &str, focused: bool) -> SessionRow {
 
 fn pane(id: u64, focused: bool) -> PaneView {
     PaneView {
+        project: None,
         kind_label: String::new(),
         agent: None,
         folder: None,
@@ -85,6 +88,7 @@ fn sample() -> ViewModel {
         age: "12s".into(),
     };
     ViewModel {
+        projects: Vec::new(),
         overhead: None,
         title: "MENEL".into(),
         host: HostStatus::Connected,
@@ -317,9 +321,9 @@ fn focused_pane_has_cyan_border_and_labels() {
             .any(|r| r.border.map(|b| b.color) == Some(c))
     };
     assert!(ring(CYAN));
-    assert!(frame.texts.iter().any(|t| t.text == "SESSIONS"));
+    assert!(frame.texts.iter().any(|t| t.text == "PROJECTS"));
     assert!(frame.texts.iter().any(|t| t.text == "Attaching…"));
-    assert!(frame.texts.iter().any(|t| t.text == "claude · working"));
+    assert!(frame.texts.iter().any(|t| t.text == "claude"));
     assert!(frame.texts.iter().any(|t| t.text == "Focus"));
 }
 
@@ -557,7 +561,7 @@ fn sidebar_scrolled_shows_both_markers_and_starts_at_offset() {
         text_with(&frame, "▼"),
         Some(format!("▼ {} more", 40 - 10 - shown.len()))
     );
-    assert!(frame.texts.iter().any(|t| t.text == "SESSIONS"));
+    assert!(frame.texts.iter().any(|t| t.text == "PROJECTS"));
 }
 
 #[test]
@@ -940,7 +944,7 @@ fn available_dialog_has_text_buttons_and_hits() {
     );
     assert!(!popup.iter().any(|t| t.starts_with("This update restarts")));
     for h in [Hit::UpdateConfirm, Hit::UpdateLater, Hit::UpdateNotes] {
-        assert!(has_hit(&hits, h), "{h:?}");
+        assert!(has_hit(&hits, h.clone()), "{h:?}");
     }
 }
 

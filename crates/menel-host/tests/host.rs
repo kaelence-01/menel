@@ -52,6 +52,10 @@ fn shell_spec(name: &str) -> SessionSpec {
         cwd: None,
         env: vec![],
         size: Size { cols: 80, rows: 24 },
+        group: None,
+        parent: None,
+        declared: false,
+        color: None,
     }
 }
 
@@ -200,6 +204,16 @@ impl Client {
         self.expect(|m| match m {
             HostMsg::SessionCreated(i) => Some(i.clone()),
             HostMsg::Error { message, .. } => panic!("spawn failed: {message}"),
+            _ => None,
+        })
+    }
+
+    /// Spawns `spec` and returns the created session, or the error the host answered with.
+    fn try_spawn(&mut self, spec: SessionSpec) -> Result<SessionInfo, (ErrorCode, String)> {
+        self.send(ClientMsg::Spawn(spec));
+        self.expect(|m| match m {
+            HostMsg::SessionCreated(i) => Some(Ok(i.clone())),
+            HostMsg::Error { code, message } => Some(Err((*code, message.clone()))),
             _ => None,
         })
     }
@@ -517,6 +531,173 @@ fn rename_broadcasts_and_updates_the_list() {
     assert!(a.list().iter().any(|s| s.name == "after"));
 }
 
+fn kill_and_forget(c: &mut Client, id: SessionId) {
+    c.send(ClientMsg::Kill { session: id });
+    c.expect(|m| match m {
+        HostMsg::SessionState { session, state }
+            if *session == id
+                && matches!(state, SessionState::Killed | SessionState::Exited(_)) =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    c.send(ClientMsg::Forget { session: id });
+    c.expect(|m| match m {
+        HostMsg::SessionRemoved { session } if *session == id => Some(()),
+        _ => None,
+    });
+}
+
+#[test]
+fn spawn_with_unknown_parent_is_refused() {
+    let host = Host::start("parent-unknown");
+    let mut a = host.client("a");
+    let got = a.try_spawn(SessionSpec {
+        parent: Some(SessionId(9999)),
+        ..shell_spec("child")
+    });
+    assert_eq!(got.unwrap_err().0, ErrorCode::UnknownSession);
+}
+
+#[test]
+fn child_inherits_the_group_of_its_parent() {
+    let host = Host::start("parent-group");
+    let mut a = host.client("a");
+    let parent = a
+        .try_spawn(SessionSpec {
+            group: Some("web".into()),
+            ..shell_spec("parent")
+        })
+        .unwrap();
+    let child = a
+        .try_spawn(SessionSpec {
+            parent: Some(parent.id),
+            ..shell_spec("child")
+        })
+        .unwrap();
+    assert_eq!(child.group.as_deref(), Some("web"));
+    assert_eq!(child.parent, Some(parent.id));
+    let listed = a.list();
+    let listed_child = listed.iter().find(|s| s.id == child.id).unwrap();
+    assert_eq!(listed_child.group.as_deref(), Some("web"));
+}
+
+#[test]
+fn child_in_another_group_is_refused() {
+    let host = Host::start("parent-other-group");
+    let mut a = host.client("a");
+    let parent = a
+        .try_spawn(SessionSpec {
+            group: Some("web".into()),
+            ..shell_spec("parent")
+        })
+        .unwrap();
+    let got = a.try_spawn(SessionSpec {
+        group: Some("other".into()),
+        parent: Some(parent.id),
+        ..shell_spec("child")
+    });
+    assert_eq!(got.unwrap_err().0, ErrorCode::BadRequest);
+}
+
+#[test]
+fn spawn_with_a_bad_group_name_is_refused() {
+    let host = Host::start("group-bad");
+    let mut a = host.client("a");
+    let got = a.try_spawn(SessionSpec {
+        group: Some("a/b".into()),
+        ..shell_spec("x")
+    });
+    assert_eq!(got.unwrap_err().0, ErrorCode::BadRequest);
+}
+
+#[test]
+fn declared_sessions_cannot_be_renamed() {
+    let host = Host::start("rename-declared");
+    let mut a = host.client("a");
+    let info = a
+        .try_spawn(SessionSpec {
+            group: Some("web".into()),
+            declared: true,
+            ..shell_spec("api")
+        })
+        .unwrap();
+    a.send(ClientMsg::Rename {
+        session: info.id,
+        name: "other".into(),
+    });
+    let code = a.expect(|m| match m {
+        HostMsg::Error { code, .. } => Some(*code),
+        HostMsg::SessionRenamed { .. } => panic!("declared session was renamed"),
+        _ => None,
+    });
+    assert_eq!(code, ErrorCode::BadRequest);
+}
+
+#[test]
+fn rename_unique_only_within_the_group() {
+    let host = Host::start("rename-groups");
+    let mut a = host.client("a");
+    let web = a
+        .try_spawn(SessionSpec {
+            group: Some("web".into()),
+            ..shell_spec("x")
+        })
+        .unwrap();
+    let other = a
+        .try_spawn(SessionSpec {
+            group: Some("other".into()),
+            ..shell_spec("y")
+        })
+        .unwrap();
+    let same = a
+        .try_spawn(SessionSpec {
+            group: Some("web".into()),
+            ..shell_spec("z")
+        })
+        .unwrap();
+    a.send(ClientMsg::Rename {
+        session: other.id,
+        name: "x".into(),
+    });
+    a.expect(|m| match m {
+        HostMsg::SessionRenamed { session, name } if *session == other.id && name == "x" => {
+            Some(())
+        }
+        HostMsg::Error { message, .. } => panic!("rename across groups failed: {message}"),
+        _ => None,
+    });
+    a.send(ClientMsg::Rename {
+        session: same.id,
+        name: "x".into(),
+    });
+    let code = a.expect(|m| match m {
+        HostMsg::Error { code, .. } => Some(*code),
+        HostMsg::SessionRenamed { .. } => panic!("duplicate name in the same group accepted"),
+        _ => None,
+    });
+    assert_eq!(code, ErrorCode::BadRequest);
+    let _ = web;
+}
+
+#[test]
+fn forgetting_a_parent_clears_parent_of_its_children() {
+    let host = Host::start("forget-parent");
+    let mut a = host.client("a");
+    let parent = a.spawn_shell("parent");
+    let child = a
+        .try_spawn(SessionSpec {
+            parent: Some(parent.id),
+            ..shell_spec("child")
+        })
+        .unwrap();
+    kill_and_forget(&mut a, parent.id);
+    let listed = a.list();
+    let child = listed.iter().find(|s| s.id == child.id).unwrap();
+    assert_eq!(child.parent, None);
+}
+
 #[test]
 fn bell_reaches_attached_and_unattached_clients() {
     let host = Host::start("bell");
@@ -587,7 +768,13 @@ fn rename_refusals_answer_errors() {
     let mut a = host.client("a");
     let one = a.spawn_shell("one");
     let two = a.spawn_shell("two");
-    let ws = a.spawn_shell("proj/api");
+    let ws = a
+        .try_spawn(SessionSpec {
+            group: Some("proj".into()),
+            declared: true,
+            ..shell_spec("api")
+        })
+        .unwrap();
     let cases = [
         (one.id, "   ", ErrorCode::BadRequest),
         (one.id, "a/b", ErrorCode::BadRequest),
@@ -608,7 +795,7 @@ fn rename_refusals_answer_errors() {
         assert_eq!(got, want, "{name:?}");
     }
     let names: Vec<_> = a.list().into_iter().map(|s| s.name).collect();
-    assert!(names.contains(&"one".into()) && names.contains(&"proj/api".into()));
+    assert!(names.contains(&"one".into()) && names.contains(&"api".into()));
     let _ = two;
 }
 
@@ -830,6 +1017,10 @@ fn restart_marks_running_sessions_lost() {
         pid: Some(4242),
         last_seq: 10,
         cwd: None,
+        group: None,
+        parent: None,
+        declared: false,
+        color: None,
     };
     let file = StateFile {
         version: 1,

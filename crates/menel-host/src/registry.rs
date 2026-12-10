@@ -27,7 +27,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
 use menel_ipc::msg::{
     BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, HostMsg, MetricsScope, PROTOCOL_VERSION, SessionId,
-    SessionInfo, SessionKind, SessionSpec, SessionState, Size, check_session_name,
+    SessionInfo, SessionKind, SessionSpec, SessionState, Size, check_group_name,
+    check_session_name,
 };
 use menel_ipc::transport::Connection;
 
@@ -629,6 +630,11 @@ impl Core {
             ),
         }
         self.sessions.remove(&id);
+        for s in self.sessions.values_mut() {
+            if s.info.parent == Some(id) {
+                s.info.parent = None;
+            }
+        }
         self.dirty = true;
         self.broadcast(HostMsg::SessionRemoved { session: id });
         let out = self.agents.forget_session(id);
@@ -637,18 +643,22 @@ impl Core {
 
     /// Renames a session and broadcasts `SessionRenamed`; see `ClientMsg::Rename`.
     fn rename(&mut self, client: ClientId, id: SessionId, name: String) {
-        let Some(current) = self.sessions.get(&id).map(|s| s.info.name.clone()) else {
+        let Some((current, group, declared)) = self
+            .sessions
+            .get(&id)
+            .map(|s| (s.info.name.clone(), s.info.group.clone(), s.info.declared))
+        else {
             return self.deliver(
                 client,
                 err(ErrorCode::UnknownSession, format!("no session {}", id.0)),
             );
         };
-        if current.contains('/') {
+        if declared {
             return self.deliver(
                 client,
                 err(
                     ErrorCode::BadRequest,
-                    "workspace sessions keep the name from menel.toml",
+                    "sessions from menel.toml keep their name",
                 ),
             );
         }
@@ -659,7 +669,11 @@ impl Core {
         if name == current {
             return;
         }
-        if self.sessions.values().any(|s| s.info.name == name) {
+        if self
+            .sessions
+            .values()
+            .any(|s| s.info.group == group && s.info.name == name)
+        {
             return self.deliver(client, err(ErrorCode::BadRequest, "name already in use"));
         }
         if let Some(s) = self.sessions.get_mut(&id) {
@@ -696,6 +710,33 @@ impl Core {
                 }
             },
         };
+        if let Some(g) = &spec.group {
+            match check_group_name(g) {
+                Ok(g) => spec.group = Some(g),
+                Err(e) => return self.deliver(client, err(ErrorCode::BadRequest, e)),
+            }
+        }
+        if let Some(p) = spec.parent {
+            let Some(parent) = self.sessions.get(&p) else {
+                return self.deliver(
+                    client,
+                    err(ErrorCode::UnknownSession, format!("no session {}", p.0)),
+                );
+            };
+            match &spec.group {
+                None => spec.group = parent.info.group.clone(),
+                Some(g) if parent.info.group.as_ref() != Some(g) => {
+                    return self.deliver(
+                        client,
+                        err(
+                            ErrorCode::BadRequest,
+                            "a child session belongs to its parent's project",
+                        ),
+                    );
+                }
+                Some(_) => {}
+            }
+        }
         let id = SessionId(self.next_session);
         self.next_session += 1;
         // Lets agent hooks run `menel-cli notify` without `--session`.
@@ -712,6 +753,10 @@ impl Core {
             pid: None,
             last_seq: 0,
             cwd: None,
+            group: spec.group.clone(),
+            parent: spec.parent,
+            declared: spec.declared,
+            color: spec.color,
         };
         self.sessions.insert(
             id,

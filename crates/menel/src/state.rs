@@ -4,7 +4,7 @@
 //!
 //! Only visible sessions are attached (ADR-0004 §6): the others are neither received nor drawn.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
@@ -13,7 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use menel_core::{AlacrittyEngine, EngineEvent, Link, Modes, Rgb, TerminalEngine, Theme};
 use menel_ipc::msg::{
     AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, ClientMsg, HostMsg, MetricsScope,
-    SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size, check_session_name,
+    ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+    check_session_name,
 };
 use menel_render::GridSnapshot;
 
@@ -22,14 +23,16 @@ use crate::links;
 use crate::search::{self, Search, SearchOutcome};
 use crate::selection::{self, Selection};
 use crate::view::vm::{
-    AttentionRow, BELL_FLASH, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaneView, ResourceRow,
-    SessionRow, UpdateView, ViewModel, session_label,
+    AttentionRow, BELL_FLASH, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaneView, ProjectView,
+    ResourceRow, SessionRow, UpdateView, ViewModel, monogram, session_label,
 };
 
 /// How long a banner stays on the status line.
 const BANNER_TTL: Duration = Duration::from_secs(5);
 /// Panes shown at most in grid layout.
 const GRID_MAX: usize = 4;
+/// Deepest sidebar indent: three levels are shown, anything deeper sits at the third.
+const MAX_DEPTH: u8 = 2;
 /// Size requested for new sessions; the layout resizes them right after.
 const NEW_SESSION_SIZE: Size = Size {
     cols: 120,
@@ -63,8 +66,21 @@ struct Drag {
 #[derive(Debug, Clone)]
 struct WorkspaceInfo {
     name: String,
-    /// Host name of the session that takes the focus, until it does.
+    /// Name of the session (in the workspace's group) that takes the focus, until it does.
     focus_on: Option<String>,
+}
+
+/// Where a new tab opens: the shell that gives the same kind of session as the source, and its
+/// project and folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Here {
+    /// A `menel.toml` shell value.
+    pub shell: String,
+    /// Folder of the source session; `None` when it finished or has not reported one.
+    pub cwd: Option<String>,
+    /// `cwd` as displayed.
+    pub shown: Option<String>,
+    pub group: Option<String>,
 }
 
 /// One session as the UI knows it.
@@ -140,8 +156,11 @@ pub struct State {
     pub host: HostStatus,
     /// Transient status message and when it was set.
     pub banner: Option<(String, Instant)>,
-    /// Name of the session this UI just asked for; the next `SessionCreated` with it takes focus.
-    pending_focus: Option<String>,
+    /// `(group, name)` of the session this UI just asked for; the next `SessionCreated` with both
+    /// takes focus.
+    pending_focus: Option<(Option<String>, String)>,
+    /// Projects collapsed in the sidebar. UI only: not persisted, the host does not know them.
+    collapsed: BTreeSet<String>,
     /// Grid ids the renderer should forget.
     forgotten: Vec<u64>,
     /// Current mouse selection, drawn on its pane.
@@ -308,11 +327,6 @@ fn highlight(grid: &GridSnapshot, sel: &Selection) -> GridSnapshot {
     out
 }
 
-/// Splits a host session name into workspace and name at the first `/`.
-fn split_name(name: &str) -> (&str, &str) {
-    name.split_once('/').unwrap_or(("", name))
-}
-
 /// Formats an age in milliseconds as `12s`, `3m` or `1h`.
 pub fn age_label(ms: u64) -> String {
     let s = ms / 1000;
@@ -422,6 +436,7 @@ impl State {
             host: HostStatus::Connecting,
             banner: None,
             pending_focus: None,
+            collapsed: BTreeSet::new(),
             forgotten: Vec::new(),
             selection: None,
             drag: None,
@@ -471,14 +486,14 @@ impl State {
             }
             HostMsg::SessionCreated(info) => {
                 let id = info.id;
-                let name = info.name.clone();
+                let key = (info.group.clone(), info.name.clone());
                 match self.sessions.get_mut(&id) {
                     Some(s) => s.info = info,
                     None => {
                         self.sessions.insert(id, Sess::new(info));
                     }
                 }
-                if self.pending_focus.as_deref() == Some(name.as_str()) {
+                if self.pending_focus.as_ref() == Some(&key) {
                     self.pending_focus = None;
                     self.focused = Some(id);
                 } else if self.focused.is_none() {
@@ -698,6 +713,11 @@ impl State {
             return;
         }
         self.forgotten.push(id.0);
+        for s in self.sessions.values_mut() {
+            if s.info.parent == Some(id) {
+                s.info.parent = None;
+            }
+        }
         self.drop_hover_of(id);
         self.agents.retain(|_, a| a.session != id);
         self.attention.retain(|_, i| i.session != id);
@@ -739,15 +759,72 @@ impl State {
 
     // ----- visibility and attachment ---------------------------------------------------------
 
-    /// Session ids in sidebar order: by workspace, then id.
+    /// Session ids in sidebar order, see [`State::sidebar_order`].
     pub fn ordered_ids(&self) -> Vec<SessionId> {
-        let mut v: Vec<_> = self
-            .sessions
+        self.sidebar_order().into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// Sessions in sidebar order with their indent depth: projects by name, ungrouped sessions
+    /// last; in a project the top-level tabs by id, each followed depth-first by its children.
+    /// A session whose parent is unknown or in another group is a top-level tab. Depth stops
+    /// at [`MAX_DEPTH`].
+    pub fn sidebar_order(&self) -> Vec<(SessionId, u8)> {
+        let mut blocks: BTreeMap<&str, Vec<&Sess>> = BTreeMap::new();
+        let mut ungrouped = Vec::new();
+        for s in self.sessions.values() {
+            match s.info.group.as_deref() {
+                Some(g) => blocks.entry(g).or_default().push(s),
+                None => ungrouped.push(s),
+            }
+        }
+        let mut out = Vec::with_capacity(self.sessions.len());
+        for block in blocks.into_values().chain(std::iter::once(ungrouped)) {
+            let mut roots = Vec::new();
+            let mut children: BTreeMap<SessionId, Vec<SessionId>> = BTreeMap::new();
+            for s in &block {
+                match self.parent_in_group(s) {
+                    Some(p) => children.entry(p).or_default().push(s.info.id),
+                    None => roots.push(s.info.id),
+                }
+            }
+            let mut stack: Vec<_> = roots.into_iter().rev().map(|id| (id, 0u8)).collect();
+            while let Some((id, depth)) = stack.pop() {
+                out.push((id, depth));
+                let next = (depth + 1).min(MAX_DEPTH);
+                stack.extend(
+                    children
+                        .get(&id)
+                        .into_iter()
+                        .flatten()
+                        .rev()
+                        .map(|c| (*c, next)),
+                );
+            }
+        }
+        out
+    }
+
+    /// The parent of `s` when it is a session of the same group the UI knows.
+    fn parent_in_group(&self, s: &Sess) -> Option<SessionId> {
+        let p = self.sessions.get(&s.info.parent?)?;
+        (p.info.group == s.info.group).then_some(p.info.id)
+    }
+
+    /// Colour of a project: the one set on its oldest session that has one, else the stable
+    /// colour of its name.
+    pub fn project_color(&self, group: &str) -> ProjectColor {
+        self.sessions
             .values()
-            .map(|s| (split_name(&s.info.name).0.to_string(), s.info.id))
-            .collect();
-        v.sort();
-        v.into_iter().map(|(_, id)| id).collect()
+            .filter(|s| s.info.group.as_deref() == Some(group))
+            .find_map(|s| s.info.color)
+            .unwrap_or_else(|| ProjectColor::for_group(group))
+    }
+
+    /// Collapses or expands a project block. The focus stays where it is.
+    pub fn toggle_group(&mut self, group: &str) {
+        if !self.collapsed.remove(group) {
+            self.collapsed.insert(group.to_owned());
+        }
     }
 
     /// Sessions shown in the centre, in pane order. Focus: the focused one. Grid: the focused
@@ -913,18 +990,24 @@ impl State {
     }
 
     /// Spec of a new session running `shell` (a `menel.toml` shell value); the next created
-    /// session with that name takes focus. `name` is wanted: a taken one gets `-2`, `-3`, ...
-    /// `cwd` is as typed by the user; `home` is the user's home on this machine.
+    /// session with that group and name takes focus. `name` is wanted: one taken within `group`
+    /// gets `-2`, `-3`, ... `cwd` is as typed by the user; `home` is the user's home on this
+    /// machine.
     pub fn new_session_spec(
         &mut self,
         os: &str,
         shell: &str,
         cwd: Option<&str>,
         name: Option<&str>,
+        group: Option<&str>,
         home: Option<&str>,
     ) -> SessionSpec {
         let (kind, program, args) = menel_workspace::resolve_shell(shell, os);
-        let free = |n: &String| self.sessions.values().all(|s| s.info.name != *n);
+        let free = |n: &String| {
+            self.sessions
+                .values()
+                .all(|s| s.info.group.as_deref() != group || s.info.name != *n)
+        };
         let name = match name {
             Some(n) => std::iter::once(n.to_owned())
                 .chain((2u32..).map(|i| format!("{n}-{i}")))
@@ -935,7 +1018,8 @@ impl State {
                 .find(free)
                 .unwrap_or_default(),
         };
-        self.pending_focus = Some(name.clone());
+        let group = group.map(str::to_owned);
+        self.pending_focus = Some((group.clone(), name.clone()));
         let cwd = cwd.map(str::trim).filter(|c| !c.is_empty());
         let cwd = match (&kind, cwd) {
             // A new session starts in the user's home, not wherever the app happens to have been
@@ -964,6 +1048,10 @@ impl State {
             cwd,
             env: Vec::new(),
             size: NEW_SESSION_SIZE,
+            group,
+            parent: None,
+            declared: false,
+            color: None,
         }
     }
 
@@ -971,20 +1059,46 @@ impl State {
         self.home = home;
     }
 
-    /// What "New session here" needs, from the focused session: the shell that gives the same
-    /// kind of session, its folder and the folder as displayed. `None` while the session is
-    /// finished or has not reported a folder. `env_shell` is the `SHELL` value, read by the app.
-    pub fn here(
+    /// What "New tab here" needs, from the focused session; `None` without one. `env_shell` is
+    /// the `SHELL` value, read by the app.
+    pub fn here(&self, default_shell: &str, env_shell: Option<&str>, os: &str) -> Option<Here> {
+        let s = self.sessions.get(&self.focused?)?;
+        Some(self.here_of(s, default_shell, env_shell, os))
+    }
+
+    /// Like [`State::here`] for the `+` of a project block: the focused session when it is in
+    /// `group`, else the newest running one of the group, else the default shell in no folder.
+    pub fn here_in(
         &self,
+        group: &str,
         default_shell: &str,
         env_shell: Option<&str>,
         os: &str,
-    ) -> Option<(String, String, String)> {
-        let s = self.sessions.get(&self.focused?)?;
-        let cwd = s.info.cwd.as_deref().filter(|c| !c.is_empty())?;
-        if !is_active(s.info.state) {
-            return None;
+    ) -> Here {
+        let in_group = |s: &&Sess| s.info.group.as_deref() == Some(group);
+        let source = self
+            .focused
+            .and_then(|f| self.sessions.get(&f))
+            .filter(in_group)
+            .or_else(|| {
+                self.sessions
+                    .values()
+                    .rev()
+                    .filter(in_group)
+                    .find(|s| is_active(s.info.state))
+            });
+        match source {
+            Some(s) => self.here_of(s, default_shell, env_shell, os),
+            None => Here {
+                shell: default_shell.to_owned(),
+                cwd: None,
+                shown: None,
+                group: Some(group.to_owned()),
+            },
         }
+    }
+
+    fn here_of(&self, s: &Sess, default_shell: &str, env_shell: Option<&str>, os: &str) -> Here {
         let shell = match &s.info.kind {
             SessionKind::Wsl { distro } if distro.is_empty() => "wsl".to_owned(),
             SessionKind::Wsl { distro } => format!("wsl:{distro}"),
@@ -999,8 +1113,17 @@ impl State {
                 }
             }
         };
-        let shown = display_folder(cwd, &s.info.kind, self.home.as_deref());
-        Some((shell, cwd.to_owned(), shown))
+        let cwd = s
+            .info
+            .cwd
+            .as_deref()
+            .filter(|c| !c.is_empty() && is_active(s.info.state));
+        Here {
+            shell,
+            cwd: cwd.map(str::to_owned),
+            shown: cwd.map(|c| display_folder(c, &s.info.kind, self.home.as_deref())),
+            group: s.info.group.clone(),
+        }
     }
 
     /// Whether the focused session is still running, so closing it destroys work and needs the
@@ -1031,20 +1154,23 @@ impl State {
     /// Checks a new name for the focused session; `Ok(None)` when it is already the name.
     pub fn rename_focused(&self, name: &str) -> Result<Option<ClientMsg>, String> {
         let session = self.focused.ok_or("No session to rename")?;
-        let current = &self
+        let info = &self
             .sessions
             .get(&session)
             .ok_or("No session to rename")?
-            .info
-            .name;
-        if current.contains('/') {
+            .info;
+        if info.declared {
             return Err("Workspace sessions keep the name from menel.toml".into());
         }
         let name = check_session_name(name)?;
-        if name == *current {
+        if name == info.name {
             return Ok(None);
         }
-        if self.sessions.values().any(|s| s.info.name == name) {
+        if self
+            .sessions
+            .values()
+            .any(|s| s.info.group == info.group && s.info.name == name)
+        {
             return Err("Name already in use".into());
         }
         Ok(Some(ClientMsg::Rename { session, name }))
@@ -1059,7 +1185,8 @@ impl State {
     // ----- workspace ---------------------------------------------------------------------------
 
     /// Records the workspace given with `--workspace`: its name is shown at the top of the
-    /// sidebar and the session named `first` (host name) takes the focus once it exists.
+    /// sidebar and the session named `first` in the workspace's group takes the focus once it
+    /// exists.
     pub fn set_workspace(&mut self, name: String, first: Option<String>) {
         self.workspace = Some(WorkspaceInfo {
             name,
@@ -1071,13 +1198,21 @@ impl State {
     /// Focuses the workspace's first session when it is there. From a full session list only a
     /// live session counts (a finished one is about to be spawned again).
     fn focus_workspace_session(&mut self, from_list: bool) {
-        let Some(target) = self.workspace.as_ref().and_then(|w| w.focus_on.clone()) else {
+        let Some((group, target)) = self
+            .workspace
+            .as_ref()
+            .and_then(|w| Some((w.name.clone(), w.focus_on.clone()?)))
+        else {
             return;
         };
         let found = self
             .sessions
             .values()
-            .filter(|s| s.info.name == target && (!from_list || is_active(s.info.state)))
+            .filter(|s| {
+                s.info.group.as_deref() == Some(group.as_str())
+                    && s.info.name == target
+                    && (!from_list || is_active(s.info.state))
+            })
             .map(|s| s.info.id)
             .min();
         if let Some(id) = found {
@@ -1428,19 +1563,20 @@ impl State {
         }
         let visible = self.visible();
 
-        let sessions = self
-            .ordered_ids()
+        let sessions: Vec<SessionRow> = self
+            .sidebar_order()
             .into_iter()
-            .filter_map(|id| self.sessions.get(&id))
-            .map(|s| {
-                let (group, name) = split_name(&s.info.name);
+            .filter_map(|(id, depth)| Some((self.sessions.get(&id)?, depth)))
+            .map(|(s, depth)| {
                 let (dot, status, agent) = self.dot_status_agent(s);
                 SessionRow {
+                    depth,
+                    parent: self.parent_in_group(s),
                     status,
                     cpu_history: s.cpu_history.iter().copied().collect(),
                     id: s.info.id,
-                    group: group.to_string(),
-                    name: name.to_string(),
+                    group: s.info.group.clone().unwrap_or_default(),
+                    name: s.info.name.clone(),
                     kind_label: kind_label(&s.info.kind),
                     dot,
                     agent,
@@ -1458,25 +1594,33 @@ impl State {
             })
             .collect();
 
+        let projects = self.project_views(&sessions);
+
         let mut panes = Vec::new();
         for id in &visible {
             let Some(s) = self.sessions.get(id) else {
                 continue;
             };
             let (dot, status, agent) = self.dot_status_agent(s);
-            let (group, name) = split_name(&s.info.name);
+            let group = s.info.group.as_deref().unwrap_or_default();
+            let name = s.info.name.as_str();
             let title = session_label(group, name);
+            let project = s
+                .info
+                .group
+                .as_ref()
+                .map(|g| (g.clone(), self.project_color(g)));
             let program_title = s
                 .title
                 .as_deref()
                 .map(str::trim)
                 .filter(|t| !t.is_empty() && *t != name && *t != s.info.name)
                 .map(str::to_owned);
-            panes.push((*id, title, program_title, dot, status, agent));
+            panes.push((*id, title, project, program_title, dot, status, agent));
         }
         let panes = panes
             .into_iter()
-            .map(|(id, title, program_title, dot, status, agent)| {
+            .map(|(id, title, project, program_title, dot, status, agent)| {
                 let (kind, cpu_pct, rss_bytes) = self
                     .sessions
                     .get(&id)
@@ -1533,6 +1677,7 @@ impl State {
                     rss_bytes,
                     session: id,
                     title,
+                    project,
                     program_title,
                     dot,
                     status,
@@ -1601,6 +1746,7 @@ impl State {
                 .map_or_else(String::new, |w| w.name.clone()),
             host: self.host.clone(),
             layout: self.layout,
+            projects,
             sessions,
             panes,
             attention,
@@ -1616,6 +1762,46 @@ impl State {
             // The app fills this in, like the palette.
             update: UpdateView::default(),
         }
+    }
+
+    /// Sidebar blocks for `rows`, which are in [`State::sidebar_order`].
+    fn project_views(&self, rows: &[SessionRow]) -> Vec<ProjectView> {
+        const SUMMARY_ORDER: [Dot; 6] = [
+            Dot::Working,
+            Dot::Waiting,
+            Dot::Failed,
+            Dot::Done,
+            Dot::Idle,
+            Dot::Starting,
+        ];
+        let mut views: Vec<ProjectView> = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            if i == 0 || rows[i - 1].group != row.group {
+                let grouped = !row.group.is_empty();
+                views.push(ProjectView {
+                    name: row.group.clone(),
+                    monogram: monogram(&row.group),
+                    color: grouped.then(|| self.project_color(&row.group)),
+                    collapsed: grouped && self.collapsed.contains(&row.group),
+                    tabs: 0,
+                    summary: Vec::new(),
+                    active: false,
+                });
+            }
+            let view = views.last_mut().expect("a block was just pushed");
+            view.tabs += 1;
+            view.active |= row.focused;
+            if let Some(count) = view.summary.iter_mut().find(|(d, _)| *d == row.dot) {
+                count.1 += 1;
+            } else if SUMMARY_ORDER.contains(&row.dot) {
+                view.summary.push((row.dot, 1));
+            }
+        }
+        for view in &mut views {
+            view.summary
+                .sort_by_key(|(d, _)| SUMMARY_ORDER.iter().position(|o| o == d));
+        }
+        views
     }
 
     /// The earliest end of a bell flash still on screen at `now`, so the app wakes up then to
@@ -1655,6 +1841,24 @@ mod tests {
             pid: None,
             last_seq: 0,
             cwd: None,
+            group: None,
+            parent: None,
+            declared: false,
+            color: None,
+        }
+    }
+
+    fn ginfo(id: u64, name: &str, group: Option<&str>) -> SessionInfo {
+        SessionInfo {
+            group: group.map(str::to_owned),
+            ..info(id, name)
+        }
+    }
+
+    fn child(id: u64, name: &str, group: &str, parent: u64) -> SessionInfo {
+        SessionInfo {
+            parent: Some(SessionId(parent)),
+            ..ginfo(id, name, Some(group))
         }
     }
 
@@ -1736,35 +1940,82 @@ mod tests {
         let st = focused_with(wsl(), run, Some("/home/u/src"));
         assert_eq!(
             st.here("powershell", None, "windows"),
-            Some(("wsl:Ubuntu".into(), "/home/u/src".into(), "~/src".into()))
+            Some(Here {
+                shell: "wsl:Ubuntu".into(),
+                cwd: Some("/home/u/src".into()),
+                shown: Some("~/src".into()),
+                group: None
+            })
         );
         let st = focused_with(SessionKind::Native, run, Some(r"C:\Users\dev\x"));
         assert_eq!(
             st.here("pwsh", None, "windows"),
-            Some(("pwsh".into(), r"C:\Users\dev\x".into(), r"~\x".into()))
+            Some(Here {
+                shell: "pwsh".into(),
+                cwd: Some(r"C:\Users\dev\x".into()),
+                shown: Some(r"~\x".into()),
+                group: None
+            })
         );
         // A WSL default cannot open a native folder: fall back to the platform shell.
         assert_eq!(
-            st.here("wsl", None, "windows").map(|h| h.0),
+            st.here("wsl", None, "windows").map(|h| h.shell),
             Some("powershell".into())
         );
         assert_eq!(
-            st.here("wsl", Some("/bin/zsh"), "linux").map(|h| h.0),
+            st.here("wsl", Some("/bin/zsh"), "linux").map(|h| h.shell),
             Some("/bin/zsh".into())
         );
     }
 
     #[test]
-    fn here_needs_a_folder_and_a_live_session() {
-        let st = focused_with(SessionKind::Native, SessionState::Running, None);
-        assert_eq!(st.here("pwsh", None, "windows"), None);
+    fn here_without_a_folder_keeps_the_group() {
+        let mut st = focused_with(SessionKind::Native, SessionState::Running, None);
+        st.sessions.get_mut(&sid(1)).unwrap().info.group = Some("api".into());
+        let here = st.here("pwsh", None, "windows").unwrap();
+        assert_eq!(
+            (here.shell.as_str(), here.cwd, here.shown, here.group),
+            ("pwsh", None, None, Some("api".to_owned()))
+        );
         let st = focused_with(
             SessionKind::Native,
             SessionState::Exited(Some(0)),
             Some(r"C:\x"),
         );
-        assert_eq!(st.here("pwsh", None, "windows"), None);
+        let here = st.here("pwsh", None, "windows").unwrap();
+        assert_eq!((here.cwd, here.shown), (None, None));
         assert_eq!(State::new().here("pwsh", None, "windows"), None);
+    }
+
+    #[test]
+    fn here_in_prefers_the_focused_then_the_newest_active_tab_of_the_group() {
+        let mut st = State::new();
+        let mut a1 = ginfo(1, "a1", Some("a"));
+        a1.cwd = Some("/one".into());
+        let mut a2 = ginfo(2, "a2", Some("a"));
+        a2.cwd = Some("/two".into());
+        let mut a3 = ginfo(3, "a3", Some("a"));
+        a3.cwd = Some("/three".into());
+        a3.state = SessionState::Killed;
+        let mut b4 = ginfo(4, "b4", Some("b"));
+        b4.cwd = Some("/four".into());
+        st.apply(HostMsg::Sessions(vec![a1, a2, a3, b4]));
+        st.focus(sid(4));
+        let cwd = |st: &State, g: &str| st.here_in(g, "bash", None, "linux").cwd;
+        assert_eq!(cwd(&st, "a").as_deref(), Some("/two"));
+        assert_eq!(cwd(&st, "b").as_deref(), Some("/four"));
+        st.focus(sid(1));
+        assert_eq!(cwd(&st, "a").as_deref(), Some("/one"));
+        let empty = st.here_in("none", "bash", None, "linux");
+        assert_eq!(
+            empty,
+            Here {
+                shell: "bash".into(),
+                cwd: None,
+                shown: None,
+                group: Some("none".into())
+            }
+        );
     }
 
     #[test]
@@ -1787,6 +2038,7 @@ mod tests {
             "wsl:Ubuntu",
             Some("/home/u/src/api"),
             None,
+            None,
             Some(r"C:\Users\dev"),
         );
         assert_eq!(w.cwd.as_deref(), Some("/home/u/src/api"));
@@ -1795,10 +2047,11 @@ mod tests {
             "powershell",
             Some(r"C:\Users\dev\src"),
             None,
+            None,
             Some(r"C:\Users\dev"),
         );
         assert_eq!(n.cwd.as_deref(), Some(r"C:\Users\dev\src"));
-        let n = st.new_session_spec("windows", "powershell", Some("C:/src"), None, None);
+        let n = st.new_session_spec("windows", "powershell", Some("C:/src"), None, None, None);
         assert_eq!(n.cwd.as_deref(), Some("C:/src"));
     }
 
@@ -1899,7 +2152,11 @@ mod tests {
     #[test]
     fn pane_keeps_the_session_name_and_shows_the_program_title_apart() {
         let mut st = State::new();
-        st.apply(HostMsg::SessionCreated(info(1, "acl-financiero/main")));
+        st.apply(HostMsg::SessionCreated(ginfo(
+            1,
+            "main",
+            Some("acl-financiero"),
+        )));
         st.focus(sid(1));
         st.sync_attachments();
         let pane = |st: &mut State| st.view_model(Instant::now()).panes[0].clone();
@@ -1975,7 +2232,7 @@ mod tests {
         let mut st = with_sessions(1);
         st.apply(HostMsg::SessionCreated(info(2, "other")));
         assert_eq!(st.focused, Some(sid(1)));
-        let spec = st.new_session_spec("linux", "/bin/zsh", None, None, None);
+        let spec = st.new_session_spec("linux", "/bin/zsh", None, None, None, None);
         assert_eq!(spec.name, "shell-1");
         assert_eq!(spec.program, "/bin/zsh");
         assert_eq!(
@@ -1988,7 +2245,8 @@ mod tests {
         st.apply(HostMsg::SessionCreated(info(3, "shell-1")));
         assert_eq!(st.focused, Some(sid(3)));
         assert_eq!(
-            st.new_session_spec("linux", "sh", None, None, None).name,
+            st.new_session_spec("linux", "sh", None, None, None, None)
+                .name,
             "shell-2"
         );
     }
@@ -2075,9 +2333,9 @@ mod tests {
     fn view_model_rows_dots_and_attention_order() {
         let mut st = State::new();
         st.apply(HostMsg::Sessions(vec![
-            info(1, "ws/api"),
+            ginfo(1, "api", Some("ws")),
             info(2, "plain"),
-            info(3, "ws/web"),
+            ginfo(3, "web", Some("ws")),
         ]));
         st.apply(HostMsg::Agents(vec![agent(1, 1, AgentState::Idle)]));
         st.apply(HostMsg::AgentState {
@@ -2097,7 +2355,7 @@ mod tests {
             .collect();
         assert_eq!(
             rows,
-            vec![("", "plain", 2), ("ws", "api", 1), ("ws", "web", 3)]
+            vec![("ws", "api", 1), ("ws", "web", 3), ("", "plain", 2)]
         );
         let api = vm.sessions.iter().find(|r| r.id == sid(1)).unwrap();
         assert_eq!(api.dot, Dot::Waiting);
@@ -2327,56 +2585,108 @@ mod tests {
     fn new_sessions_take_the_lowest_free_shell_name() {
         let mut st = State::new();
         assert_eq!(
-            st.new_session_spec("linux", "sh", None, None, None).name,
+            st.new_session_spec("linux", "sh", None, None, None, None)
+                .name,
             "shell-1"
         );
         st.apply(HostMsg::SessionCreated(info(1, "shell-1")));
         assert_eq!(
-            st.new_session_spec("linux", "sh", None, None, None).name,
+            st.new_session_spec("linux", "sh", None, None, None, None)
+                .name,
             "shell-2"
         );
         st.apply(HostMsg::SessionCreated(info(2, "shell-2")));
         st.apply(HostMsg::SessionRemoved { session: sid(1) });
         assert_eq!(
-            st.new_session_spec("linux", "sh", None, None, None).name,
+            st.new_session_spec("linux", "sh", None, None, None, None)
+                .name,
             "shell-1"
         );
-        assert_eq!(st.pending_focus.as_deref(), Some("shell-1"));
+        assert_eq!(st.pending_focus, Some((None, "shell-1".to_owned())));
     }
 
     #[test]
     fn workspace_session_names_do_not_block_plain_shell_names() {
         let mut st = State::new();
-        st.apply(HostMsg::SessionCreated(info(1, "ws/shell-1")));
+        st.apply(HostMsg::SessionCreated(ginfo(1, "shell-1", Some("ws"))));
         assert_eq!(
-            st.new_session_spec("linux", "sh", None, None, None).name,
+            st.new_session_spec("linux", "sh", None, None, None, None)
+                .name,
             "shell-1"
         );
     }
 
     #[test]
+    fn new_session_names_are_free_within_their_group() {
+        let mut st = State::new();
+        st.apply(HostMsg::SessionCreated(info(1, "shell-1")));
+        st.apply(HostMsg::SessionCreated(ginfo(2, "api", Some("b"))));
+        let spec = st.new_session_spec("linux", "sh", None, None, Some("a"), None);
+        assert_eq!(
+            (spec.name.as_str(), spec.group.as_deref()),
+            ("shell-1", Some("a"))
+        );
+        let spec = st.new_session_spec("linux", "sh", None, Some("api"), Some("a"), None);
+        assert_eq!(spec.name, "api");
+        let spec = st.new_session_spec("linux", "sh", None, Some("api"), Some("b"), None);
+        assert_eq!(spec.name, "api-2");
+        assert_eq!(
+            st.pending_focus,
+            Some((Some("b".to_owned()), "api-2".to_owned()))
+        );
+    }
+
+    #[test]
+    fn pending_focus_needs_the_same_group() {
+        let mut st = State::new();
+        st.apply(HostMsg::SessionCreated(info(1, "other")));
+        st.new_session_spec("linux", "sh", None, None, Some("a"), None);
+        st.apply(HostMsg::SessionCreated(info(2, "shell-1")));
+        assert_eq!(st.focused, Some(sid(1)));
+        st.apply(HostMsg::SessionCreated(ginfo(3, "shell-1", Some("b"))));
+        assert_eq!(st.focused, Some(sid(1)));
+        st.apply(HostMsg::SessionCreated(ginfo(4, "shell-1", Some("a"))));
+        assert_eq!(st.focused, Some(sid(4)));
+        assert_eq!(st.pending_focus, None);
+    }
+
+    #[test]
     fn a_new_native_session_starts_in_the_user_home() {
         let mut st = State::new();
-        let spec = st.new_session_spec("windows", "powershell", None, None, Some(r"C:\Users\dev"));
+        let spec = st.new_session_spec(
+            "windows",
+            "powershell",
+            None,
+            None,
+            None,
+            Some(r"C:\Users\dev"),
+        );
         assert_eq!(spec.kind, SessionKind::Native);
         assert_eq!(spec.cwd.as_deref(), Some(r"C:\Users\dev"));
         // Without a home there is nothing better than what the app inherited.
         assert_eq!(
-            st.new_session_spec("windows", "powershell", None, None, None)
+            st.new_session_spec("windows", "powershell", None, None, None, None)
                 .cwd,
             None
         );
         assert_eq!(
-            st.new_session_spec("windows", "powershell", None, None, Some(""))
+            st.new_session_spec("windows", "powershell", None, None, None, Some(""))
                 .cwd,
             None
         );
         // A WSL session starts in the guest's own home, not in a Windows path.
-        let wsl = st.new_session_spec("linux", "wsl", None, None, Some(r"C:\Users\dev"));
+        let wsl = st.new_session_spec("linux", "wsl", None, None, None, Some(r"C:\Users\dev"));
         assert!(matches!(wsl.kind, SessionKind::Wsl { .. }));
         assert_eq!(wsl.cwd, None);
         // A blank folder is the same as none.
-        let blank = st.new_session_spec("windows", "powershell", Some("  "), None, Some("C:\\h"));
+        let blank = st.new_session_spec(
+            "windows",
+            "powershell",
+            Some("  "),
+            None,
+            None,
+            Some("C:\\h"),
+        );
         assert_eq!(blank.cwd.as_deref(), Some("C:\\h"));
     }
 
@@ -2384,7 +2694,7 @@ mod tests {
     fn a_wanted_name_gets_a_numeric_suffix_when_taken() {
         let mut st = State::new();
         let name = |st: &mut State| {
-            st.new_session_spec("linux", "sh", None, Some("api"), None)
+            st.new_session_spec("linux", "sh", None, Some("api"), None, None)
                 .name
         };
         assert_eq!(name(&mut st), "api");
@@ -2392,7 +2702,7 @@ mod tests {
         assert_eq!(name(&mut st), "api-2");
         st.apply(HostMsg::SessionCreated(info(2, "api-2")));
         assert_eq!(name(&mut st), "api-3");
-        assert_eq!(st.pending_focus.as_deref(), Some("api-3"));
+        assert_eq!(st.pending_focus, Some((None, "api-3".to_owned())));
     }
 
     #[test]
@@ -2400,7 +2710,7 @@ mod tests {
         let mut st = State::new();
         let home = Some(r"C:\Users\dev");
         let mut cwd = |c: &str| {
-            st.new_session_spec("windows", "powershell", Some(c), None, home)
+            st.new_session_spec("windows", "powershell", Some(c), None, None, home)
                 .cwd
         };
         assert_eq!(cwd("~").as_deref(), Some(r"C:\Users\dev"));
@@ -2408,10 +2718,10 @@ mod tests {
         assert_eq!(cwd(r"~\code").as_deref(), Some(r"C:\Users\dev\code"));
         assert_eq!(cwd(r"code\api").as_deref(), Some(r"C:\Users\dev\code\api"));
         assert_eq!(cwd(r"D:\work").as_deref(), Some(r"D:\work"));
-        let unix = st.new_session_spec("linux", "sh", Some("~/x"), None, Some("/home/u"));
+        let unix = st.new_session_spec("linux", "sh", Some("~/x"), None, None, Some("/home/u"));
         assert_eq!(unix.cwd.as_deref(), Some("/home/u/x"));
         // Without a home the folder is used as typed.
-        let bare = st.new_session_spec("linux", "sh", Some("~/x"), None, None);
+        let bare = st.new_session_spec("linux", "sh", Some("~/x"), None, None, None);
         assert_eq!(bare.cwd.as_deref(), Some("~/x"));
     }
 
@@ -2419,7 +2729,7 @@ mod tests {
     fn wsl_folders_convert_windows_paths_and_anchor_relative_ones_at_home() {
         let mut st = State::new();
         let mut cwd = |c: &str| {
-            st.new_session_spec("windows", "wsl", Some(c), None, Some(r"C:\Users\dev"))
+            st.new_session_spec("windows", "wsl", Some(c), None, None, Some(r"C:\Users\dev"))
                 .cwd
         };
         assert_eq!(
@@ -2575,18 +2885,18 @@ mod tests {
     #[test]
     fn workspace_sets_the_title_and_focuses_its_first_session() {
         let mut st = State::new();
-        st.set_workspace("demo".into(), Some("demo/api".into()));
+        st.set_workspace("demo".into(), Some("api".into()));
         assert_eq!(st.view_model(Instant::now()).title, "demo");
         st.apply(HostMsg::Sessions(vec![
             info(1, "other"),
-            info(2, "demo/web"),
+            ginfo(2, "web", Some("demo")),
         ]));
         assert_eq!(st.focused, Some(sid(1)));
         // The spawned first session arrives and takes the focus once.
-        st.apply(HostMsg::SessionCreated(info(3, "demo/api")));
+        st.apply(HostMsg::SessionCreated(ginfo(3, "api", Some("demo"))));
         assert_eq!(st.focused, Some(sid(3)));
         st.focus(sid(1));
-        st.apply(HostMsg::SessionCreated(info(4, "demo/api")));
+        st.apply(HostMsg::SessionCreated(ginfo(4, "api", Some("demo"))));
         assert_eq!(st.focused, Some(sid(1)));
     }
 
@@ -2595,10 +2905,11 @@ mod tests {
         let mut st = State::new();
         st.apply(HostMsg::Sessions(vec![
             info(1, "other"),
-            info(2, "demo/api"),
+            info(2, "api"),
+            ginfo(3, "api", Some("demo")),
         ]));
-        st.set_workspace("demo".into(), Some("demo/api".into()));
-        assert_eq!(st.focused, Some(sid(2)));
+        st.set_workspace("demo".into(), Some("api".into()));
+        assert_eq!(st.focused, Some(sid(3)));
     }
 
     #[test]
@@ -2626,7 +2937,12 @@ mod tests {
         st.apply(HostMsg::Sessions(vec![
             info(1, "s1"),
             info(2, "s2"),
-            info(3, "demo/api"),
+            {
+                let mut i = ginfo(3, "api", Some("demo"));
+                i.declared = true;
+                i
+            },
+            ginfo(4, "s1", Some("demo")),
         ]));
         assert_eq!(
             st.rename_focused(" fresh "),
@@ -2647,6 +2963,15 @@ mod tests {
         assert_eq!(
             st.rename_focused("x"),
             Err("Workspace sessions keep the name from menel.toml".to_string())
+        );
+        // Names only clash within a group.
+        st.focus(sid(4));
+        assert_eq!(
+            st.rename_focused("s2"),
+            Ok(Some(ClientMsg::Rename {
+                session: sid(4),
+                name: "s2".into()
+            }))
         );
     }
 
@@ -3045,5 +3370,162 @@ mod tests {
     fn title_is_empty_without_a_workspace() {
         let mut st = State::new();
         assert_eq!(st.view_model(Instant::now()).title, "");
+    }
+
+    fn order(st: &State) -> Vec<(u64, u8)> {
+        st.sidebar_order()
+            .into_iter()
+            .map(|(id, d)| (id.0, d))
+            .collect()
+    }
+
+    #[test]
+    fn sidebar_order_sorts_projects_and_nests_children() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            info(1, "loose"),
+            ginfo(2, "b-tab", Some("beta")),
+            ginfo(3, "a-tab", Some("alpha")),
+            child(4, "sub", "alpha", 3),
+            ginfo(5, "a-tab2", Some("alpha")),
+            child(6, "subsub", "alpha", 4),
+            child(7, "deep", "alpha", 6),
+            child(8, "sub2", "alpha", 3),
+        ]));
+        assert_eq!(
+            order(&st),
+            [
+                (3, 0),
+                (4, 1),
+                (6, 2),
+                (7, 2),
+                (8, 1),
+                (5, 0),
+                (2, 0),
+                (1, 0)
+            ]
+        );
+        let ids: Vec<u64> = st.ordered_ids().into_iter().map(|i| i.0).collect();
+        assert_eq!(ids, [3, 4, 6, 7, 8, 5, 2, 1]);
+    }
+
+    #[test]
+    fn a_parent_from_another_group_or_unknown_is_top_level() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "p", Some("a")),
+            child(2, "x", "b", 1),
+            child(3, "y", "b", 99),
+        ]));
+        assert_eq!(order(&st), [(1, 0), (2, 0), (3, 0)]);
+        let vm = st.view_model(Instant::now());
+        assert!(vm.sessions.iter().all(|r| r.parent.is_none()));
+    }
+
+    #[test]
+    fn removing_a_parent_makes_its_children_top_level() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "p", Some("a")),
+            child(2, "c", "a", 1),
+        ]));
+        assert_eq!(order(&st), [(1, 0), (2, 1)]);
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        assert_eq!(st.sessions[&sid(2)].info.parent, None);
+        assert_eq!(order(&st), [(2, 0)]);
+    }
+
+    #[test]
+    fn project_color_uses_the_oldest_explicit_colour() {
+        let mut st = State::new();
+        let mut a = ginfo(1, "a", Some("p"));
+        let mut b = ginfo(2, "b", Some("p"));
+        let mut c = ginfo(3, "c", Some("p"));
+        b.color = Some(ProjectColor::Lime);
+        c.color = Some(ProjectColor::Orchid);
+        st.apply(HostMsg::Sessions(vec![a.clone(), c, b]));
+        assert_eq!(st.project_color("p"), ProjectColor::Lime);
+        a.color = Some(ProjectColor::Lilac);
+        st.apply(HostMsg::SessionCreated(a));
+        assert_eq!(st.project_color("p"), ProjectColor::Lilac);
+        assert_eq!(st.project_color("q"), ProjectColor::for_group("q"));
+    }
+
+    #[test]
+    fn toggling_a_project_collapses_it_without_moving_the_focus() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "a", Some("p")),
+            ginfo(2, "b", Some("q")),
+            info(3, "loose"),
+        ]));
+        st.focus(sid(1));
+        st.toggle_group("p");
+        let vm = st.view_model(Instant::now());
+        let names: Vec<_> = vm
+            .projects
+            .iter()
+            .map(|p| (p.name.as_str(), p.collapsed))
+            .collect();
+        assert_eq!(names, [("p", true), ("q", false), ("", false)]);
+        assert_eq!(vm.sessions.len(), 3);
+        assert_eq!(st.focused, Some(sid(1)));
+        st.toggle_group("p");
+        assert!(
+            st.view_model(Instant::now())
+                .projects
+                .iter()
+                .all(|p| !p.collapsed)
+        );
+    }
+
+    #[test]
+    fn project_views_summarise_their_tabs() {
+        let mut st = State::new();
+        let mut done = ginfo(2, "b", Some("acl-fin"));
+        done.state = SessionState::Exited(Some(0));
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "a", Some("acl-fin")),
+            done,
+            info(3, "loose"),
+        ]));
+        st.focus(sid(1));
+        let vm = st.view_model(Instant::now());
+        let p = &vm.projects[0];
+        assert_eq!((p.name.as_str(), p.monogram.as_str()), ("acl-fin", "AF"));
+        assert_eq!(p.color, Some(ProjectColor::for_group("acl-fin")));
+        assert_eq!((p.tabs, p.active), (2, true));
+        let last = &vm.projects[1];
+        assert_eq!(
+            (last.name.as_str(), last.color, last.tabs, last.active),
+            ("", None, 1, false)
+        );
+        assert_eq!(
+            vm.panes[0].project.as_ref().map(|(g, _)| g.as_str()),
+            Some("acl-fin")
+        );
+        assert_eq!(vm.sessions[0].group, "acl-fin");
+    }
+
+    #[test]
+    fn project_summary_counts_by_status_in_order() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "a", Some("p")),
+            ginfo(2, "b", Some("p")),
+            ginfo(3, "c", Some("p")),
+        ]));
+        for (id, state) in [
+            (1, AgentState::WaitingForInput),
+            (2, AgentState::Working),
+            (3, AgentState::WaitingForInput),
+        ] {
+            st.agents.insert(AgentId(id), agent(id, id, state));
+        }
+        let vm = st.view_model(Instant::now());
+        assert_eq!(
+            vm.projects[0].summary,
+            [(Dot::Working, 1), (Dot::Waiting, 2)]
+        );
     }
 }

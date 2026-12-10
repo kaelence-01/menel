@@ -15,8 +15,8 @@ const KILL_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 /// An action triggered by a shortcut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
-    /// Ctrl+Shift+T: new session.
-    NewSession,
+    /// Ctrl+Shift+T: new tab in the focused tab's project and folder.
+    NewTabHere,
     /// Ctrl+Shift+W: kill the focused session (asks for confirmation).
     KillFocused,
     /// Ctrl+Shift+G: switch layout.
@@ -65,7 +65,7 @@ pub fn shortcut(key: &Key, mods: Mods) -> Option<Shortcut> {
         (Key::Char(s), true, false) if s == "-" => Some(Shortcut::ZoomOut),
         (Key::Char(s), true, false) if s == "0" => Some(Shortcut::ZoomReset),
         (Key::Char(s), true, true) => match s.to_ascii_lowercase().as_str() {
-            "t" => Some(Shortcut::NewSession),
+            "t" => Some(Shortcut::NewTabHere),
             "w" => Some(Shortcut::KillFocused),
             "g" => Some(Shortcut::ToggleLayout),
             "b" => Some(Shortcut::ToggleRightPanel),
@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     fn ctrl_shift_letters_map_to_actions() {
-        assert_eq!(shortcut(&ch("T"), CS), Some(Shortcut::NewSession));
+        assert_eq!(shortcut(&ch("T"), CS), Some(Shortcut::NewTabHere));
         assert_eq!(shortcut(&ch("w"), CS), Some(Shortcut::KillFocused));
         assert_eq!(shortcut(&ch("G"), CS), Some(Shortcut::ToggleLayout));
         assert_eq!(shortcut(&ch("B"), CS), Some(Shortcut::ToggleRightPanel));

@@ -7,10 +7,11 @@ use menel_render::{GridLayer, Rect};
 use super::canvas::{Canvas, rect};
 use super::geometry::PaneGeom;
 use super::theme::{
-    CYAN, NEBULA, OBSIDIAN, SILVER, VOID, WAITING, format_mem, radius, size, space, text,
+    CYAN, NEBULA, OBSIDIAN, SILVER, VOID, WAITING, format_mem, project_color, radius, size, space,
+    text,
 };
-use super::ui::{status_chip, status_chip_width};
-use super::vm::{Hit, PaneView};
+use super::ui::{monogram, status_chip, status_chip_width};
+use super::vm::{self, Hit, PaneView};
 
 /// Share of the header the title may take before it is ellipsized.
 const TITLE_SHARE: f32 = 0.4;
@@ -22,6 +23,17 @@ pub(crate) fn draw(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, font_px: f32)
     let o = g.outer;
     c.fill_bordered(o, OBSIDIAN, radius::CARD, NEBULA);
     let hh = header(c, p, o);
+    if let Some((_, color)) = &p.project {
+        // Inset by the corner radius so the edge stays inside the card's rounded top.
+        let corner = c.px(radius::CARD);
+        let edge = rect(
+            o.x + corner,
+            o.y,
+            (o.w - 2.0 * corner).max(0.0),
+            c.px(size::FOCUS_RING),
+        );
+        c.fill(edge, project_color(*color), 0.0);
+    }
     let body = body_rect(c, o, hh);
     draw_body(c, p, g, body, font_px);
 
@@ -53,10 +65,16 @@ fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect) -> f32 {
     let avail = (o.w - 2.0 * pad).max(0.0);
 
     let chip_w = status_chip_width(c, &p.status);
+    // The project monogram stays with the name and the chip: it is what tells panes apart.
+    let tile = p
+        .project
+        .as_ref()
+        .map(|(group, color)| (vm::monogram(group), project_color(*color)));
+    let tile_w = tile.as_ref().map_or(0.0, |_| c.px(size::BADGE) + gap);
     let title_w = c
         .width(&p.title, text::TITLE)
         .min(avail * TITLE_SHARE)
-        .min((avail - gap - chip_w).max(0.0));
+        .min((avail - gap - chip_w - tile_w).max(0.0));
     let kind = p
         .folder
         .as_deref()
@@ -77,7 +95,7 @@ fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect) -> f32 {
         agent.map(|a| c.width(a, text::META)),
         metrics.as_deref().map(|m| c.width(m, data)),
     ];
-    let mut used = title_w + gap + chip_w;
+    let mut used = tile_w + title_w + gap + chip_w;
     let mut keep = [false; 4];
     for (slot, w) in keep.iter_mut().zip(widths) {
         match w {
@@ -91,6 +109,9 @@ fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect) -> f32 {
     }
 
     let mut x = o.x + pad;
+    if let Some((letters, color)) = &tile {
+        x += monogram(c, x, cy, size::BADGE, letters, Some(*color)).w + gap;
+    }
     if title_w > 0.0 {
         x += c.text(x, cy, &p.title, text::TITLE, Some(title_w)) + gap;
     }
@@ -174,6 +195,7 @@ mod tests {
 
     fn pane() -> PaneView {
         PaneView {
+            project: None,
             session: SessionId(7),
             title: "build".into(),
             program_title: None,
@@ -308,5 +330,48 @@ mod tests {
         let f = drawn(&p, 600.0);
         assert_eq!(f.grids[0].origin, (g.content.x, g.content.y));
         assert!(!has_text(&f, "Attaching"));
+    }
+
+    fn grouped() -> PaneView {
+        PaneView {
+            project: Some(("acl-financiero".into(), menel_ipc::msg::ProjectColor::Lime)),
+            title: "acl-financiero › build".into(),
+            ..pane()
+        }
+    }
+
+    #[test]
+    fn grouped_header_has_the_project_edge_and_monogram() {
+        let color = crate::view::theme::PROJECT_LIME;
+        let f = drawn(&grouped(), 600.0);
+        let edge = f
+            .rects
+            .iter()
+            .find(|r| r.color == color && r.rect.h == size::FOCUS_RING)
+            .expect("top edge");
+        assert_eq!(edge.rect.y, 20.0);
+        assert!(has_text(&f, "AF"));
+        let plain = drawn(&pane(), 600.0);
+        assert!(!plain.rects.iter().any(|r| r.color == color));
+    }
+
+    #[test]
+    fn focus_ring_stays_cyan_on_a_grouped_pane() {
+        let mut p = grouped();
+        p.focused = true;
+        let f = drawn(&p, 600.0);
+        assert_eq!(f.overlay[0].border.unwrap().color, CYAN);
+    }
+
+    #[test]
+    fn monogram_stays_with_the_name_when_the_rest_drops() {
+        let mut p = grouped();
+        p.program_title = Some("a long program title".into());
+        p.folder = Some("~/src".into());
+        let wide = drawn(&p, 700.0);
+        assert!(has_text(&wide, "AF") && has_text(&wide, "~/src"));
+        let f = drawn(&p, 200.0);
+        assert!(!has_text(&f, "a long program title") && !has_text(&f, "~/src"));
+        assert!(has_text(&f, "AF") && has_text(&f, "working"));
     }
 }

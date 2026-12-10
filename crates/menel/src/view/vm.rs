@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use menel_ipc::msg::{AttentionId, AttentionKind, SessionId};
+use menel_ipc::msg::{AttentionId, AttentionKind, ProjectColor, SessionId};
 use menel_render::{GridSnapshot, Rect};
 
 /// Connection to `menel-host`.
@@ -56,10 +56,14 @@ pub enum LayoutMode {
 pub struct SessionRow {
     /// Session id.
     pub id: SessionId,
-    /// Workspace name (the part before `/` in the host session name), or `""`.
+    /// `SessionInfo::group`: the project; empty when ungrouped.
     pub group: String,
-    /// Name without the workspace prefix.
+    /// The tab's name, without the project.
     pub name: String,
+    /// Indent level in the sidebar tree: 0 for a tab, 1 for its sub-agents, at most 2.
+    pub depth: u8,
+    /// The session that started this one, when it is a row of the same project.
+    pub parent: Option<SessionId>,
     /// `"native"` or `"wsl:<distro>"` (`"wsl"` for the default distro).
     pub kind_label: String,
     /// Status dot.
@@ -83,6 +87,36 @@ pub struct SessionRow {
     /// The program rang the bell while the session did not have the focus; cleared when it
     /// gets the focus.
     pub bell: bool,
+}
+
+/// One project block of the sidebar: the sessions that share a group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectView {
+    /// Group name; empty for the ungrouped block.
+    pub name: String,
+    /// Two-letter monogram, see [`monogram`].
+    pub monogram: String,
+    /// `None` for the ungrouped block.
+    pub color: Option<ProjectColor>,
+    pub collapsed: bool,
+    /// Number of tabs (sessions) in the block.
+    pub tabs: usize,
+    /// Counts per status for the summary line, in this order: Working, Waiting, Failed, Done,
+    /// Idle, Starting; zero counts omitted.
+    pub summary: Vec<(Dot, usize)>,
+    /// The block holds the focused session.
+    pub active: bool,
+}
+
+/// Two-letter badge of a project: the initials of its first two words (split on `-`, `_`, `.` and
+/// spaces), else its first two characters, in capitals.
+pub fn monogram(name: &str) -> String {
+    let mut parts = name.split(['-', '_', '.', ' ']).filter(|p| !p.is_empty());
+    let letters: String = match (parts.next(), parts.next()) {
+        (Some(a), Some(b)) => a.chars().take(1).chain(b.chars().take(1)).collect(),
+        _ => name.trim().chars().take(2).collect(),
+    };
+    letters.to_uppercase()
 }
 
 /// One open attention item.
@@ -109,6 +143,8 @@ pub struct PaneView {
     pub session: SessionId,
     /// The session as the sidebar names it, from [`session_label`].
     pub title: String,
+    /// Project name and colour; `None` when the session is ungrouped.
+    pub project: Option<(String, ProjectColor)>,
     /// Window title set by the program (OSC 0/2), shown after [`PaneView::title`]; `None` when
     /// unset, empty or equal to the session name. Programs such as Claude Code put a summary of
     /// their own work here, which says nothing about which session the pane is.
@@ -173,8 +209,10 @@ pub struct ViewModel {
     pub host: HostStatus,
     /// Centre layout.
     pub layout: LayoutMode,
-    /// Sidebar rows, already ordered (by group, then creation).
+    /// Sidebar rows in tree order (see `State::sidebar_order`), also those of collapsed projects.
     pub sessions: Vec<SessionRow>,
+    /// Sidebar blocks in the order of `sessions`: projects by name, the ungrouped block last.
+    pub projects: Vec<ProjectView>,
     /// Panes in the order of [`super::pane_rects`].
     pub panes: Vec<PaneView>,
     /// Open attention items, oldest first.
@@ -269,7 +307,7 @@ pub struct PaletteItem {
 }
 
 /// What a click on a region does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hit {
     /// Focus this session (sidebar row).
     Session(SessionId),
@@ -277,6 +315,10 @@ pub enum Hit {
     Pane(SessionId),
     /// Start a new shell session.
     NewSession,
+    /// Collapse or expand the project block of this group.
+    ToggleProject(String),
+    /// New tab in this group (the `+` of its block); empty for the ungrouped block.
+    NewTabIn(String),
     /// Switch between focus and grid layouts.
     ToggleLayout,
     /// Show or hide the right panel.
@@ -302,7 +344,7 @@ pub enum Hit {
 }
 
 /// A clickable area of the last frame.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HitRegion {
     /// Area in physical pixels.
     pub rect: Rect,
@@ -319,4 +361,19 @@ pub struct ViewConfig {
     pub term_font_px: f32,
     /// Terminal cell `(width, height)` for `term_font_px` (from `Renderer::cell_size`).
     pub cell: (f32, f32),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::monogram;
+
+    #[test]
+    fn monogram_takes_word_initials_or_the_first_two_letters() {
+        assert_eq!(monogram("acl-financiero"), "AF");
+        assert_eq!(monogram("my_cool.app"), "MC");
+        assert_eq!(monogram("two words"), "TW");
+        assert_eq!(monogram("menel"), "ME");
+        assert_eq!(monogram("x"), "X");
+        assert_eq!(monogram(""), "");
+    }
 }

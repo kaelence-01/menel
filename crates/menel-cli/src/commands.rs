@@ -35,7 +35,7 @@ Usage: menel-cli [--host NAME] <command> [args]
 
 Commands:
   ls [--json]                      list sessions with agents, CPU% and RSS
-  spawn [--name N] [--wsl DISTRO] [--cwd DIR] [--cols C] [--rows R] -- PROGRAM [ARGS...]
+  spawn [--name N] [--group G] [--parent ID] [--wsl DISTRO] [--cwd DIR] [--cols C] [--rows R] -- PROGRAM [ARGS...]
                                    start a session, print its id
   attach ID                        interactive attach (detach: Ctrl+] then d)
   dump ID [--seconds S] [--from-seq N]
@@ -78,7 +78,7 @@ fn command_help(cmd: &str) -> Option<&'static str> {
             "Usage: menel-cli ls [--json]\n\nLists sessions: id, name, kind (native | wsl:<distro>), state, size, pid, agents and\nthe last CPU% and RSS (CPU% needs two metrics samples, waited for up to 1.5 s).\n--json prints one JSON array.\n"
         }
         "spawn" => {
-            "Usage: menel-cli spawn [--name N] [--wsl DISTRO] [--cwd DIR] [--cols C] [--rows R] -- PROGRAM [ARGS...]\n\nStarts a session and prints only its id. Default size 120x32, or the current terminal size\nwhen stdout is a terminal. Exit 1 with the host's message when the spawn fails.\n"
+            "Usage: menel-cli spawn [--name N] [--group G] [--parent ID] [--wsl DISTRO] [--cwd DIR] [--cols C] [--rows R] -- PROGRAM [ARGS...]\n\nStarts a session and prints only its id. Default size 120x32, or the current terminal size\nwhen stdout is a terminal. Exit 1 with the host's message when the spawn fails.\n--group G puts the session in project G.\n--parent ID opens the session as a sub-agent tab of ID: same project, and by default the same\nkind and current folder. Agents use `--parent \"$MENEL_SESSION_ID\"`; from WSL call\n`menel-cli.exe` and pass the variable explicitly.\n"
         }
         "attach" => {
             "Usage: menel-cli attach ID\n\nInteractive attach (needs a terminal). Detach with Ctrl+] then d. Ctrl+] twice sends a\nliteral Ctrl+]; Ctrl+] then any other key sends both.\n"
@@ -98,7 +98,7 @@ fn command_help(cmd: &str) -> Option<&'static str> {
 
 Gives a session (running or finished) a new name of 1 to 64 characters. Refused when NAME
 is empty, has control characters or `/`, is already used by another session, or when the
-session is a workspace one (`<workspace>/<session>`, named by menel.toml).
+session is a declared one (started by `menel-cli up`, named by menel.toml).
 "
         }
         "shutdown" => {
@@ -121,13 +121,13 @@ session is a workspace one (`<workspace>/<session>`, named by menel.toml).
             "Usage: menel-cli watch [--seconds S] [--json] [--metrics]\n\nPrints one line per event until S seconds pass (default: until the host closes).\n--json prints NDJSON; --metrics also prints Metrics samples.\n"
         }
         "up" => {
-            "Usage: menel-cli up [PATH] [--json]\n\nPATH is a directory holding menel.toml or the file itself (default: .). Starts the host\nif it is not running and spawns every declared session that is not already running; the\nsessions are named `<workspace>/<session>`. Prints SESSION ACTION ID with ACTION started,\nrunning or failed: <message>, preceded by `host started (pid N)` when it started the host.\n--json prints {\"host_started\":bool,\"sessions\":[{\"name\",\"action\",\"id\",\"error\"}]}.\nExit 0 if nothing failed, 1 if a session failed, 2 for a usage or menel.toml error.\n"
+            "Usage: menel-cli up [PATH] [--json]\n\nPATH is a directory holding menel.toml or the file itself (default: .). Starts the host\nif it is not running and spawns every declared session that is not already running; the\nsessions join the project `<workspace>`. Prints SESSION ACTION ID with ACTION started,\nrunning or failed: <message>, preceded by `host started (pid N)` when it started the host.\n--json prints {\"host_started\":bool,\"sessions\":[{\"name\",\"action\",\"id\",\"error\"}]}.\nExit 0 if nothing failed, 1 if a session failed, 2 for a usage or menel.toml error.\n"
         }
         "down" => {
-            "Usage: menel-cli down [PATH] [--forget] [--json]\n\nKills the running sessions named `<workspace>/...` (waits up to 5 s for them to end). With\n--forget also removes the finished ones of that workspace from the host. Never starts the\nhost: exit 3 when it is not running. Prints SESSION RESULT.\n"
+            "Usage: menel-cli down [PATH] [--forget] [--json]\n\nKills the running sessions of the project `<workspace>` (waits up to 5 s for them to end). With\n--forget also removes the finished ones of that workspace from the host. Never starts the\nhost: exit 3 when it is not running. Prints SESSION RESULT.\n"
         }
         "status" => {
-            "Usage: menel-cli status [PATH] [--json]\n\nPrints SESSION STATE ID AGENT for every session declared in menel.toml (`not running` when\nthe host has none) and for the host's `<workspace>/...` sessions that are not declared\n(marked `(undeclared)`). Without a host every session is `not running` (exit 0).\n"
+            "Usage: menel-cli status [PATH] [--json]\n\nPrints SESSION STATE ID AGENT for every session declared in menel.toml (`not running` when\nthe host has none) and for the other sessions of the project `<workspace>` that are not declared\n(marked `(undeclared)`). Without a host every session is `not running` (exit 0).\n"
         }
         "update" => {
             "Usage: menel-cli update [--check] [--yes] [--json]\n\nLooks for a newer MENEL release on GitHub and installs it into the folder of this\nmenel-cli. It stops the session host first only when the new release speaks another\nprotocol, which ends the running sessions; it says so and asks before doing it.\n  --check   only report whether a newer release exists\n  --yes     install without asking\n  --json    with --check: print {\"current\",\"latest\",\"restarts_host\",\"notes\"}\n"
@@ -550,7 +550,9 @@ fn cmd_ls(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
             };
             vec![
                 s.id.0.to_string(),
+                s.group.clone().unwrap_or_else(|| "-".into()),
                 s.name.clone(),
+                s.parent.map_or("-".into(), |p| p.0.to_string()),
                 format::kind_str(&s.kind),
                 state_str(&s.state),
                 format!("{}x{}", s.size.cols, s.size.rows),
@@ -566,7 +568,8 @@ fn cmd_ls(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
         io.out,
         &format::render_table(
             &[
-                "ID", "NAME", "KIND", "STATE", "SIZE", "PID", "AGENTS", "CPU%", "RSS", "CWD",
+                "ID", "PROJECT", "NAME", "PARENT", "KIND", "STATE", "SIZE", "PID", "AGENTS",
+                "CPU%", "RSS", "CWD",
             ],
             &rows,
         ),
@@ -576,7 +579,12 @@ fn cmd_ls(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
 // ----- spawn -----------------------------------------------------------------------------
 
 fn cmd_spawn(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
-    let p = parse("spawn", args, &[], &["name", "wsl", "cwd", "cols", "rows"])?;
+    let p = parse(
+        "spawn",
+        args,
+        &[],
+        &["name", "group", "parent", "wsl", "cwd", "cols", "rows"],
+    )?;
     p.exact("spawn", 0)?;
     let Some((program, prog_args)) = p.rest.split_first() else {
         return Err(CliError::usage(
@@ -593,10 +601,28 @@ fn cmd_spawn(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
     }
     cols = p.num("cols")?.unwrap_or(cols);
     rows = p.num("rows")?.unwrap_or(rows);
-    let kind = match p.opt("wsl") {
-        Some(d) => SessionKind::Wsl { distro: d.into() },
-        None => SessionKind::Native,
+    let parent = p.opt("parent").map(session_id).transpose()?;
+    let mut c = Client::connect(host, "menel-cli")?;
+    let parent_info = match parent {
+        Some(id) => {
+            let (all, _) = c.list()?;
+            Some(
+                all.into_iter()
+                    .find(|s| s.id == id)
+                    .ok_or_else(|| CliError::error(format!("no session {}", id.0)))?,
+            )
+        }
+        None => None,
     };
+    let kind = match (p.opt("wsl"), &parent_info) {
+        (Some(d), _) => SessionKind::Wsl { distro: d.into() },
+        (None, Some(par)) => par.kind.clone(),
+        (None, None) => SessionKind::Native,
+    };
+    let cwd = p
+        .opt("cwd")
+        .map(str::to_string)
+        .or_else(|| parent_info.as_ref().and_then(|par| par.cwd.clone()));
     let name = p.opt("name").map(str::to_string).unwrap_or_else(|| {
         program
             .rsplit(['/', '\\'])
@@ -609,11 +635,14 @@ fn cmd_spawn(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
         kind,
         program: program.clone(),
         args: prog_args.to_vec(),
-        cwd: p.opt("cwd").map(str::to_string),
+        cwd,
         env: vec![],
         size: Size { cols, rows },
+        group: p.opt("group").map(str::to_string),
+        parent,
+        declared: false,
+        color: None,
     };
-    let mut c = Client::connect(host, "menel-cli")?;
     c.send(ClientMsg::Spawn(spec))?;
     loop {
         match c.recv(Duration::from_secs(30)) {

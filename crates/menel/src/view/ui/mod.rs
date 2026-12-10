@@ -9,8 +9,8 @@ use menel_render::{Icon, Rect, Rgba};
 
 use super::canvas::{Canvas, Style, rect};
 use super::theme::{
-    CYAN, FAILED, NEBULA, NEBULA_2, OBSIDIAN, SILVER, STAR, VOID, WAITING, WORKING, radius, size,
-    space, status_color, status_icon, text,
+    CYAN, FAILED, NEBULA, NEBULA_2, OBSIDIAN, SILVER, STAR, VOID, WAITING, WORKING, project_tint,
+    radius, size, space, status_color, status_icon, text,
 };
 use super::vm::Dot;
 
@@ -19,6 +19,7 @@ mod catalogue;
 mod tests;
 
 const BADGE_TEXT: f32 = 10.0;
+const MONOGRAM_TEXT: f32 = 9.0;
 
 /// Fill of controls drawn only as an outline.
 fn transparent() -> Rgba {
@@ -149,6 +150,42 @@ pub(crate) fn badge(c: &mut Canvas<'_>, right: f32, cy: f32, count: u32, fill: R
     let r = rect(right - w, cy - h / 2.0, w, h);
     c.fill(r, fill, size::BADGE / 2.0);
     c.text_centred(r.x, r.w, cy, &label, st);
+    r
+}
+
+/// A project's monogram tile from its left edge `x`, `side` logical px square and centred on
+/// `cy`: `letters` in `text::TITLE` at 9 px. With a project `color` the text is in that colour on
+/// a tint of it; without one, STAR on NEBULA_2.
+pub(crate) fn monogram(
+    c: &mut Canvas<'_>,
+    x: f32,
+    cy: f32,
+    side: f32,
+    letters: &str,
+    color: Option<Rgba>,
+) -> Rect {
+    let s = c.px(side);
+    let r = rect(x, cy - s / 2.0, s, s);
+    let (fill, ink) = match color {
+        Some(p) => (project_tint(p), p),
+        None => (NEBULA_2, STAR),
+    };
+    c.fill(r, fill, radius::CONTROL);
+    let st = Style {
+        size: MONOGRAM_TEXT,
+        ..text::TITLE.color(ink)
+    };
+    c.text_centred(r.x, r.w, cy, letters, st);
+    r
+}
+
+/// A square `size::SYMBOL` control whose right edge is `right`, centred on `cy`, with `glyph` in
+/// `text::LABEL`: the Secondary button's fill and border.
+pub(crate) fn icon_button(c: &mut Canvas<'_>, right: f32, cy: f32, glyph: &str) -> Rect {
+    let s = c.px(size::SYMBOL);
+    let r = rect(right - s, cy - s / 2.0, s, s);
+    c.fill_bordered(r, NEBULA, radius::CONTROL, NEBULA_2);
+    c.text_centred(r.x, r.w, cy, glyph, text::LABEL);
     r
 }
 

@@ -211,6 +211,38 @@ fn lockup_has_symbol_and_wordmark() {
 }
 
 #[test]
+fn monogram_tints_with_the_project_colour_and_is_neutral_without() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = monogram(
+        &mut c,
+        10.0,
+        30.0,
+        size::SYMBOL,
+        "AF",
+        Some(theme::PROJECT_LIME),
+    );
+    assert_eq!((r.w, r.h), (size::SYMBOL, size::SYMBOL));
+    assert_eq!(c.frame.rects[0].color, project_tint(theme::PROJECT_LIME));
+    assert_eq!(c.frame.texts[0].text, "AF");
+    assert_eq!(c.frame.texts[0].color, theme::PROJECT_LIME);
+
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    monogram(&mut c, 10.0, 30.0, size::BADGE, "SE", None);
+    assert_eq!(c.frame.rects[0].color, NEBULA_2);
+    assert_eq!(c.frame.texts[0].color, STAR);
+}
+
+#[test]
+fn icon_button_is_a_square_ending_at_right() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = icon_button(&mut c, 100.0, 30.0, "+");
+    assert_eq!((r.x + r.w, r.w, r.h), (100.0, size::SYMBOL, size::SYMBOL));
+    assert_eq!(c.frame.texts[0].text, "+");
+}
+
+#[test]
 fn components_scale_with_the_canvas() {
     let mut m = measure;
     let mut c = Canvas::new(2.0, VOID, &mut m);
@@ -242,7 +274,9 @@ fn catalogue_shows_every_status_and_role() {
             "{dot:?}"
         );
     }
-    for label in ["Working", "Waiting", "Failed", "Ended", "MENEL", "STATUS"] {
+    for label in [
+        "Working", "Waiting", "Failed", "Ended", "MENEL", "STATUS", "AF",
+    ] {
         assert!(c.frame.texts.iter().any(|t| t.text == label), "{label}");
     }
 }

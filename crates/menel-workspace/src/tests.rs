@@ -45,8 +45,9 @@ agent = "claude"
     assert_eq!(w.root, Path::new("/p/code"));
     let s = w.sessions("linux", "sh");
     assert_eq!(s.len(), 2);
-    assert_eq!(s[0].full_name, "shop-api/api");
-    assert_eq!(s[0].spec.name, "shop-api/api");
+    assert_eq!(s[0].name, "api");
+    assert_eq!(s[0].spec.name, "api");
+    assert_eq!(s[0].spec.group.as_deref(), Some("shop-api"));
     assert_eq!(
         s[0].spec.kind,
         SessionKind::Wsl {
@@ -283,7 +284,49 @@ fn info(id: u64, name: &str, state: SessionState) -> SessionInfo {
         pid: None,
         last_seq: 0,
         cwd: None,
+        group: None,
+        parent: None,
+        declared: false,
+        color: None,
     }
+}
+
+/// A declared session of `group`, as `menel-cli up` spawns it.
+fn declared(id: u64, group: &str, name: &str, state: SessionState) -> SessionInfo {
+    SessionInfo {
+        group: Some(group.into()),
+        declared: true,
+        ..info(id, name, state)
+    }
+}
+
+#[test]
+fn color_parses_case_insensitively() {
+    let (w, _) = parse("[workspace]\nname = \"w\"\ncolor = \"Lime\"\n").unwrap();
+    assert_eq!(w.color, Some(ProjectColor::Lime));
+    let (w, _) = parse("[workspace]\nname = \"w\"\n").unwrap();
+    assert_eq!(w.color, None);
+}
+
+#[test]
+fn unknown_color_is_invalid() {
+    assert_eq!(
+        err("[workspace]\nname = \"w\"\ncolor = \"red\"\n"),
+        "/p/menel.toml: workspace.color `red` must be one of periwinkle, lilac, violet, orchid, lime"
+    );
+}
+
+#[test]
+fn declared_spec_carries_group_flag_and_color() {
+    let (w, _) =
+        parse("[workspace]\nname = \"w\"\ncolor = \"violet\"\n[[session]]\nname = \"a\"\n")
+            .unwrap();
+    let d = &w.sessions("linux", "sh")[0];
+    assert_eq!(d.spec.name, "a");
+    assert_eq!(d.spec.group.as_deref(), Some("w"));
+    assert!(d.spec.declared);
+    assert_eq!(d.spec.color, Some(ProjectColor::Violet));
+    assert_eq!(d.spec.parent, None);
 }
 
 #[test]
@@ -294,19 +337,42 @@ fn plan_spawn_running_finished() {
     .unwrap();
     let decl = w.sessions("linux", "sh");
     let existing = [
-        info(7, "w/a", SessionState::Running),
-        info(8, "w/b", SessionState::Exited(Some(0))),
-        info(9, "other/c", SessionState::Running),
-        info(10, "w/a", SessionState::Booting),
+        declared(7, "w", "a", SessionState::Running),
+        declared(8, "w", "b", SessionState::Exited(Some(0))),
+        declared(9, "other", "c", SessionState::Running),
+        declared(10, "w", "a", SessionState::Booting),
     ];
     let p = plan(&decl, &existing);
     assert_eq!(p[0].action, Action::Running(SessionId(7)));
     assert!(matches!(p[1].action, Action::Spawn(_)));
-    assert_eq!(p[1].full_name, "w/b");
+    assert_eq!(p[1].name, "b");
     assert!(matches!(p[2].action, Action::Spawn(_)));
-    let booting = [info(3, "w/c", SessionState::Booting)];
+    let booting = [declared(3, "w", "c", SessionState::Booting)];
     assert_eq!(
         plan(&decl, &booting)[2].action,
         Action::Running(SessionId(3))
     );
+}
+
+#[test]
+fn plan_ignores_undeclared_sessions() {
+    let (w, _) = parse("[workspace]\nname = \"w\"\n[[session]]\nname = \"a\"\n").unwrap();
+    let decl = w.sessions("linux", "sh");
+    let mut manual = info(4, "a", SessionState::Running);
+    manual.group = Some("w".into());
+    assert!(matches!(plan(&decl, &[manual])[0].action, Action::Spawn(_)));
+    let other = [declared(5, "x", "a", SessionState::Running)];
+    assert!(matches!(plan(&decl, &other)[0].action, Action::Spawn(_)));
+}
+
+#[test]
+fn of_workspace_filters_by_group_and_sorts() {
+    let all = [
+        declared(9, "w", "b", SessionState::Running),
+        info(2, "loose", SessionState::Running),
+        declared(5, "other", "a", SessionState::Running),
+        declared(3, "w", "a", SessionState::Exited(None)),
+    ];
+    let ids: Vec<u64> = of_workspace("w", &all).iter().map(|s| s.id.0).collect();
+    assert_eq!(ids, [3, 9]);
 }

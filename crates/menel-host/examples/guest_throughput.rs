@@ -60,6 +60,10 @@ fn main() {
             cols: 120,
             rows: 40,
         },
+        group: None,
+        parent: None,
+        declared: false,
+        color: None,
     };
     let (tx, rx) = channel();
     let start = Instant::now();

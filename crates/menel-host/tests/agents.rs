@@ -69,6 +69,10 @@ fn spec(name: &str, program: &str, args: &[&str]) -> SessionSpec {
         cwd: None,
         env: vec![],
         size: Size { cols: 80, rows: 24 },
+        group: None,
+        parent: None,
+        declared: false,
+        color: None,
     }
 }
 

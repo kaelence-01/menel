@@ -215,6 +215,10 @@ pub fn session_json(s: &SessionInfo) -> Value {
         "rows": s.size.rows,
         "pid": s.pid,
         "cwd": s.cwd,
+        "group": s.group,
+        "parent": s.parent.map(|p| p.0),
+        "declared": s.declared,
+        "color": s.color.map(|c| c.name()),
     })
 }
 
