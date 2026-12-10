@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude
 pr: pending
-version: unreleased
+version: v0.1.4
 ---
 
 # Stable PTY resize test on macOS
