@@ -29,12 +29,15 @@ jobs:
       - name: Portability check
         run: bash scripts/check-portability.sh
 
+  # macOS tests run in ci-macos.yml: hosted macOS runners are often unavailable for long
+  # stretches and must not block merges or releases. `make ci` still cross-checks macOS.
   build:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
