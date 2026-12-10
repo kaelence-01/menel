@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.1.4
 ---
 
 # Dragging between monitors of different scale keeps the window and taskbar button in place
