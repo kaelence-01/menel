@@ -17,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags, open};
 use rustix::process::{
     Pid, Signal, ioctl_tiocsctty, kill_process_group, setsid, test_kill_process_group,
@@ -35,6 +36,11 @@ const CHANNEL_CHUNKS: usize = 64;
 const READ_CHUNK: usize = 32 * 1024;
 /// Time between SIGHUP and SIGKILL in [`UnixPty::kill`].
 const KILL_GRACE: Duration = Duration::from_secs(2);
+/// Longest the waiter keeps its slave descriptor after the child exits while output is still
+/// unread, so a consumer that stopped reading cannot pin it forever.
+const DRAIN_GRACE: Duration = Duration::from_secs(5);
+/// Interval between drain checks after the child exits.
+const DRAIN_POLL: Duration = Duration::from_millis(10);
 
 /// Exit state shared with the waiter thread.
 struct ExitState {
@@ -60,6 +66,25 @@ fn winsize(size: PtySize) -> Winsize {
         ws_col: size.cols(),
         ws_xpixel: 0,
         ws_ypixel: 0,
+    }
+}
+
+/// Returns once `master` has no unread output, or after [`DRAIN_GRACE`].
+fn wait_until_read(master: &OwnedFd) {
+    let deadline = Instant::now() + DRAIN_GRACE;
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    while Instant::now() < deadline {
+        let mut fds = [PollFd::new(master, PollFlags::IN)];
+        match poll(&mut fds, Some(&zero)) {
+            Ok(0) => return,
+            Ok(_) if !fds[0].revents().contains(PollFlags::IN) => return,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return,
+            Ok(_) => thread::sleep(DRAIN_POLL),
+        }
     }
 }
 
@@ -96,6 +121,8 @@ impl UnixPty {
             Mode::empty(),
         )?;
         tcsetwinsize(&slave, winsize(size))?;
+        let held_slave = slave.try_clone()?;
+        let drain_master = master.try_clone()?;
 
         let mut command = Command::new(&cmd.program);
         command
@@ -121,7 +148,8 @@ impl UnixPty {
             });
         }
         let mut child = command.spawn()?;
-        // The parent must not keep slave descriptors open, or the master would never see EOF.
+        // Only the waiter thread keeps a slave descriptor (`held_slave`); it lets go once the
+        // child has exited and its output is read, so the master still sees EOF.
         drop(command);
 
         let pid = Pid::from_raw(child.id() as i32)
@@ -138,6 +166,11 @@ impl UnixPty {
                 let code = child.wait().map(exit_code).unwrap_or(255);
                 *waiter_exit.code.lock().unwrap() = Some(code);
                 waiter_exit.changed.notify_all();
+                // macOS discards output still queued on the PTY when the last slave descriptor
+                // closes, which loses the whole output of a short-lived child. Holding one until
+                // the master has nothing left to read keeps that close from dropping anything.
+                wait_until_read(&drain_master);
+                drop(held_slave);
             })?;
 
         let (tx, rx) = sync_channel::<Vec<u8>>(CHANNEL_CHUNKS);
@@ -320,6 +353,17 @@ mod tests {
         let rx = pty.take_output().unwrap();
         let out = drain(&rx);
         assert_eq!(String::from_utf8(out).unwrap(), text);
+    }
+
+    #[test]
+    fn short_lived_output_is_not_lost() {
+        // A single run only fails now and then where the kernel drops unread output (macOS).
+        for i in 0..50 {
+            let pty = UnixPty::spawn(&cmd("printf", &["run%s", &i.to_string()]), size()).unwrap();
+            let rx = pty.take_output().unwrap();
+            assert_eq!(String::from_utf8(drain(&rx)).unwrap(), format!("run{i}"));
+            assert_eq!(pty.wait().unwrap(), 0);
+        }
     }
 
     #[test]
