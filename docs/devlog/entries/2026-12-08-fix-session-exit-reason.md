@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.1.4
 ---
 
 # Host log of why sessions end

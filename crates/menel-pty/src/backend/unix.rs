@@ -275,7 +275,11 @@ mod tests {
     fn read_until(rx: &Receiver<Vec<u8>>, acc: &mut Vec<u8>, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !String::from_utf8_lossy(acc).contains(needle) {
-            assert!(Instant::now() < deadline, "timeout waiting for {needle:?}");
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for {needle:?}; got {:?}",
+                String::from_utf8_lossy(acc)
+            );
             if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) {
                 acc.extend_from_slice(&chunk);
             }
@@ -331,15 +335,17 @@ mod tests {
 
     #[test]
     fn initial_size_and_resize() {
-        let pty = UnixPty::spawn(&cmd("bash", &["--norc"]), size()).unwrap();
+        // Not an interactive shell: line editors redraw on SIGWINCH, which raced with typed
+        // input on macOS CI. `read` blocks in a plain read(2), so the resize lands while the
+        // child is idle and the second `stty size` must see it.
+        let script = "stty size; read x; stty size";
+        let pty = UnixPty::spawn(&cmd("sh", &["-c", script]), size()).unwrap();
         let rx = pty.take_output().unwrap();
         let mut acc = Vec::new();
-        pty.write_all(b"stty size\n").unwrap();
         read_until(&rx, &mut acc, "24 80\r\n");
         pty.resize(PtySize::new(30, 100).unwrap()).unwrap();
-        pty.write_all(b"stty size\n").unwrap();
+        pty.write_all(b"\n").unwrap();
         read_until(&rx, &mut acc, "30 100\r\n");
-        pty.write_all(b"exit\n").unwrap();
         assert_eq!(pty.wait().unwrap(), 0);
     }
 
