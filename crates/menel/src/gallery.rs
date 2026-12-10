@@ -13,7 +13,7 @@ use menel_render::{GridSnapshot, OffscreenRenderer, RenderError, icons};
 
 use crate::view::vm::{
     AttentionRow, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaletteItem, PaletteView, PaneView,
-    ResourceRow, SessionRow, UpdateState, UpdateView, ViewConfig, ViewModel,
+    ResourceRow, SessionRow, UpdateState, UpdateView, ViewConfig, ViewModel, session_label,
 };
 use crate::view::{self, pane_rects};
 
@@ -308,6 +308,11 @@ fn sessions() -> Vec<SessionRow> {
     s
 }
 
+/// Window title of the first sample session, as Claude Code sets one.
+fn gallery_program_title(id: u64) -> Option<String> {
+    (id == 1).then(|| "✳ Review the PTY fix".into())
+}
+
 /// Folders for the sample sessions; the others show the kind label.
 fn gallery_folder(id: u64) -> Option<String> {
     match id {
@@ -321,7 +326,8 @@ fn gallery_folder(id: u64) -> Option<String> {
 fn pane(row: &SessionRow, grid: Arc<GridSnapshot>, focused: bool) -> PaneView {
     PaneView {
         session: row.id,
-        title: row.name.clone(),
+        title: session_label(&row.group, &row.name),
+        program_title: gallery_program_title(row.id.0),
         dot: row.dot,
         status: row.status.clone(),
         kind_label: row.kind_label.clone(),

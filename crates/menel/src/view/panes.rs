@@ -14,6 +14,8 @@ use super::vm::{Hit, PaneView};
 
 /// Share of the header the title may take before it is ellipsized.
 const TITLE_SHARE: f32 = 0.4;
+/// Share of the header the program's window title may take before it is ellipsized.
+const PROGRAM_TITLE_SHARE: f32 = 0.3;
 
 /// Draws one pane at `g`.
 pub(crate) fn draw(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, font_px: f32) {
@@ -60,19 +62,23 @@ fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect) -> f32 {
         .as_deref()
         .or(Some(p.kind_label.as_str()))
         .filter(|k| !k.is_empty());
+    let program = p.program_title.as_deref();
     let agent = p.agent.as_deref();
     let metrics = metrics_text(p);
 
     // Optional items are kept in priority order and dropped from the end, so a narrow pane
-    // loses the metrics first and never shows an item without the ones before it.
+    // loses the metrics first and never shows an item without the ones before it. The program
+    // title is drawn right after the session name but ranks below the folder.
     let data = text::DATA.color(SILVER);
+    let program_w = program.map(|t| c.width(t, text::META).min(avail * PROGRAM_TITLE_SHARE));
     let widths = [
         kind.map(|k| c.width(k, data)),
+        program_w,
         agent.map(|a| c.width(a, text::META)),
         metrics.as_deref().map(|m| c.width(m, data)),
     ];
     let mut used = title_w + gap + chip_w;
-    let mut keep = [false; 3];
+    let mut keep = [false; 4];
     for (slot, w) in keep.iter_mut().zip(widths) {
         match w {
             Some(w) if used + gap + w <= avail => {
@@ -88,14 +94,17 @@ fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect) -> f32 {
     if title_w > 0.0 {
         x += c.text(x, cy, &p.title, text::TITLE, Some(title_w)) + gap;
     }
+    if let (true, Some(t), Some(w)) = (keep[1], program, program_w) {
+        x += c.text(x, cy, t, text::META, Some(w)) + gap;
+    }
     if let (true, Some(k)) = (keep[0], kind) {
         x += c.text(x, cy, k, data, None) + gap;
     }
     x += status_chip(c, x, cy, p.dot, &p.status).w + gap;
-    if let (true, Some(a)) = (keep[1], agent) {
+    if let (true, Some(a)) = (keep[2], agent) {
         c.text(x, cy, a, text::META, None);
     }
-    if let (true, Some(m)) = (keep[2], metrics.as_deref()) {
+    if let (true, Some(m)) = (keep[3], metrics.as_deref()) {
         c.text_right(o.x + o.w - pad, cy, m, data);
     }
     hh
@@ -167,6 +176,7 @@ mod tests {
         PaneView {
             session: SessionId(7),
             title: "build".into(),
+            program_title: None,
             dot: Dot::Working,
             status: "working".into(),
             kind_label: "native".into(),
@@ -250,6 +260,29 @@ mod tests {
         assert!(has_text(&f, "working"));
         let tiny = drawn(&p, 20.0);
         assert!(!has_text(&tiny, "CPU"));
+    }
+
+    #[test]
+    fn program_title_follows_the_session_name() {
+        let mut p = pane();
+        p.title = "acl-financiero › main".into();
+        p.program_title = Some("Saludo y conversación".into());
+        let f = drawn(&p, 900.0);
+        let x = |s: &str| f.texts.iter().find(|t| t.text.contains(s)).map(|t| t.x);
+        let (name, program) = (x("acl-financiero › main"), x("Saludo"));
+        assert!(name.is_some() && program.is_some());
+        assert!(name < program);
+    }
+
+    #[test]
+    fn narrow_pane_drops_the_program_title_before_the_name() {
+        let mut p = pane();
+        p.program_title = Some("Saludo y conversación".into());
+        assert!(has_text(&drawn(&p, 600.0), "Saludo"));
+        let f = drawn(&p, 200.0);
+        assert!(has_text(&f, "build"));
+        assert!(has_text(&f, "working"));
+        assert!(!has_text(&f, "Saludo"));
     }
 
     #[test]

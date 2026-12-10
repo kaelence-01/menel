@@ -62,6 +62,11 @@ get the height.
 - The **command line** at the bottom holds *Run a command* on the left, banners in the middle,
   and on the right the host status, MENEL's own usage and the Grid/Focus and Panel buttons.
 - Shortcuts are listed in the palette, not on screen.
+- A **pane header** names its session the way the sidebar does: `group › name` in TITLE. The
+  window title a program sets (Claude Code puts a summary of its conversation there) follows in
+  META and never replaces the name. Then come the folder, the status chip, the agent and the
+  metrics. A narrow pane drops the metrics first, then the agent, the program title and the
+  folder; the name and the chip stay.
 
 ## The version mark and the update dialog
 

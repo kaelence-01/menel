@@ -65,6 +65,7 @@ fn pane(id: u64, focused: bool) -> PaneView {
         rss_bytes: None,
         session: SessionId(id),
         title: format!("s{id}"),
+        program_title: None,
         dot: Dot::Shell,
         status: "running".into(),
         grid: (id != 3).then(grid),

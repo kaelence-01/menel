@@ -23,7 +23,7 @@ use crate::search::{self, Search, SearchOutcome};
 use crate::selection::{self, Selection};
 use crate::view::vm::{
     AttentionRow, BELL_FLASH, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaneView, ResourceRow,
-    SessionRow, UpdateView, ViewModel,
+    SessionRow, UpdateView, ViewModel, session_label,
 };
 
 /// How long a banner stays on the status line.
@@ -1464,15 +1464,19 @@ impl State {
                 continue;
             };
             let (dot, status, agent) = self.dot_status_agent(s);
-            let title = s
+            let (group, name) = split_name(&s.info.name);
+            let title = session_label(group, name);
+            let program_title = s
                 .title
-                .clone()
-                .unwrap_or_else(|| split_name(&s.info.name).1.to_string());
-            panes.push((*id, title, dot, status, agent));
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && *t != name && *t != s.info.name)
+                .map(str::to_owned);
+            panes.push((*id, title, program_title, dot, status, agent));
         }
         let panes = panes
             .into_iter()
-            .map(|(id, title, dot, status, agent)| {
+            .map(|(id, title, program_title, dot, status, agent)| {
                 let (kind, cpu_pct, rss_bytes) = self
                     .sessions
                     .get(&id)
@@ -1529,6 +1533,7 @@ impl State {
                     rss_bytes,
                     session: id,
                     title,
+                    program_title,
                     dot,
                     status,
                     grid,
@@ -1892,6 +1897,28 @@ mod tests {
     }
 
     #[test]
+    fn pane_keeps_the_session_name_and_shows_the_program_title_apart() {
+        let mut st = State::new();
+        st.apply(HostMsg::SessionCreated(info(1, "acl-financiero/main")));
+        st.focus(sid(1));
+        st.sync_attachments();
+        let pane = |st: &mut State| st.view_model(Instant::now()).panes[0].clone();
+        assert_eq!(pane(&mut st).title, "acl-financiero › main");
+        assert_eq!(pane(&mut st).program_title, None);
+
+        st.apply(snapshot(1, 1, "\x1b]2;Saludo y conversación\x07"));
+        let p = pane(&mut st);
+        assert_eq!(p.title, "acl-financiero › main");
+        assert_eq!(p.program_title.as_deref(), Some("Saludo y conversación"));
+
+        // A title that only repeats the session name, or is blank, adds nothing.
+        st.apply(output(1, 2, "\x1b]2;main\x07"));
+        assert_eq!(pane(&mut st).program_title, None);
+        st.apply(output(1, 3, "\x1b]2;  \x07"));
+        assert_eq!(pane(&mut st).program_title, None);
+    }
+
+    #[test]
     fn grid_layout_shows_four_including_the_focused() {
         let mut st = with_sessions(5);
         st.layout = LayoutMode::Grid;
@@ -2086,7 +2113,7 @@ mod tests {
         assert_eq!(order, vec![8, 7]);
         assert_eq!(vm.panes.len(), 1);
         assert_eq!(vm.panes[0].session, sid(1));
-        assert_eq!(vm.panes[0].title, "api");
+        assert_eq!(vm.panes[0].title, "ws › api");
         assert_eq!(vm.panes[0].status, "Waiting");
         assert_eq!(vm.panes[0].agent.as_deref(), Some("claude"));
         assert_eq!(vm.panes[0].kind_label, "native");
