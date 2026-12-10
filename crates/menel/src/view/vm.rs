@@ -107,8 +107,12 @@ pub struct AttentionRow {
 pub struct PaneView {
     /// Session shown.
     pub session: SessionId,
-    /// Pane title (session name, or the program's window title when set).
+    /// The session as the sidebar names it, from [`session_label`].
     pub title: String,
+    /// Window title set by the program (OSC 0/2), shown after [`PaneView::title`]; `None` when
+    /// unset, empty or equal to the session name. Programs such as Claude Code put a summary of
+    /// their own work here, which says nothing about which session the pane is.
+    pub program_title: Option<String>,
     /// Status dot.
     pub dot: Dot,
     /// The status chip's label, as in [`SessionRow::status`].
@@ -130,6 +134,15 @@ pub struct PaneView {
     pub focused: bool,
     /// Draw the bell flash: the program rang the bell less than [`BELL_FLASH`] ago.
     pub flash: bool,
+}
+
+/// A session's display name: `group › name`, or just `name` outside a group.
+pub fn session_label(group: &str, name: &str) -> String {
+    if group.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{group} › {name}")
+    }
 }
 
 /// Samples kept for a session's CPU sparkline.
