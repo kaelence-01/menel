@@ -21,6 +21,9 @@
 //! [paste]
 //! warn_multiline = true      # ask before pasting several lines without bracketed paste
 //!
+//! [selection]
+//! copy_on_select = true      # copy a mouse selection as soon as it is made
+//!
 //! [updates]
 //! check = true               # look for new MENEL releases (ADR-0010)
 //! ```
@@ -48,6 +51,8 @@ pub struct Config {
     /// `[paste] warn_multiline`: ask before pasting several lines into a program without
     /// bracketed paste, where each line break runs a command.
     pub warn_multiline_paste: bool,
+    /// `[selection] copy_on_select`: copy a mouse selection to the clipboard when it ends.
+    pub copy_on_select: bool,
     /// `[updates] check`: look for new releases in the background. The manual check from the
     /// palette works either way.
     pub check_updates: bool,
@@ -61,6 +66,7 @@ impl Default for Config {
             shell: None,
             profiles: Vec::new(),
             warn_multiline_paste: true,
+            copy_on_select: true,
             check_updates: true,
         }
     }
@@ -251,7 +257,7 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
     let mut config = Config::default();
     warn_unknown(
         &root,
-        &["font", "shell", "profile", "paste", "updates"],
+        &["font", "shell", "profile", "paste", "selection", "updates"],
         "",
         &mut warnings,
     );
@@ -275,6 +281,16 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
             Some(toml::Value::Boolean(b)) => config.warn_multiline_paste = *b,
             Some(_) => warnings.push(msg(
                 "paste.warn_multiline must be true or false, using true",
+            )),
+        }
+    }
+    if let Some(selection) = sub_table(&root, "selection")? {
+        warn_unknown(selection, &["copy_on_select"], "selection", &mut warnings);
+        match selection.get("copy_on_select") {
+            None => {}
+            Some(toml::Value::Boolean(b)) => config.copy_on_select = *b,
+            Some(_) => warnings.push(msg(
+                "selection.copy_on_select must be true or false, using true",
             )),
         }
     }
@@ -622,6 +638,36 @@ cwd = "~/kaelence/menel"
         let (c, w) = parse("[paste]\nconfirm = true\n").unwrap();
         assert!(c.warn_multiline_paste);
         assert_eq!(w, vec!["config.toml: unknown key `paste.confirm`"]);
+    }
+
+    #[test]
+    fn copy_on_select_defaults_to_true() {
+        assert!(parse("").unwrap().0.copy_on_select);
+        assert!(parse("[selection]\n").unwrap().0.copy_on_select);
+    }
+
+    #[test]
+    fn copy_on_select_false_is_parsed() {
+        let (c, w) = parse("[selection]\ncopy_on_select = false\n").unwrap();
+        assert!(!c.copy_on_select);
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn copy_on_select_wrong_type_warns_and_keeps_true() {
+        let (c, w) = parse("[selection]\ncopy_on_select = 1\n").unwrap();
+        assert!(c.copy_on_select);
+        assert_eq!(
+            w,
+            vec!["config.toml: selection.copy_on_select must be true or false, using true"]
+        );
+    }
+
+    #[test]
+    fn unknown_selection_key_warns() {
+        let (c, w) = parse("[selection]\nauto = true\n").unwrap();
+        assert!(c.copy_on_select);
+        assert_eq!(w, vec!["config.toml: unknown key `selection.auto`"]);
     }
 
     #[test]

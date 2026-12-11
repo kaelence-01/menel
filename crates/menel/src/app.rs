@@ -1642,6 +1642,7 @@ impl App {
             Some(Held::Select) if btn == MouseBtn::Left => {
                 self.held = None;
                 self.state.selection_release();
+                self.copy_on_select();
             }
             Some(Held::Divider { .. }) if btn == MouseBtn::Left => {
                 self.cancel_held();
@@ -1672,6 +1673,17 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Copies the finished mouse selection when `[selection] copy_on_select` is on; the
+    /// selection stays highlighted. Does nothing when no text is selected (a plain click).
+    fn copy_on_select(&mut self) {
+        if !self.config.copy_on_select {
+            return;
+        }
+        if let Some(text) = self.state.selected_text() {
+            self.copy_text(text, None);
         }
     }
 
@@ -1713,6 +1725,9 @@ impl App {
                 let count = self.clicks.register(Instant::now(), id, (col, row));
                 self.state.selection_press(id, col, row, count);
                 self.held = (count == 1).then_some(Held::Select);
+                if count > 1 {
+                    self.copy_on_select();
+                }
                 self.redraw();
             }
             MouseBtn::Right => {

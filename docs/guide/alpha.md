@@ -101,13 +101,17 @@ becomes `/home/x`).
 | Keys | Action |
 | --- | --- |
 | Ctrl+Shift+P | Command palette: every action below, plus sessions with another shell, in a folder or from a profile |
-| Ctrl+Shift+T | New session with the default shell |
+| Ctrl+Shift+T | New tab here (same project and folder as the focused tab) |
+| Ctrl+Shift+D | Split the focused pane: a picker asks on which side the new tab opens |
 | Ctrl+Shift+W, twice within 3 s | Kill the focused session |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous session |
-| Ctrl+Shift+G | Switch between Focus (one session) and Grid (up to four) |
+| Ctrl+Shift+G | Cycle the layout presets of the project |
+| Alt+arrows / Alt+Shift+arrows | Move the focus to the neighbouring pane / move the focused pane's divider by one step |
 | Ctrl+Shift+B | Show / hide the attention and resources panel |
 | Ctrl+Shift+A | Open the oldest attention item |
 | Ctrl+Shift+C / Ctrl+Shift+V | Copy the selection (or the visible screen) / paste |
+| Ctrl+Insert / Shift+Insert | The same copy / paste, for when another program owns Ctrl+Shift+C |
+| Select with the mouse | Copies the selection as soon as you release the button (copy on select) |
 | Right click | Copy the selection, or paste when nothing is selected |
 | Shift+PageUp / Shift+PageDown, mouse wheel | Scroll back |
 | Shift+drag | Select even when the program uses the mouse |
@@ -115,6 +119,13 @@ becomes `/home/x`).
 | Ctrl+Shift+F | Search the scrollback of the focused session |
 | Ctrl+Shift+R | Rename the focused session |
 | Ctrl+click on a link | Open it in the browser (Ctrl+hover underlines it) |
+
+### Copy on select
+
+Selecting text with the mouse (drag, double-click for a word, triple-click for a line) copies it
+when you release the button, and the status line says how many lines were copied. The selection
+stays highlighted. Turn it off with `copy_on_select = false` under `[selection]` in the config
+file; Ctrl+Shift+C, Ctrl+Insert and right click still copy.
 
 ### Links
 
@@ -240,6 +251,9 @@ cwd = "~/kaelence/menel"   # optional
 
 [paste]
 warn_multiline = true      # ask before pasting several lines without bracketed paste
+
+[selection]
+copy_on_select = true      # copy a mouse selection as soon as it is made
 ```
 
 A mistake in the file never keeps the app from opening: MENEL uses the defaults for what it

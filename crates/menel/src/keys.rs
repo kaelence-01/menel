@@ -29,9 +29,9 @@ pub enum Shortcut {
     ToggleRightPanel,
     /// Ctrl+Shift+A: open the oldest attention item.
     OpenAttention,
-    /// Ctrl+Shift+C: copy the visible text of the focused session.
+    /// Ctrl+Shift+C or Ctrl+Insert: copy the visible text of the focused session.
     Copy,
-    /// Ctrl+Shift+V: paste.
+    /// Ctrl+Shift+V or Shift+Insert: paste.
     Paste,
     /// Scroll half a screen up (Ctrl+Shift+PageUp, Shift+PageUp).
     ScrollUp,
@@ -82,6 +82,8 @@ pub fn shortcut(key: &Key, mods: Mods) -> Option<Shortcut> {
     match (key, mods.ctrl, mods.shift) {
         (Key::Tab, true, false) => Some(Shortcut::NextSession),
         (Key::Tab, true, true) => Some(Shortcut::PrevSession),
+        (Key::Insert, true, false) => Some(Shortcut::Copy),
+        (Key::Insert, false, true) => Some(Shortcut::Paste),
         (Key::PageUp, _, true) => Some(Shortcut::ScrollUp),
         (Key::PageDown, _, true) => Some(Shortcut::ScrollDown),
         (Key::Char(s), true, _) if s == "=" || s == "+" => Some(Shortcut::ZoomIn),
@@ -153,6 +155,22 @@ mod tests {
         assert_eq!(shortcut(&ch("V"), CS), Some(Shortcut::Paste));
         assert_eq!(shortcut(&ch("P"), CS), Some(Shortcut::Palette));
         assert_eq!(shortcut(&ch("X"), CS), None);
+    }
+
+    #[test]
+    fn insert_chords_copy_and_paste() {
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        assert_eq!(shortcut(&Key::Insert, ctrl), Some(Shortcut::Copy));
+        assert_eq!(shortcut(&Key::Insert, shift), Some(Shortcut::Paste));
+        assert_eq!(shortcut(&Key::Insert, Mods::default()), None);
+        assert_eq!(shortcut(&Key::Insert, CS), None);
     }
 
     #[test]
