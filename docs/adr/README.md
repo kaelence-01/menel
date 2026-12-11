@@ -18,6 +18,7 @@ it. Accepted ADRs are not rewritten; a later ADR supersedes them.
 | [0010](0010-in-app-updates.md) | In-app updates: release manifest, quiet version mark, sessions kept when possible | Proposed | M4 (v0.1.0) |
 | [0011](0011-windows-setup.md) | Windows setup for the first install: NSIS built on Linux, per user, MENEL does the Path and WSL steps | Proposed | M4 (v0.1.1) |
 | [0012](0012-projects-and-tabs.md) | Projects and tabs: `group` and `parent` in the protocol (v3), project colours | Proposed | Session groups, phase 1 |
+| [0013](0013-project-layouts.md) | Project layouts: split trees, presets, a tab bar, PTY resize on release | Proposed | Session groups, phase 2 |
 
 ## Template
 
