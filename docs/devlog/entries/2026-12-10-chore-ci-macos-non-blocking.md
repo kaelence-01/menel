@@ -5,7 +5,7 @@ type: chore
 author: Marcos Ramos
 agents: claude
 pr: pending
-version: unreleased
+version: v0.2.0
 ---
 
 # macOS CI no longer blocks merges and releases

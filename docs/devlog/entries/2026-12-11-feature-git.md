@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude (orchestrator), claude-sonnet (implementers G-A, G-C, G-P, G-H, G-U1, G-L, G-U2)
 pr: pending
-version: unreleased
+version: v0.2.0
 ---
 
 # Git in the pane header, branch switcher and protocol v4
