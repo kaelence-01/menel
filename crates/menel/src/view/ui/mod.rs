@@ -9,10 +9,11 @@ use menel_render::{Icon, Rect, Rgba};
 
 use super::canvas::{Canvas, Style, rect};
 use super::theme::{
-    CYAN, FAILED, NEBULA, NEBULA_2, OBSIDIAN, SILVER, STAR, VOID, WAITING, WORKING, project_tint,
-    radius, size, space, status_color, status_icon, text,
+    CYAN, DIM, DROP_FILL, FAILED, NEBULA, NEBULA_2, OBSIDIAN, SCRIM, SILVER, STAR, VOID, WAITING,
+    WORKING, project_tint, radius, size, space, status_color, status_icon, text,
 };
 use super::vm::Dot;
+use crate::layout::Side;
 
 mod catalogue;
 #[cfg(test)]
@@ -63,6 +64,11 @@ pub(crate) fn section_heading(c: &mut Canvas<'_>, card: Rect, title: &str) -> Re
 /// The status shape alone (`theme::status_icon`, `theme::status_color`), `size::STATUS_MARK`
 /// wide, centred on `(cx, cy)`. The shell dot is drawn at 5/7 of that.
 pub(crate) fn status_mark(c: &mut Canvas<'_>, cx: f32, cy: f32, dot: Dot) {
+    mark_in(c, cx, cy, dot, status_color(dot));
+}
+
+/// [`status_mark`] with another colour; the shape still tells the status.
+fn mark_in(c: &mut Canvas<'_>, cx: f32, cy: f32, dot: Dot, color: Rgba) {
     let full = c.px(size::STATUS_MARK);
     // The shell dot is a quiet "a shell is running", so it is smaller than an agent's mark.
     let side = if dot == Dot::Shell {
@@ -71,7 +77,7 @@ pub(crate) fn status_mark(c: &mut Canvas<'_>, cx: f32, cy: f32, dot: Dot) {
         full
     };
     let r = rect(cx - side / 2.0, cy - side / 2.0, side, side);
-    c.icon(r, status_icon(dot), status_color(dot));
+    c.icon(r, status_icon(dot), color);
 }
 
 /// A status chip from its left edge `x`: NEBULA_2 border, `radius::CONTROL`, `size::CHIP_H` high,
@@ -266,5 +272,141 @@ pub(crate) fn lockup(c: &mut Canvas<'_>, x: f32, cy: f32) -> Rect {
     let w = c.text(x + sym + gap, cy, "MENEL", text::BRAND, None);
     rect(x, top, sym + gap + w, sym)
 }
+
+fn tab_label(label: &str, depth: u8) -> String {
+    if depth > 0 {
+        format!("↳ {label}")
+    } else {
+        label.to_string()
+    }
+}
+
+/// The width [`tab`] takes, to lay out a row before drawing it.
+pub(crate) fn tab_width(c: &mut Canvas<'_>, label: &str, depth: u8) -> f32 {
+    let (pad, gap, mark) = (c.px(space::M), c.px(space::XS), c.px(size::STATUS_MARK));
+    let natural = pad + mark + gap + c.width(&tab_label(label, depth), text::LABEL) + pad;
+    natural.min(c.px(size::TAB_MAX_W))
+}
+
+/// A tab of the project tab bar from its left edge `x`, `size::TAB_BAR_H` high and centred on
+/// `cy`: the status mark, `↳` before a sub-agent, and `label` in `text::LABEL`, SILVER, or STAR
+/// when `focused`, which also draws a CYAN `size::FOCUS_RING` underline. A `hidden` tab (not in
+/// the layout) has DIM text and a DIM mark: it keeps the status shape, so it never reads by
+/// colour alone.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per visual state of a tab"
+)]
+pub(crate) fn tab(
+    c: &mut Canvas<'_>,
+    x: f32,
+    cy: f32,
+    label: &str,
+    dot: Dot,
+    depth: u8,
+    hidden: bool,
+    focused: bool,
+) -> Rect {
+    let (pad, gap, mark) = (c.px(space::M), c.px(space::XS), c.px(size::STATUS_MARK));
+    let h = c.px(size::TAB_BAR_H);
+    let r = rect(x, cy - h / 2.0, tab_width(c, label, depth), h);
+    let (ink, mark_color) = match (hidden, focused) {
+        (true, _) => (DIM, DIM),
+        (false, true) => (STAR, status_color(dot)),
+        (false, false) => (SILVER, status_color(dot)),
+    };
+    mark_in(c, r.x + pad + mark / 2.0, cy, dot, mark_color);
+    let label_x = r.x + pad + mark + gap;
+    c.text(
+        label_x,
+        cy,
+        &tab_label(label, depth),
+        text::LABEL.color(ink),
+        Some((r.x + r.w - pad - label_x).max(0.0)),
+    );
+    if focused {
+        let ring = c.px(size::FOCUS_RING);
+        c.fill(rect(r.x, r.y + r.h - ring, r.w, ring), CYAN, 0.0);
+    }
+    r
+}
+
+/// A row of small buttons, `labels` left to right, ending at `right` and centred on `cy`; the
+/// `selected` one has a CYAN border and STAR text, the others NEBULA_2 and SILVER. Returns one
+/// rectangle per label.
+pub(crate) fn segmented(
+    c: &mut Canvas<'_>,
+    right: f32,
+    cy: f32,
+    labels: &[&str],
+    selected: Option<usize>,
+) -> Vec<Rect> {
+    let st = chip_label_style();
+    let (pad, gap, h) = (c.px(space::M), c.px(space::XS), c.px(size::SEGMENT_H));
+    let mut edge = right;
+    let mut rects = Vec::with_capacity(labels.len());
+    for (i, label) in labels.iter().enumerate().rev() {
+        let w = c.width(label, st) + 2.0 * pad;
+        let r = rect(edge - w, cy - h / 2.0, w, h);
+        let (border, ink) = if selected == Some(i) {
+            (CYAN, STAR)
+        } else {
+            (NEBULA_2, SILVER)
+        };
+        c.fill_bordered(r, NEBULA, radius::CONTROL, border);
+        c.text_centred(r.x, r.w, cy, label, st.color(ink));
+        edge = r.x - gap;
+        rects.push(r);
+    }
+    rects.reverse();
+    rects
+}
+
+/// Where a dragged pane or tab would dock: `r` (physical px) tinted with CYAN at low alpha and
+/// outlined by a CYAN `size::FOCUS_RING`. Draw it in the popup layer, so it covers the terminals.
+pub(crate) fn drop_preview(c: &mut Canvas<'_>, r: Rect) {
+    c.fill(r, DROP_FILL, radius::CARD);
+    c.ring(r, CYAN, radius::CARD, size::FOCUS_RING);
+}
+
+/// The split picker over `pane`: a SCRIM, a 3x3 pad with an arrow button on each side of an empty
+/// centre, and the META hint under it, in two lines when `pane` is too narrow for one. Returns
+/// the four buttons for hit regions. Draw it in the popup layer.
+pub(crate) fn direction_picker(c: &mut Canvas<'_>, pane: Rect) -> [(Side, Rect); 4] {
+    c.fill(pane, SCRIM, radius::CARD);
+    let (btn, gap) = (c.px(size::PICKER_BTN), c.px(space::XS));
+    let pad = 3.0 * btn + 2.0 * gap;
+    let line = c.px(space::XL);
+    let room = (pane.w - 2.0 * c.px(space::L)).max(0.0);
+    let hint = PICKER_HINT;
+    let lines: Vec<&str> = if c.width(hint, text::META) <= room {
+        vec![hint]
+    } else {
+        hint.split(" · ").collect()
+    };
+    let total = pad + c.px(space::M) + line * lines.len() as f32;
+    let x0 = (pane.x + (pane.w - pad) / 2.0).floor();
+    let y0 = (pane.y + (pane.h - total) / 2.0).floor().max(pane.y);
+    let arrows = [
+        (Side::Up, 1.0, 0.0, "↑"),
+        (Side::Left, 0.0, 1.0, "←"),
+        (Side::Right, 2.0, 1.0, "→"),
+        (Side::Down, 1.0, 2.0, "↓"),
+    ];
+    let buttons = arrows.map(|(side, col, row, glyph)| {
+        let r = rect(x0 + col * (btn + gap), y0 + row * (btn + gap), btn, btn);
+        c.fill_bordered(r, NEBULA, radius::CONTROL, NEBULA_2);
+        c.text_centred(r.x, r.w, r.y + r.h / 2.0, glyph, text::LABEL);
+        (side, r)
+    });
+    let mut cy = y0 + pad + c.px(space::M) + line / 2.0;
+    for l in lines {
+        c.text_centred(pane.x, pane.w, cy, l, text::META);
+        cy += line;
+    }
+    buttons
+}
+
+const PICKER_HINT: &str = "Arrow keys choose where the new pane goes · Esc cancels";
 
 pub(crate) use catalogue::catalogue;

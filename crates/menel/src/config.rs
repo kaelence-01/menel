@@ -83,6 +83,11 @@ pub fn zoom_path(os: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<PathB
     Some(path(os, env)?.with_file_name("ui-state.toml"))
 }
 
+/// Where the project layouts are kept: `layouts.json` in the same folder as the zoom.
+pub fn layouts_path(os: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    Some(zoom_path(os, env)?.with_file_name("layouts.json"))
+}
+
 /// The `zoom` value of a `ui-state.toml`, clamped to the font size range; `None` when missing or
 /// invalid.
 pub fn parse_zoom(text: &str) -> Option<f32> {
@@ -391,6 +396,14 @@ mod tests {
             Some(PathBuf::from("/x/ui-state.toml"))
         );
         assert_eq!(zoom_path("linux", &env_of(&[])), None);
+    }
+
+    #[test]
+    fn layouts_path_sits_next_to_the_zoom() {
+        let xdg = env_of(&[("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/h")]);
+        let want = PathBuf::from("/xdg").join("menel").join("layouts.json");
+        assert_eq!(layouts_path("linux", &xdg), Some(want));
+        assert_eq!(layouts_path("linux", &env_of(&[])), None);
     }
 
     #[test]

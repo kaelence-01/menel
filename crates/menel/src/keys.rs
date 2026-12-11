@@ -1,13 +1,15 @@
 //! App shortcuts. They are intercepted before a key reaches the terminal. Almost all use
 //! Ctrl+Shift, so plain Ctrl combinations keep working inside programs. The exceptions are the
 //! zoom keys (Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0), the same as Windows Terminal and browsers.
-//! Ctrl+Shift+- is left alone because it types Ctrl+_ (undo in readline and Emacs).
+//! Ctrl+Shift+- is left alone because it types Ctrl+_ (undo in readline and Emacs). The only `Alt`
+//! chords MENEL takes are `Alt+arrow` and `Alt+Shift+arrow`; every other one goes to the program.
 
 use std::time::{Duration, Instant};
 
 use menel_ipc::msg::SessionId;
 
 use crate::input::{Key, Mods};
+use crate::layout::Side;
 
 /// How long the second press of the kill shortcut counts as a confirmation.
 const KILL_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
@@ -19,8 +21,10 @@ pub enum Shortcut {
     NewTabHere,
     /// Ctrl+Shift+W: kill the focused session (asks for confirmation).
     KillFocused,
-    /// Ctrl+Shift+G: switch layout.
-    ToggleLayout,
+    /// Ctrl+Shift+D: split the focused pane; a picker asks on which side the new tab opens.
+    Split,
+    /// Ctrl+Shift+G: next layout preset of the shown project.
+    CyclePreset,
     /// Ctrl+Shift+B: show or hide the right panel.
     ToggleRightPanel,
     /// Ctrl+Shift+A: open the oldest attention item.
@@ -49,12 +53,31 @@ pub enum Shortcut {
     Find,
     /// Ctrl+Shift+R: rename the focused session.
     Rename,
+    /// Alt+arrow: focus the neighbouring pane on that side.
+    FocusPane(Side),
+    /// Alt+Shift+arrow: move the focused pane's divider on that side by one step.
+    ResizePane(Side),
 }
 
-/// The shortcut for a key press, if any.
+/// The shortcut for a key press, if any. `Alt` chords belong to the program except `Alt+arrow`
+/// and `Alt+Shift+arrow` (without Ctrl).
 pub fn shortcut(key: &Key, mods: Mods) -> Option<Shortcut> {
     if mods.alt {
-        return None;
+        if mods.ctrl {
+            return None;
+        }
+        let side = match key {
+            Key::Left => Side::Left,
+            Key::Right => Side::Right,
+            Key::Up => Side::Up,
+            Key::Down => Side::Down,
+            _ => return None,
+        };
+        return Some(if mods.shift {
+            Shortcut::ResizePane(side)
+        } else {
+            Shortcut::FocusPane(side)
+        });
     }
     match (key, mods.ctrl, mods.shift) {
         (Key::Tab, true, false) => Some(Shortcut::NextSession),
@@ -67,7 +90,8 @@ pub fn shortcut(key: &Key, mods: Mods) -> Option<Shortcut> {
         (Key::Char(s), true, true) => match s.to_ascii_lowercase().as_str() {
             "t" => Some(Shortcut::NewTabHere),
             "w" => Some(Shortcut::KillFocused),
-            "g" => Some(Shortcut::ToggleLayout),
+            "d" => Some(Shortcut::Split),
+            "g" => Some(Shortcut::CyclePreset),
             "b" => Some(Shortcut::ToggleRightPanel),
             "a" => Some(Shortcut::OpenAttention),
             "c" => Some(Shortcut::Copy),
@@ -120,7 +144,9 @@ mod tests {
     fn ctrl_shift_letters_map_to_actions() {
         assert_eq!(shortcut(&ch("T"), CS), Some(Shortcut::NewTabHere));
         assert_eq!(shortcut(&ch("w"), CS), Some(Shortcut::KillFocused));
-        assert_eq!(shortcut(&ch("G"), CS), Some(Shortcut::ToggleLayout));
+        assert_eq!(shortcut(&ch("G"), CS), Some(Shortcut::CyclePreset));
+        assert_eq!(shortcut(&ch("D"), CS), Some(Shortcut::Split));
+        assert_eq!(shortcut(&ch("d"), CS), Some(Shortcut::Split));
         assert_eq!(shortcut(&ch("B"), CS), Some(Shortcut::ToggleRightPanel));
         assert_eq!(shortcut(&ch("A"), CS), Some(Shortcut::OpenAttention));
         assert_eq!(shortcut(&ch("C"), CS), Some(Shortcut::Copy));
@@ -187,6 +213,56 @@ mod tests {
         assert_eq!(shortcut(&Key::PageDown, CS), Some(Shortcut::ScrollDown));
         assert_eq!(shortcut(&Key::PageUp, Mods::default()), None);
         assert_eq!(shortcut(&Key::Tab, shift), None);
+    }
+
+    #[test]
+    fn alt_arrows_focus_and_alt_shift_arrows_resize() {
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        let alt_shift = Mods { shift: true, ..alt };
+        for (key, side) in [
+            (Key::Left, Side::Left),
+            (Key::Right, Side::Right),
+            (Key::Up, Side::Up),
+            (Key::Down, Side::Down),
+        ] {
+            assert_eq!(shortcut(&key, alt), Some(Shortcut::FocusPane(side)));
+            assert_eq!(shortcut(&key, alt_shift), Some(Shortcut::ResizePane(side)));
+        }
+    }
+
+    #[test]
+    fn other_alt_chords_still_reach_the_program() {
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        let alt_ctrl = Mods { ctrl: true, ..alt };
+        assert_eq!(shortcut(&ch("a"), alt), None);
+        assert_eq!(shortcut(&Key::Tab, alt), None);
+        assert_eq!(shortcut(&Key::Left, alt_ctrl), None);
+        assert_eq!(
+            shortcut(
+                &Key::Left,
+                Mods {
+                    shift: true,
+                    ..alt_ctrl
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            shortcut(
+                &ch("t"),
+                Mods {
+                    shift: true,
+                    ..alt_ctrl
+                }
+            ),
+            None
+        );
     }
 
     #[test]

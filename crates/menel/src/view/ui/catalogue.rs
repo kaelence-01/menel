@@ -4,8 +4,8 @@
 use menel_render::{Icon, Rect, Rgba};
 
 use super::{
-    ButtonKind, badge, button, card, icon_button, kbd, list_row, lockup, meter, monogram,
-    section_heading, sparkline, status_chip, status_mark,
+    ButtonKind, badge, button, card, direction_picker, drop_preview, icon_button, kbd, list_row,
+    lockup, meter, monogram, section_heading, segmented, sparkline, status_chip, status_mark, tab,
 };
 use crate::view::canvas::{Canvas, Style, rect};
 use crate::view::theme::{
@@ -97,10 +97,12 @@ pub(crate) fn catalogue(c: &mut Canvas<'_>, area: Rect) {
 
     ly = colours(c, lx, ly, col_w) + gap;
     ly = statuses(c, lx, ly, col_w) + gap;
-    meters(c, lx, ly, col_w);
+    ly = meters(c, lx, ly, col_w) + gap;
+    docking(c, lx, ly, col_w);
 
     ry = text_roles(c, rx, ry, col_w) + gap;
     ry = controls(c, rx, ry, col_w) + gap;
+    ry = tabs(c, rx, ry, col_w) + gap;
     rows_and_brand(c, rx, ry, col_w);
 }
 
@@ -167,6 +169,25 @@ fn meters(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
     r.y + r.h
 }
 
+/// Two mock panes: the drop preview on the left half of one, the split picker over the other. Both
+/// are drawn in the popup layer, over the card.
+fn docking(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let (r, body) = framed(c, x, y, w, 5.5, "Docking");
+    let gap = c.px(space::XL);
+    let pane_w = ((body.w - gap) / 2.0).max(0.0);
+    let pane_h = c.px(ROW * 5.0);
+    let left = rect(body.x, body.y, pane_w, pane_h);
+    let right = rect(body.x + pane_w + gap, body.y, pane_w, pane_h);
+    for pane in [left, right] {
+        c.fill_bordered(pane, VOID, radius::CARD, NEBULA);
+    }
+    c.set_popup(true);
+    drop_preview(c, rect(left.x, left.y, left.w / 2.0, left.h));
+    direction_picker(c, right);
+    c.set_popup(false);
+    r.y + r.h
+}
+
 fn text_roles(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
     let roles: [(&str, Style); 7] = [
         ("BRAND", text::BRAND),
@@ -214,6 +235,38 @@ fn controls(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
 
     let cy = row_cy(c, body, 2);
     kbd(c, body.x, cy, "Ctrl+Shift+P");
+    r.y + r.h
+}
+
+fn tabs(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let (r, body) = framed(c, x, y, w, 3.0, "Tabs");
+    let gap = c.px(space::XS);
+    let samples = [
+        ("main", Dot::Working, 0, false, true),
+        ("notes", Dot::Shell, 0, false, false),
+        ("sub-api", Dot::Waiting, 1, false, false),
+        ("release", Dot::Done, 0, true, false),
+    ];
+    let cy = row_cy(c, body, 0);
+    let mut tx = body.x;
+    for (label, dot, depth, hidden, focused) in &samples[..2] {
+        let r = tab(c, tx, cy, label, *dot, *depth, *hidden, *focused);
+        tx = r.x + r.w + gap;
+    }
+    let cy = row_cy(c, body, 1);
+    let mut tx = body.x;
+    for (label, dot, depth, hidden, focused) in &samples[2..] {
+        let r = tab(c, tx, cy, label, *dot, *depth, *hidden, *focused);
+        tx = r.x + r.w + gap;
+    }
+    let cy = row_cy(c, body, 2);
+    segmented(
+        c,
+        body.x + body.w,
+        cy,
+        &["Focus", "Main + stack", "Columns", "Grid"],
+        Some(3),
+    );
     r.y + r.h
 }
 

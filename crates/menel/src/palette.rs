@@ -151,11 +151,8 @@ pub fn entries(
     list.extend([
         shortcut_entry("Next session", "Ctrl+Tab", Shortcut::NextSession),
         shortcut_entry("Previous session", "Ctrl+Shift+Tab", Shortcut::PrevSession),
-        shortcut_entry(
-            "Switch layout (Focus / Grid)",
-            "Ctrl+Shift+G",
-            Shortcut::ToggleLayout,
-        ),
+        shortcut_entry("Split pane", "Ctrl+Shift+D", Shortcut::Split),
+        shortcut_entry("Next layout preset", "Ctrl+Shift+G", Shortcut::CyclePreset),
         shortcut_entry(
             "Show or hide the side panel",
             "Ctrl+Shift+B",
@@ -464,8 +461,8 @@ mod tests {
     fn windows_and_linux_lists() {
         let win = entries("wsl", &[], "windows", None);
         let lin = entries("bash", &[], "linux", None);
-        assert_eq!(win.len(), 22);
-        assert_eq!(lin.len(), 18);
+        assert_eq!(win.len(), 23);
+        assert_eq!(lin.len(), 19);
         assert_eq!(win[0].label, "New session");
         assert_eq!(win[0].hint, "");
         assert_eq!(win[1].label, "New session: WSL");
@@ -552,9 +549,21 @@ mod tests {
     }
 
     #[test]
+    fn split_pane_is_listed_with_its_shortcut() {
+        let mut p = palette();
+        type_text(&mut p, "split");
+        assert_eq!(labels(&p), ["Split pane"]);
+        assert_eq!(p.view().items[0].hint, "Ctrl+Shift+D");
+        assert_eq!(
+            p.key(&Key::Enter, NONE),
+            Outcome::Run(Action::Shortcut(Shortcut::Split))
+        );
+    }
+
+    #[test]
     fn filters_by_words_ignoring_case() {
         let mut p = palette();
-        assert_eq!(p.view().items.len(), 22);
+        assert_eq!(p.view().items.len(), 23);
         type_text(&mut p, "ZOOM");
         assert_eq!(labels(&p), ["Zoom in", "Zoom out", "Reset zoom"]);
         type_text(&mut p, " rE");
@@ -575,7 +584,7 @@ mod tests {
         let mut p = palette();
         assert_eq!(p.view().selected, Some(0));
         assert_eq!(p.key(&Key::Up, NONE), Outcome::Stay);
-        assert_eq!(p.view().selected, Some(21));
+        assert_eq!(p.view().selected, Some(22));
         p.key(&Key::Down, NONE);
         assert_eq!(p.view().selected, Some(0));
         p.key(&Key::Down, NONE);

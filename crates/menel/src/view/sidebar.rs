@@ -486,7 +486,7 @@ mod tests {
 
     use super::*;
     use crate::view::theme::{CYAN, FAILED, PROJECT_LIME, WORKING};
-    use crate::view::vm::{HostStatus, LayoutMode, ResourceRow};
+    use crate::view::vm::{HostStatus, ResourceRow};
 
     fn measure(t: &str, s: f32, _: FontRole, _: FontWeight, _: f32) -> f32 {
         t.chars().count() as f32 * s * 0.6
@@ -545,7 +545,8 @@ mod tests {
             projects: Vec::new(),
             title: "MENEL".into(),
             host: HostStatus::Connected,
-            layout: LayoutMode::Focus,
+            layout: None,
+            tab_bar: None,
             sessions,
             panes: Vec::new(),
             attention: Vec::new(),
@@ -559,6 +560,9 @@ mod tests {
             palette: None,
             search: None,
             update: Default::default(),
+            drop_preview: None,
+            tab_insert: None,
+            picker: None,
         }
     }
 
