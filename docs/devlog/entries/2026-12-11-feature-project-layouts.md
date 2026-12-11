@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude
 pr: pending
-version: unreleased
+version: v0.2.0
 ---
 
 # Project layouts (session groups, phase 2)

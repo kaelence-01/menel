@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude (orchestrator), claude-sonnet (implementers A, B, C, E, D1, D2)
 pr: pending
-version: unreleased
+version: v0.2.0
 ---
 
 # Project layouts, tab bar and pane arrangement

@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude
 pr: pending
-version: unreleased
+version: v0.2.0
 ---
 
 # Pane headers name their session

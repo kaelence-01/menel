@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude
 pr: pending
-version: unreleased
+version: v0.2.0
 ---
 
 # Output of short-lived commands is no longer lost on macOS
