@@ -45,6 +45,8 @@ fn blocks(vm: &ViewModel) -> Vec<Block<'_>> {
                 tabs: len,
                 summary: Vec::new(),
                 active: rows.iter().any(|s| s.focused),
+                branch: None,
+                branch_session: None,
             }),
         };
         out.push(Block {
@@ -80,13 +82,18 @@ impl Metrics {
 
     /// Height of a block without its rows.
     fn fixed(&self, b: &Block<'_>) -> f32 {
-        let summary = if b.project.collapsed || b.project.summary.is_empty() {
-            0.0
-        } else {
+        let summary = if has_summary_line(&b.project) {
             self.summary
+        } else {
+            0.0
         };
         self.head + summary + self.pad
     }
+}
+
+/// An open block has a line under its header when it has statuses or a branch to show.
+fn has_summary_line(p: &ProjectView) -> bool {
+    !p.collapsed && (!p.summary.is_empty() || p.branch.is_some())
 }
 
 /// A block that fits, with the rows of `vm.sessions` it draws (`from..to`; empty when collapsed).
@@ -264,7 +271,7 @@ fn block(c: &mut Canvas<'_>, b: &Block<'_>, rows: &[SessionRow], r: Rect, m: Met
         return;
     }
     let mut y = r.y + m.head;
-    if !p.summary.is_empty() {
+    if has_summary_line(p) {
         summary(c, p, rect(r.x, y, r.w, m.summary));
         y += m.summary;
     }
@@ -347,7 +354,9 @@ fn tabs_label(n: usize) -> String {
     format!("{n} {}", if n == 1 { "tab" } else { "tabs" })
 }
 
-/// `2 working   1 waiting`: the block's statuses with their marks, as many as fit.
+/// `⎇ develop ●3 · 2 working   1 waiting`: the branch of the project's first tab, then the
+/// block's statuses with their marks, as many as fit. The branch is cut to the line and the
+/// statuses are dropped before it.
 fn summary(c: &mut Canvas<'_>, p: &ProjectView, band: Rect) {
     let cy = band.y + band.h / 2.0;
     let mark = c.px(size::STATUS_MARK);
@@ -355,6 +364,19 @@ fn summary(c: &mut Canvas<'_>, p: &ProjectView, band: Rect) {
     let sep = c.px(space::L);
     let right = band.x + band.w - c.px(space::L);
     let mut x = band.x + c.px(space::L);
+    if let Some(chip) = &p.branch
+        && ui::git_chip_width(c, chip) <= right - x
+    {
+        let shown = ui::git_chip(c, x, cy, chip);
+        if let Some(session) = p.branch_session {
+            c.hit(shown, Hit::GitChip(session));
+        }
+        x += shown.w;
+        if !p.summary.is_empty() {
+            x += sep / 2.0;
+            x += c.text(x, cy, "·", text::META, None) + sep / 2.0;
+        }
+    }
     for (dot, n) in &p.summary {
         let label = format!("{n} {}", status_word(*dot));
         let w = mark + gap + c.width(&label, text::META);
@@ -531,6 +553,8 @@ mod tests {
             tabs: 0,
             summary: vec![(Dot::Working, 2), (Dot::Waiting, 1)],
             active: false,
+            branch: None,
+            branch_session: None,
         }
     }
 
@@ -696,6 +720,82 @@ mod tests {
             .expect("row is drawn")
             .rect
             .x
+    }
+
+    fn on_branch(vm: &mut ViewModel) {
+        vm.projects[0].branch = Some(crate::view::vm::GitChip {
+            label: "develop".into(),
+            changed: 3,
+            ahead: 0,
+            behind: 0,
+        });
+    }
+
+    #[test]
+    fn project_line_starts_with_the_branch_then_the_statuses() {
+        let mut vm = blocks_model(false);
+        on_branch(&mut vm);
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
+        draw(&mut c, &vm, rect(0.0, 0.0, 240.0, 600.0));
+        let x = |s: &str| c.frame.texts.iter().find(|t| t.text == s).map(|t| t.x);
+        let (branch, changed, dot, working) = (x("develop"), x("●3"), x("·"), x("2 working"));
+        assert!(branch < changed && changed < dot && dot < working);
+        assert!(x("⎇").is_some());
+        assert!(x("3 tabs").is_some());
+    }
+
+    #[test]
+    fn the_project_chip_opens_the_switcher_of_its_session() {
+        let mut vm = blocks_model(false);
+        on_branch(&mut vm);
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
+        draw(&mut c, &vm, rect(0.0, 0.0, 240.0, 600.0));
+        assert!(!c.hits.iter().any(|h| matches!(h.hit, Hit::GitChip(_))));
+
+        vm.projects[0].branch_session = Some(SessionId(2));
+        let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
+        draw(&mut c, &vm, rect(0.0, 0.0, 240.0, 600.0));
+        let chips: Vec<_> = c
+            .hits
+            .iter()
+            .filter(|h| h.hit == Hit::GitChip(SessionId(2)))
+            .collect();
+        assert_eq!(chips.len(), 1);
+        assert!(chips[0].rect.w > 0.0);
+    }
+
+    #[test]
+    fn project_line_is_unchanged_without_a_branch() {
+        let d = drawn(&blocks_model(false));
+        assert!(!d.texts.iter().any(|t| t == "⎇" || t == "·"));
+        assert!(d.texts.iter().any(|t| t == "2 working"));
+    }
+
+    #[test]
+    fn a_branch_alone_still_gets_its_line() {
+        let mut vm = blocks_model(false);
+        on_branch(&mut vm);
+        vm.projects[0].summary.clear();
+        let with = session_y(&vm, 1);
+        let mut plain = blocks_model(false);
+        plain.projects[0].summary.clear();
+        assert!(with > session_y(&plain, 1));
+        assert!(drawn(&vm).texts.iter().any(|t| t == "develop"));
+        assert!(!drawn(&vm).texts.iter().any(|t| t == "·"));
+    }
+
+    fn session_y(vm: &ViewModel, id: u64) -> f32 {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
+        draw(&mut c, vm, rect(0.0, 0.0, 240.0, 600.0));
+        c.hits
+            .iter()
+            .find(|h| h.hit == Hit::Session(SessionId(id)))
+            .expect("row is drawn")
+            .rect
+            .y
     }
 
     #[test]

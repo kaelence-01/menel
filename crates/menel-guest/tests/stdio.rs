@@ -87,3 +87,166 @@ fn stdin_eof_exits_zero() {
     assert!(child.wait().unwrap().success());
     assert!(t.elapsed() < Duration::from_secs(5));
 }
+
+#[test]
+fn unknown_request_and_exec_are_answered_and_the_guest_keeps_going() {
+    use std::io::Write;
+    let mut child = start();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let _: GuestEvent = read_frame(&mut stdout).unwrap().unwrap();
+    write_frame(
+        &mut stdin,
+        &GuestRequest::Hello {
+            version: PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    // A variant index no `GuestRequest` has.
+    stdin.write_all(&[2, 0, 0, 0, 100, 0]).unwrap();
+    let ev: GuestEvent = read_frame(&mut stdout).unwrap().unwrap();
+    assert!(matches!(ev, GuestEvent::Error { message } if message == "unknown request"));
+    write_frame(
+        &mut stdin,
+        &GuestRequest::Exec {
+            id: 3,
+            argv: vec!["sh".into(), "-c".into(), "true".into()],
+            cwd: None,
+            timeout_ms: 1000,
+            max_output: 1024,
+        },
+    )
+    .unwrap();
+    let ev: GuestEvent = read_frame(&mut stdout).unwrap().unwrap();
+    assert_eq!(
+        ev,
+        GuestEvent::ExecDone {
+            id: 3,
+            code: None,
+            stdout: vec![],
+            stderr: b"menel-guest only runs git".to_vec(),
+            timed_out: false,
+        }
+    );
+    write_frame(&mut stdin, &GuestRequest::Shutdown).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+fn git_available() -> bool {
+    Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn git_exec_answers_and_the_control_loop_keeps_serving() {
+    if !git_available() {
+        eprintln!("skipped: git is not on PATH");
+        return;
+    }
+    let mut child = start();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let _: GuestEvent = read_frame(&mut stdout).unwrap().unwrap();
+    write_frame(
+        &mut stdin,
+        &GuestRequest::Hello {
+            version: PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    write_frame(
+        &mut stdin,
+        &GuestRequest::Exec {
+            id: 9,
+            argv: vec!["git".into(), "--version".into()],
+            cwd: None,
+            timeout_ms: 10_000,
+            max_output: 4096,
+        },
+    )
+    .unwrap();
+    // A second Exec right behind the first: both are answered, in either order.
+    write_frame(
+        &mut stdin,
+        &GuestRequest::Exec {
+            id: 10,
+            argv: vec!["rm".into()],
+            cwd: None,
+            timeout_ms: 1000,
+            max_output: 16,
+        },
+    )
+    .unwrap();
+    let mut seen = std::collections::HashMap::new();
+    while seen.len() < 2 {
+        if let GuestEvent::ExecDone {
+            id,
+            code,
+            stdout,
+            timed_out,
+            ..
+        } = read_frame(&mut stdout).unwrap().unwrap()
+        {
+            seen.insert(id, (code, stdout, timed_out));
+        }
+    }
+    let (code, out, timed_out) = &seen[&9];
+    assert_eq!(*code, Some(0));
+    assert!(out.starts_with(b"git version"));
+    assert!(!timed_out);
+    assert_eq!(seen[&10].0, None);
+    write_frame(&mut stdin, &GuestRequest::Shutdown).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn a_running_exec_does_not_block_the_control_loop() {
+    if !git_available() {
+        eprintln!("skipped: git is not on PATH");
+        return;
+    }
+    let mut child = start();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let _: GuestEvent = read_frame(&mut stdout).unwrap().unwrap();
+    write_frame(
+        &mut stdin,
+        &GuestRequest::Hello {
+            version: PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    // A shell alias gives a `git` call that stays busy for a while.
+    write_frame(
+        &mut stdin,
+        &GuestRequest::Exec {
+            id: 1,
+            argv: ["git", "-c", "alias.slow=!sleep 5", "slow"]
+                .map(String::from)
+                .to_vec(),
+            cwd: None,
+            timeout_ms: 60_000,
+            max_output: 16,
+        },
+    )
+    .unwrap();
+    write_frame(
+        &mut stdin,
+        &GuestRequest::Exec {
+            id: 2,
+            argv: vec!["ls".into()],
+            cwd: None,
+            timeout_ms: 1000,
+            max_output: 16,
+        },
+    )
+    .unwrap();
+    let t = std::time::Instant::now();
+    let ev: GuestEvent = read_frame(&mut stdout).unwrap().unwrap();
+    assert!(matches!(ev, GuestEvent::ExecDone { id: 2, .. }));
+    assert!(t.elapsed() < Duration::from_secs(3));
+    write_frame(&mut stdin, &GuestRequest::Shutdown).unwrap();
+    assert!(child.wait().unwrap().success());
+}

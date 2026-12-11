@@ -25,16 +25,18 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
+use menel_ipc::msg::git::{GitError, GitErrorKind};
 use menel_ipc::msg::{
-    BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, HostMsg, MetricsScope, PROTOCOL_VERSION, SessionId,
-    SessionInfo, SessionKind, SessionSpec, SessionState, Size, check_group_name,
-    check_session_name,
+    BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_GIT, HostMsg, MetricsScope,
+    PROTOCOL_VERSION, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+    check_group_name, check_session_name,
 };
 use menel_ipc::transport::Connection;
 
 use crate::Limits;
 use crate::agents::Agents;
 use crate::backend::{Backend, BackendEvent, SessionHandle};
+use crate::git::jobs::{self, Job, Outcome, Queue};
 use crate::hostlog;
 use crate::state::{self, StateFile};
 use menel_agent::{AgentTemplate, SESSION_ENV};
@@ -66,6 +68,8 @@ pub(crate) enum Cmd {
     },
     /// A request from a connected client.
     Client(ClientId, ClientMsg),
+    /// A client sent a frame this host cannot decode (a request from a newer client).
+    UnknownRequest(ClientId),
     /// A connection ended.
     Disconnect(ClientId),
     /// Agent detector timer (quiet and idle windows).
@@ -74,6 +78,13 @@ pub(crate) enum Cmd {
     SpawnDone {
         session: SessionId,
         result: io::Result<Box<dyn SessionHandle>>,
+    },
+    /// A git worker finished `job` for `session`; `request` is what it ran.
+    GitDone {
+        session: SessionId,
+        job: u64,
+        request: Job,
+        outcome: Outcome,
     },
 }
 
@@ -242,6 +253,7 @@ struct Session {
     finished_at: Option<Instant>,
     /// Wall-clock time (ms) of the last `Bell` broadcast; see [`bell_due`].
     last_bell_ms: Option<u64>,
+    git: Queue,
 }
 
 /// Whether a bell at `now_ms` may be broadcast, given the time of the last one sent.
@@ -307,6 +319,7 @@ pub(crate) struct Core {
     limits: Limits,
     state_dir: PathBuf,
     next_session: u64,
+    next_git_job: u64,
     sessions: BTreeMap<SessionId, Session>,
     clients: HashMap<ClientId, Client>,
     agents: Agents,
@@ -369,6 +382,7 @@ impl Core {
                     boot: None,
                     finished_at: Some(Instant::now()),
                     last_bell_ms: None,
+                    git: Queue::default(),
                 },
             );
         }
@@ -381,6 +395,7 @@ impl Core {
             limits: parts.limits,
             state_dir: parts.state_dir,
             next_session: parts.state.next_session_id,
+            next_git_job: 0,
             sessions,
             clients: HashMap::new(),
             agents: Agents::with_templates(
@@ -524,6 +539,7 @@ impl Core {
         }
         for s in self.sessions.values_mut() {
             s.attached.remove(&id);
+            s.git.drop_client(id);
         }
     }
 
@@ -540,6 +556,7 @@ impl Core {
                     HostMsg::Hello {
                         version: PROTOCOL_VERSION,
                         host_pid: std::process::id(),
+                        features: vec![FEATURE_GIT.into()],
                     },
                 );
                 self.send_state(id);
@@ -548,9 +565,18 @@ impl Core {
                 let out = self.agents.tick(now_ms());
                 self.broadcast_agent_msgs(out);
             }
+            Cmd::UnknownRequest(id) => {
+                self.deliver(id, err(ErrorCode::BadRequest, "unknown request"))
+            }
             Cmd::Disconnect(id) => self.remove_client(id),
             Cmd::Client(id, msg) => self.on_client(id, msg),
             Cmd::SpawnDone { session, result } => self.on_spawn_done(session, result),
+            Cmd::GitDone {
+                session,
+                job,
+                request,
+                outcome,
+            } => self.on_git_done(session, job, request, outcome),
         }
     }
 
@@ -591,6 +617,14 @@ impl Core {
             }
             ClientMsg::Forget { session } => self.forget(id, session),
             ClientMsg::Rename { session, name } => self.rename(id, session, name),
+            ClientMsg::GitStatus { session } => self.git_status(id, session),
+            ClientMsg::GitBranches { session } => self.git_branches(id, session),
+            ClientMsg::GitSwitch { session, branch } => {
+                self.git_change(id, session, |client| Job::Switch { client, branch })
+            }
+            ClientMsg::GitWorktree { session, branch } => {
+                self.git_change(id, session, |client| Job::Worktree { client, branch })
+            }
         }
     }
 
@@ -773,6 +807,7 @@ impl Core {
                 }),
                 finished_at: None,
                 last_bell_ms: None,
+                git: Queue::new(spec.cwd.clone()),
             },
         );
         hlog!(
@@ -1082,6 +1117,7 @@ impl Core {
                 continue;
             }
             s.info.cwd = Some(path.clone());
+            s.git.invalidate();
             self.dirty = true;
             self.broadcast(HostMsg::SessionCwd {
                 session: id,
@@ -1136,6 +1172,228 @@ impl Core {
         self.broadcast(HostMsg::SessionState { session: id, state });
         let out = self.agents.on_exit(id, code, killed, now_ms());
         self.broadcast_agent_msgs(out);
+        // Requests still queued cannot run any more: answer them.
+        self.git_pump(id);
+    }
+
+    // ----- git (ADR-0014) ---------------------------------------------------------------
+
+    /// Where git runs for `id`: the folder the session reported, else the one it was spawned in.
+    /// `None` for an ended session or one with no known folder.
+    fn git_folder(&self, id: SessionId) -> Option<String> {
+        let s = self.sessions.get(&id)?;
+        s.io.as_ref()?;
+        s.info.cwd.clone().or_else(|| s.git.spawn_cwd.clone())
+    }
+
+    fn unknown_session(&mut self, client: ClientId, id: SessionId) {
+        self.deliver(
+            client,
+            err(ErrorCode::UnknownSession, format!("no session {}", id.0)),
+        );
+    }
+
+    fn git_status(&mut self, client: ClientId, id: SessionId) {
+        if !self.sessions.contains_key(&id) {
+            return self.unknown_session(client, id);
+        }
+        if self.git_folder(id).is_none() {
+            return self.deliver(
+                client,
+                HostMsg::GitStatus {
+                    session: id,
+                    info: None,
+                },
+            );
+        }
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        if let Some(info) = s.git.fresh_status(Instant::now()) {
+            return self.deliver(client, HostMsg::GitStatus { session: id, info });
+        }
+        s.git.push_status();
+        self.git_pump(id);
+    }
+
+    fn git_branches(&mut self, client: ClientId, id: SessionId) {
+        if !self.sessions.contains_key(&id) {
+            return self.unknown_session(client, id);
+        }
+        if self.git_folder(id).is_none() {
+            return self.deliver(client, no_branches(id));
+        }
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.git.push_branches(client);
+        }
+        self.git_pump(id);
+    }
+
+    fn git_change(&mut self, client: ClientId, id: SessionId, job: impl FnOnce(ClientId) -> Job) {
+        if !self.sessions.contains_key(&id) {
+            return self.unknown_session(client, id);
+        }
+        if self.git_folder(id).is_none() {
+            return self.deliver(client, no_folder(id));
+        }
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.git.push_change(job(client));
+        }
+        self.git_pump(id);
+    }
+
+    /// Starts the next queued job of `id` on a worker thread when none is running. Jobs that
+    /// need no git (a fresh cached status, a session without a folder) are answered on the spot.
+    fn git_pump(&mut self, id: SessionId) {
+        loop {
+            let folder = self.git_folder(id);
+            let Some(s) = self.sessions.get_mut(&id) else {
+                return;
+            };
+            let Some(job) = s.git.pop() else {
+                return;
+            };
+            if job == Job::Status
+                && let Some(info) = s.git.fresh_status(Instant::now())
+            {
+                self.broadcast(HostMsg::GitStatus { session: id, info });
+                continue;
+            }
+            let handle = s.io.as_ref().map(|io| io.handle.clone());
+            let (Some(handle), Some(cwd)) = (handle, folder) else {
+                self.git_unanswerable(id, job, no_folder_error());
+                continue;
+            };
+            self.next_git_job += 1;
+            let job_id = self.next_git_job;
+            let (cmd_tx, request) = (self.cmd_tx.clone(), job.clone());
+            let spawned = thread::Builder::new()
+                .name(format!("menel-git-{}", id.0))
+                .spawn(move || {
+                    let outcome = jobs::execute(&*handle, &cwd, &request);
+                    let _ = cmd_tx.send(Cmd::GitDone {
+                        session: id,
+                        job: job_id,
+                        request,
+                        outcome,
+                    });
+                });
+            match spawned {
+                Ok(_) => {
+                    if let Some(s) = self.sessions.get_mut(&id) {
+                        s.git.start(job_id);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    let e = GitError {
+                        kind: GitErrorKind::Failed,
+                        message: format!("cannot start a git worker: {e}"),
+                    };
+                    self.git_unanswerable(id, job, e);
+                }
+            }
+        }
+    }
+
+    /// Answers a job that could not run.
+    fn git_unanswerable(&mut self, id: SessionId, job: Job, error: GitError) {
+        match job {
+            Job::Status => self.broadcast(HostMsg::GitStatus {
+                session: id,
+                info: None,
+            }),
+            Job::Branches { clients } => {
+                for c in clients {
+                    self.deliver(c, no_branches(id));
+                }
+            }
+            Job::Switch { client, .. } | Job::Worktree { client, .. } => self.deliver(
+                client,
+                HostMsg::GitDone {
+                    session: id,
+                    result: Err(error),
+                },
+            ),
+        }
+    }
+
+    fn on_git_done(&mut self, id: SessionId, job: u64, request: Job, outcome: Outcome) {
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        if !s.git.finish(job) {
+            return;
+        }
+        match (request, outcome) {
+            (Job::Status, Outcome::Status(result)) => {
+                let info = match result {
+                    Ok(info) => {
+                        s.git.store_status(Instant::now(), info.clone());
+                        info
+                    }
+                    // A slow or failing repository keeps showing what it showed last.
+                    Err(_) => s.git.last_known().unwrap_or(None),
+                };
+                self.broadcast(HostMsg::GitStatus { session: id, info });
+            }
+            (
+                Job::Branches { clients },
+                Outcome::Branches {
+                    local,
+                    remote,
+                    worktrees,
+                },
+            ) => {
+                for c in clients {
+                    self.deliver(
+                        c,
+                        HostMsg::GitBranches {
+                            session: id,
+                            local: local.clone(),
+                            remote: remote.clone(),
+                            worktrees: worktrees.clone(),
+                        },
+                    );
+                }
+            }
+            (Job::Switch { client, .. } | Job::Worktree { client, .. }, Outcome::Done(result)) => {
+                s.git.invalidate();
+                s.git.push_status_first();
+                self.deliver(
+                    client,
+                    HostMsg::GitDone {
+                        session: id,
+                        result,
+                    },
+                );
+            }
+            _ => {}
+        }
+        self.git_pump(id);
+    }
+}
+
+fn no_folder_error() -> GitError {
+    GitError {
+        kind: GitErrorKind::Failed,
+        message: "this session has not reported its folder".into(),
+    }
+}
+
+fn no_folder(session: SessionId) -> HostMsg {
+    HostMsg::GitDone {
+        session,
+        result: Err(no_folder_error()),
+    }
+}
+
+fn no_branches(session: SessionId) -> HostMsg {
+    HostMsg::GitBranches {
+        session,
+        local: Vec::new(),
+        remote: Vec::new(),
+        worktrees: Vec::new(),
     }
 }
 

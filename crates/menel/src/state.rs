@@ -12,9 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use menel_core::{AlacrittyEngine, EngineEvent, Link, Modes, Rgb, TerminalEngine, Theme};
 use menel_ipc::msg::{
-    AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, ClientMsg, HostMsg, MetricsScope,
-    ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
-    check_session_name,
+    AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, ClientMsg, FEATURE_GIT, GitError,
+    GitInfo, HostMsg, MetricsScope, ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec,
+    SessionState, Size, check_session_name,
 };
 use menel_render::{GridSnapshot, Rect};
 
@@ -24,10 +24,15 @@ use crate::layout_store::{self, SavedFile, SavedLayout};
 use crate::links;
 use crate::search::{self, Search, SearchOutcome};
 use crate::selection::{self, Selection};
+use crate::switcher::{Branches, Seed, same_path};
 use crate::view::vm::{
-    AttentionRow, BELL_FLASH, CPU_HISTORY, Dot, HostStatus, PaneView, ProjectView, ResourceRow,
-    SessionRow, TabBarView, TabView, UpdateView, ViewModel, monogram, session_label,
+    AttentionRow, BELL_FLASH, CPU_HISTORY, Dot, GitChip, HostStatus, PaneView, ProjectView,
+    ResourceRow, SessionRow, TabBarView, TabView, UpdateView, ViewModel, monogram, session_label,
 };
+
+/// How often the Git status of a shown session is asked again while the window has focus
+/// (ADR-0014 §4).
+const GIT_POLL: Duration = Duration::from_secs(5);
 
 /// How long a banner stays on the status line.
 const BANNER_TTL: Duration = Duration::from_secs(5);
@@ -107,6 +112,11 @@ pub struct Sess {
     flash_until: Option<Instant>,
     /// OSC 52 copies from live output, not yet taken by the app.
     clipboard: Vec<String>,
+    /// Latest `GitStatus` answer; `None` outside a repository and before the first answer.
+    git: Option<GitInfo>,
+    /// When `GitStatus` was last requested. `None` makes the next [`State::git_requests`] ask at
+    /// once: never asked, the folder changed, or the window regained focus.
+    git_asked: Option<Instant>,
 }
 
 impl Sess {
@@ -128,6 +138,8 @@ impl Sess {
             bell: false,
             flash_until: None,
             clipboard: Vec::new(),
+            git: None,
+            git_asked: None,
         }
     }
 
@@ -200,6 +212,31 @@ pub struct State {
     overhead: Overhead,
     /// The user's home on this machine, to show a native session's folder as `~`.
     home: Option<String>,
+    /// The host announced [`FEATURE_GIT`]: only then is Git requested or drawn.
+    git_enabled: bool,
+    /// Latest `GitBranches` answer of each session, replaced on every answer.
+    git_branches: BTreeMap<SessionId, Branches>,
+    /// Git answers the app has not handled yet, oldest first.
+    git_events: Vec<GitEvent>,
+}
+
+/// A Git answer for the app to hand to the branch switcher, or to show as a banner when no
+/// switcher waits for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitEvent {
+    /// `GitBranches` arrived: [`State::git_branches`] has the list.
+    Branches(SessionId),
+    Done(SessionId, Result<String, GitError>),
+}
+
+/// An agent that a branch switch would pull the files from under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusyAgent {
+    pub kind: String,
+    /// The session it runs in, as the sidebar names it.
+    pub session: String,
+    /// Waiting for the user instead of working.
+    pub waiting: bool,
 }
 
 impl Default for State {
@@ -268,7 +305,7 @@ fn is_windows_path(path: &str) -> bool {
 /// Folder as shown in a pane header: the home as `~`, and only the last three components when
 /// the path is deeper. `cwd` is a path in the session's own system and keeps its separators;
 /// `home` is the app's home, which only a native session shares.
-fn display_folder(cwd: &str, kind: &SessionKind, home: Option<&str>) -> String {
+pub(crate) fn display_folder(cwd: &str, kind: &SessionKind, home: Option<&str>) -> String {
     const KEEP: usize = 3;
     let sep = cwd.chars().find(|c| matches!(c, '/' | '\\')).unwrap_or('/');
     let (root, comps) = split_path(cwd);
@@ -473,6 +510,9 @@ impl State {
             host_pid: None,
             overhead: Overhead::default(),
             home: None,
+            git_enabled: false,
+            git_branches: BTreeMap::new(),
+            git_events: Vec::new(),
         }
     }
 
@@ -489,7 +529,12 @@ impl State {
     pub fn apply_at(&mut self, msg: HostMsg, at: Instant) -> Vec<ClientMsg> {
         let mut out = Vec::new();
         match msg {
-            HostMsg::Hello { host_pid, .. } => self.host_pid = Some(host_pid),
+            HostMsg::Hello {
+                host_pid, features, ..
+            } => {
+                self.host_pid = Some(host_pid);
+                self.set_git_enabled(features.iter().any(|f| f == FEATURE_GIT));
+            }
             HostMsg::Sessions(list) => {
                 let mut old = std::mem::take(&mut self.sessions);
                 for info in list {
@@ -678,7 +723,34 @@ impl State {
             HostMsg::SessionCwd { session, cwd } => {
                 if let Some(s) = self.sessions.get_mut(&session) {
                     s.info.cwd = Some(cwd);
+                    s.git_asked = None;
                 }
+            }
+            HostMsg::GitStatus { session, info } => {
+                if self.git_enabled
+                    && let Some(s) = self.sessions.get_mut(&session)
+                {
+                    s.git = info;
+                }
+            }
+            HostMsg::GitBranches {
+                session,
+                local,
+                remote,
+                worktrees,
+            } => {
+                if self.git_enabled {
+                    let branches = Branches {
+                        local,
+                        remote,
+                        worktrees,
+                    };
+                    self.git_branches.insert(session, branches);
+                    self.git_events.push(GitEvent::Branches(session));
+                }
+            }
+            HostMsg::GitDone { session, result } => {
+                self.git_events.push(GitEvent::Done(session, result));
             }
         }
         self.close_search_if_orphaned();
@@ -834,6 +906,146 @@ impl State {
         if self.focused.is_none_or(|f| !self.sessions.contains_key(&f)) {
             self.focused = self.sessions.keys().next().copied();
         }
+    }
+
+    /// The Git answers received since the last call, oldest first.
+    pub fn take_git_events(&mut self) -> Vec<GitEvent> {
+        std::mem::take(&mut self.git_events)
+    }
+
+    /// The last `GitBranches` answer for `session`.
+    pub fn git_branches(&self, session: SessionId) -> Option<&Branches> {
+        self.git_branches.get(&session)
+    }
+
+    /// What the switcher of `session` starts from; `None` without Git info or the host's `"git"`
+    /// feature.
+    pub fn switcher_seed(&self, session: SessionId) -> Option<Seed> {
+        let s = self.sessions.get(&session)?;
+        let info = s.git.as_ref().filter(|_| self.git_enabled)?;
+        Some(Seed {
+            session,
+            root: info.root.clone(),
+            chip: GitChip::from(info),
+            kind: s.info.kind.clone(),
+            home: self.home.clone(),
+        })
+    }
+
+    /// Whether the focused session has Git info to switch branches with.
+    pub fn focused_has_git(&self) -> bool {
+        self.focused.is_some_and(|id| self.git_chip(id).is_some())
+    }
+
+    /// The agents Working or WaitingForInput in a session whose repository is `session`'s, in
+    /// agent order. A switch changes the files under all of them.
+    pub fn busy_agents(&self, session: SessionId) -> Vec<BusyAgent> {
+        let root = match self.sessions.get(&session).and_then(|s| s.git.as_ref()) {
+            Some(info) if self.git_enabled => info.root.as_str(),
+            _ => return Vec::new(),
+        };
+        self.agents
+            .values()
+            .filter(|a| matches!(a.state, AgentState::Working | AgentState::WaitingForInput))
+            .filter_map(|a| {
+                let s = self.sessions.get(&a.session)?;
+                let info = s.git.as_ref()?;
+                same_path(&info.root, root).then(|| BusyAgent {
+                    kind: a.kind.0.clone(),
+                    session: session_label(s.info.group.as_deref().unwrap_or(""), &s.info.name),
+                    waiting: a.state == AgentState::WaitingForInput,
+                })
+            })
+            .collect()
+    }
+
+    /// Records whether the connected host has [`FEATURE_GIT`]. Every connection starts from
+    /// nothing: the answers and request times of the previous host are dropped.
+    pub fn set_git_enabled(&mut self, enabled: bool) {
+        self.git_enabled = enabled;
+        self.git_branches.clear();
+        for s in self.sessions.values_mut() {
+            s.git = None;
+            s.git_asked = None;
+        }
+    }
+
+    /// Makes every session's Git status due at the next [`State::git_requests`]: the window
+    /// regained focus, so the chips may be stale.
+    pub fn git_refresh_all(&mut self) {
+        for s in self.sessions.values_mut() {
+            s.git_asked = None;
+        }
+    }
+
+    /// Sessions whose Git state is shown: the visible panes, and the first top-level tab of each
+    /// project for the sidebar. Only running sessions: a finished one has no folder to watch.
+    fn git_targets(&self) -> Vec<SessionId> {
+        let mut out = self.visible();
+        let mut seen = BTreeSet::new();
+        for (id, depth) in self.sidebar_order() {
+            let Some(s) = self.sessions.get(&id) else {
+                continue;
+            };
+            let group = s.info.group.as_deref().unwrap_or_default();
+            if depth == 0 && !group.is_empty() && seen.insert(group) && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out.retain(|id| {
+            self.sessions
+                .get(id)
+                .is_some_and(|s| s.info.state == SessionState::Running)
+        });
+        out
+    }
+
+    /// The `GitStatus` requests due at `now`, and records them as asked. A session never asked, or
+    /// whose folder changed, is due at once; otherwise every [`GIT_POLL`] while the window has
+    /// focus. Nothing when the host lacks [`FEATURE_GIT`].
+    pub fn git_requests(&mut self, now: Instant, window_focused: bool) -> Vec<ClientMsg> {
+        if !self.git_enabled {
+            return Vec::new();
+        }
+        let due = |s: &Sess| match s.git_asked {
+            None => true,
+            Some(at) => window_focused && now.saturating_duration_since(at) >= GIT_POLL,
+        };
+        // Cheap exit: this runs after every host message.
+        if !self.sessions.values().any(due) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for id in self.git_targets() {
+            if let Some(s) = self.sessions.get_mut(&id)
+                && due(s)
+            {
+                s.git_asked = Some(now);
+                out.push(ClientMsg::GitStatus { session: id });
+            }
+        }
+        out
+    }
+
+    /// The instant the next poll falls due, for the app to wake at; `None` while the window is
+    /// unfocused or Git is off, since polling only runs with focus.
+    pub fn git_deadline(&self, window_focused: bool) -> Option<Instant> {
+        if !self.git_enabled || !window_focused {
+            return None;
+        }
+        self.git_targets()
+            .into_iter()
+            .filter_map(|id| self.sessions.get(&id)?.git_asked)
+            .map(|at| at + GIT_POLL)
+            .min()
+    }
+
+    /// The branch chip of `id`, built from its last answer.
+    fn git_chip(&self, id: SessionId) -> Option<GitChip> {
+        if !self.git_enabled {
+            return None;
+        }
+        self.sessions.get(&id)?.git.as_ref().map(GitChip::from)
     }
 
     /// The connection to the host dropped: engines stay for display but nothing is attached.
@@ -1422,6 +1634,18 @@ impl State {
     /// the `SHELL` value, read by the app.
     pub fn here(&self, default_shell: &str, env_shell: Option<&str>, os: &str) -> Option<Here> {
         let s = self.sessions.get(&self.focused?)?;
+        Some(self.here_of(s, default_shell, env_shell, os))
+    }
+
+    /// Like [`State::here`] for the session `id`, which need not be the focused one.
+    pub fn here_for(
+        &self,
+        id: SessionId,
+        default_shell: &str,
+        env_shell: Option<&str>,
+        os: &str,
+    ) -> Option<Here> {
+        let s = self.sessions.get(&id)?;
         Some(self.here_of(s, default_shell, env_shell, os))
     }
 
@@ -2046,6 +2270,7 @@ impl State {
                     note,
                     focused: focused == Some(id),
                     flash,
+                    git: self.git_chip(id),
                 }
             })
             .collect();
@@ -2183,6 +2408,8 @@ impl State {
                     tabs: 0,
                     summary: Vec::new(),
                     active: false,
+                    branch: grouped.then(|| self.git_chip(row.id)).flatten(),
+                    branch_session: grouped.then_some(row.id),
                 });
             }
             let view = views.last_mut().expect("a block was just pushed");
@@ -4145,6 +4372,7 @@ mod tests {
         st.apply(HostMsg::Hello {
             version: 1,
             host_pid: 4242,
+            features: vec![],
         });
         assert_eq!(st.host_pid(), Some(4242));
     }
@@ -4414,5 +4642,395 @@ mod tests {
             vm.projects[0].summary,
             [(Dot::Working, 1), (Dot::Waiting, 2)]
         );
+    }
+
+    fn git_info(branch: Option<&str>, changed: u32, ahead: u32, behind: u32) -> GitInfo {
+        GitInfo {
+            root: "/src/api".into(),
+            branch: branch.map(str::to_owned),
+            head: "a1b2c3d".into(),
+            upstream: None,
+            ahead,
+            behind,
+            changed,
+            linked: false,
+        }
+    }
+
+    fn with_git(mut st: State) -> State {
+        st.set_git_enabled(true);
+        st
+    }
+
+    fn asked(out: &[ClientMsg]) -> Vec<u64> {
+        out.iter()
+            .map(|m| match m {
+                ClientMsg::GitStatus { session } => session.0,
+                other => panic!("not a git request: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn git_is_asked_for_the_visible_panes_and_each_projects_first_tab() {
+        let mut st = with_git(two_projects());
+        let out = st.git_requests(Instant::now(), true);
+        // Project `a` is shown (1, 2); `b` contributes its first tab, 3, for the sidebar.
+        assert_eq!(asked(&out), [1, 2, 3]);
+    }
+
+    #[test]
+    fn git_is_asked_once_until_the_poll_interval_passes() {
+        let mut st = with_git(with_sessions(1));
+        let t0 = Instant::now();
+        assert_eq!(asked(&st.git_requests(t0, true)), [1]);
+        assert!(
+            st.git_requests(t0 + Duration::from_secs(4), true)
+                .is_empty()
+        );
+        assert_eq!(
+            asked(&st.git_requests(t0 + Duration::from_secs(5), true)),
+            [1]
+        );
+        assert!(
+            st.git_requests(t0 + Duration::from_secs(9), true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_new_folder_is_asked_at_once() {
+        let mut st = with_git(with_sessions(1));
+        let t0 = Instant::now();
+        st.git_requests(t0, true);
+        st.apply(HostMsg::SessionCwd {
+            session: sid(1),
+            cwd: "/src/other".into(),
+        });
+        assert_eq!(
+            asked(&st.git_requests(t0 + Duration::from_secs(1), true)),
+            [1]
+        );
+    }
+
+    #[test]
+    fn an_unfocused_window_asks_only_what_was_never_asked() {
+        let mut st = with_git(with_sessions(2));
+        let t0 = Instant::now();
+        assert_eq!(asked(&st.git_requests(t0, false)), [1]);
+        let later = t0 + Duration::from_secs(60);
+        assert!(st.git_requests(later, false).is_empty());
+        assert_eq!(st.git_deadline(false), None);
+        assert!(st.git_deadline(true).is_some());
+        st.git_refresh_all();
+        assert_eq!(asked(&st.git_requests(later, true)), [1]);
+    }
+
+    #[test]
+    fn git_is_never_asked_without_the_feature() {
+        let mut st = with_sessions(1);
+        assert!(st.git_requests(Instant::now(), true).is_empty());
+        st.apply(HostMsg::Hello {
+            version: 4,
+            host_pid: 1,
+            features: vec![],
+        });
+        assert!(st.git_requests(Instant::now(), true).is_empty());
+        assert_eq!(st.git_deadline(true), None);
+    }
+
+    #[test]
+    fn finished_sessions_are_not_asked() {
+        let mut st = with_git(with_sessions(2));
+        st.set_preset(Preset::Columns);
+        set_state(&mut st, 1, SessionState::Exited(Some(0)));
+        set_state(&mut st, 2, SessionState::Lost);
+        assert!(st.git_requests(Instant::now(), true).is_empty());
+        assert_eq!(st.git_deadline(true), None);
+    }
+
+    #[test]
+    fn the_deadline_is_the_next_poll() {
+        let mut st = with_git(with_sessions(1));
+        assert_eq!(st.git_deadline(true), None);
+        let t0 = Instant::now();
+        st.git_requests(t0, true);
+        assert_eq!(st.git_deadline(true), Some(t0 + GIT_POLL));
+    }
+
+    #[test]
+    fn the_answer_builds_the_chip_of_the_pane_and_the_sidebar_block() {
+        let mut st = with_git(group_state(vec![
+            ginfo(1, "a", Some("p")),
+            ginfo(2, "b", Some("p")),
+        ]));
+        assert_eq!(st.view_model(Instant::now()).panes[0].git, None);
+        let status = |session, info| HostMsg::GitStatus { session, info };
+        st.apply(status(sid(1), Some(git_info(Some("develop"), 3, 1, 2))));
+        let vm = st.view_model(Instant::now());
+        let chip = GitChip {
+            label: "develop".into(),
+            changed: 3,
+            ahead: 1,
+            behind: 2,
+        };
+        assert_eq!(vm.panes[0].git.as_ref(), Some(&chip));
+        assert_eq!(vm.projects[0].branch.as_ref(), Some(&chip));
+        assert_eq!(vm.panes[1].git, None);
+
+        st.apply(status(sid(1), Some(git_info(None, 0, 0, 0))));
+        let vm = st.view_model(Instant::now());
+        assert_eq!(
+            vm.panes[0].git.as_ref().map(|g| g.label.as_str()),
+            Some("a1b2c3d")
+        );
+
+        st.apply(status(sid(1), None));
+        assert_eq!(st.view_model(Instant::now()).panes[0].git, None);
+    }
+
+    #[test]
+    fn the_sidebar_shows_the_first_top_level_tab_and_never_the_ungrouped_block() {
+        let mut st = with_git(group_state(vec![
+            ginfo(1, "a", Some("p")),
+            child(2, "sub", "p", 1),
+            ginfo(3, "loose", None),
+        ]));
+        for id in [2, 3] {
+            st.apply(HostMsg::GitStatus {
+                session: sid(id),
+                info: Some(git_info(Some("sub-branch"), 0, 0, 0)),
+            });
+        }
+        let vm = st.view_model(Instant::now());
+        assert!(vm.projects.iter().all(|p| p.branch.is_none()));
+        st.apply(HostMsg::GitStatus {
+            session: sid(1),
+            info: Some(git_info(Some("main"), 0, 0, 0)),
+        });
+        let vm = st.view_model(Instant::now());
+        let branch = |name: &str| {
+            vm.projects
+                .iter()
+                .find(|p| p.name == name)
+                .and_then(|p| p.branch.as_ref())
+                .map(|b| b.label.clone())
+        };
+        assert_eq!(branch("p").as_deref(), Some("main"));
+        assert_eq!(branch(""), None);
+    }
+
+    #[test]
+    fn a_host_without_git_clears_everything_and_stays_silent() {
+        let mut st = State::new();
+        let hello = |features: Vec<String>| HostMsg::Hello {
+            version: 4,
+            host_pid: 7,
+            features,
+        };
+        st.apply(hello(vec![FEATURE_GIT.into()]));
+        st.apply(HostMsg::Sessions(vec![ginfo(1, "a", Some("p"))]));
+        assert_eq!(asked(&st.git_requests(Instant::now(), true)), [1]);
+        st.apply(HostMsg::GitStatus {
+            session: sid(1),
+            info: Some(git_info(Some("main"), 1, 0, 0)),
+        });
+        let vm = st.view_model(Instant::now());
+        assert!(vm.panes[0].git.is_some() && vm.projects[0].branch.is_some());
+
+        st.apply(hello(vec![]));
+        let vm = st.view_model(Instant::now());
+        assert!(vm.panes[0].git.is_none() && vm.projects[0].branch.is_none());
+        assert!(st.git_requests(Instant::now(), true).is_empty());
+        // A late answer from the old host is not kept.
+        st.apply(HostMsg::GitStatus {
+            session: sid(1),
+            info: Some(git_info(Some("main"), 1, 0, 0)),
+        });
+        assert!(st.view_model(Instant::now()).panes[0].git.is_none());
+    }
+
+    #[test]
+    fn a_reconnect_to_a_host_with_git_asks_again() {
+        let mut st = with_git(with_sessions(1));
+        let t0 = Instant::now();
+        st.git_requests(t0, true);
+        st.apply(HostMsg::GitStatus {
+            session: sid(1),
+            info: Some(git_info(Some("main"), 0, 0, 0)),
+        });
+        st.set_git_enabled(true);
+        assert!(st.view_model(t0).panes[0].git.is_none());
+        assert_eq!(asked(&st.git_requests(t0, true)), [1]);
+    }
+
+    fn git_state(cwds: &[(u64, &str, &str)]) -> State {
+        let mut st = with_git(with_sessions(cwds.len() as u64));
+        for (id, root, branch) in cwds {
+            let mut info = git_info(Some(branch), 0, 0, 0);
+            info.root = (*root).into();
+            st.apply(HostMsg::GitStatus {
+                session: sid(*id),
+                info: Some(info),
+            });
+        }
+        st
+    }
+
+    #[test]
+    fn branch_answers_are_kept_per_session_and_reported_once() {
+        let mut st = with_git(with_sessions(2));
+        let answer = |remote: &str| HostMsg::GitBranches {
+            session: sid(1),
+            local: Vec::new(),
+            remote: vec![remote.into()],
+            worktrees: Vec::new(),
+        };
+        st.apply(answer("origin/a"));
+        st.apply(answer("origin/b"));
+        assert_eq!(
+            st.take_git_events(),
+            [GitEvent::Branches(sid(1)), GitEvent::Branches(sid(1))]
+        );
+        assert!(st.take_git_events().is_empty());
+        assert_eq!(st.git_branches(sid(1)).unwrap().remote, ["origin/b"]);
+        assert!(st.git_branches(sid(2)).is_none());
+        st.set_git_enabled(true);
+        assert!(st.git_branches(sid(1)).is_none());
+    }
+
+    #[test]
+    fn a_host_without_git_keeps_no_branch_answers() {
+        let mut st = with_sessions(1);
+        st.apply(HostMsg::GitBranches {
+            session: sid(1),
+            local: Vec::new(),
+            remote: Vec::new(),
+            worktrees: Vec::new(),
+        });
+        assert!(st.git_branches(sid(1)).is_none());
+        assert!(st.take_git_events().is_empty());
+    }
+
+    #[test]
+    fn git_done_is_queued_for_the_app_in_order() {
+        let mut st = with_git(with_sessions(1));
+        let err = GitError {
+            kind: menel_ipc::msg::GitErrorKind::NotFound,
+            message: "no such branch".into(),
+        };
+        st.apply(HostMsg::GitDone {
+            session: sid(1),
+            result: Ok("Switched".into()),
+        });
+        st.apply(HostMsg::GitDone {
+            session: sid(1),
+            result: Err(err.clone()),
+        });
+        assert_eq!(
+            st.take_git_events(),
+            [
+                GitEvent::Done(sid(1), Ok("Switched".into())),
+                GitEvent::Done(sid(1), Err(err)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_switcher_needs_git_info_and_the_feature() {
+        let mut st = with_git(with_sessions(2));
+        assert!(st.switcher_seed(sid(1)).is_none(), "no answer yet");
+        assert!(!st.focused_has_git());
+        st.apply(HostMsg::GitStatus {
+            session: sid(1),
+            info: Some(git_info(Some("develop"), 2, 0, 0)),
+        });
+        let seed = st.switcher_seed(sid(1)).unwrap();
+        assert_eq!(
+            (seed.root.as_str(), seed.chip.label.as_str()),
+            ("/src/api", "develop")
+        );
+        assert!(st.switcher_seed(sid(2)).is_none());
+        assert!(st.switcher_seed(sid(9)).is_none());
+        assert_eq!(st.focused, Some(sid(1)));
+        assert!(st.focused_has_git());
+        st.set_git_enabled(false);
+        assert!(st.switcher_seed(sid(1)).is_none());
+        assert!(!st.focused_has_git());
+    }
+
+    #[test]
+    fn only_working_or_waiting_agents_of_the_same_repository_count_as_busy() {
+        let mut st = git_state(&[
+            (1, "/src/api", "main"),
+            (2, "/src/api/", "main"),
+            (3, "/src/web", "main"),
+            (4, "/src/api", "main"),
+        ]);
+        st.agents
+            .insert(AgentId(1), agent(1, 1, AgentState::Working));
+        st.agents
+            .insert(AgentId(2), agent(2, 2, AgentState::WaitingForInput));
+        st.agents
+            .insert(AgentId(3), agent(3, 3, AgentState::Working));
+        st.agents.insert(AgentId(4), agent(4, 4, AgentState::Idle));
+        let busy = st.busy_agents(sid(1));
+        assert_eq!(
+            busy,
+            [
+                BusyAgent {
+                    kind: "claude".into(),
+                    session: "s1".into(),
+                    waiting: false
+                },
+                BusyAgent {
+                    kind: "claude".into(),
+                    session: "s2".into(),
+                    waiting: true
+                },
+            ]
+        );
+        assert_eq!(st.busy_agents(sid(3)).len(), 1);
+        for state in [
+            AgentState::Idle,
+            AgentState::Done,
+            AgentState::Failed,
+            AgentState::Starting,
+        ] {
+            st.agents.insert(AgentId(1), agent(1, 1, state));
+            st.agents.insert(AgentId(2), agent(2, 2, state));
+        }
+        assert!(st.busy_agents(sid(1)).is_empty());
+        assert!(st.busy_agents(sid(9)).is_empty());
+    }
+
+    #[test]
+    fn busy_agents_use_the_session_label_and_need_git_info() {
+        let mut st = with_git(group_state(vec![ginfo(1, "main", Some("api"))]));
+        st.agents
+            .insert(AgentId(1), agent(1, 1, AgentState::Working));
+        assert!(st.busy_agents(sid(1)).is_empty(), "no Git info yet");
+        st.apply(HostMsg::GitStatus {
+            session: sid(1),
+            info: Some(git_info(Some("main"), 0, 0, 0)),
+        });
+        assert_eq!(st.busy_agents(sid(1))[0].session, "api › main");
+    }
+
+    #[test]
+    fn here_for_follows_any_session_not_only_the_focused_one() {
+        let mut st = State::new();
+        let mut a = ginfo(1, "a", Some("api"));
+        a.cwd = Some("/home/u/api".into());
+        let mut b = ginfo(2, "b", Some("web"));
+        b.kind = wsl();
+        b.cwd = Some("/home/u/web".into());
+        st.apply(HostMsg::Sessions(vec![a, b]));
+        st.focused = Some(sid(1));
+        let here = st.here_for(sid(2), "bash", None, "linux").unwrap();
+        assert_eq!(here.shell, "wsl:Ubuntu");
+        assert_eq!(here.cwd.as_deref(), Some("/home/u/web"));
+        assert_eq!(here.group.as_deref(), Some("web"));
+        assert!(st.here_for(sid(9), "bash", None, "linux").is_none());
     }
 }

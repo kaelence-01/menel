@@ -12,7 +12,7 @@ use super::theme::{
     CYAN, DIM, DROP_FILL, FAILED, NEBULA, NEBULA_2, OBSIDIAN, SCRIM, SILVER, STAR, VOID, WAITING,
     WORKING, project_tint, radius, size, space, status_color, status_icon, text,
 };
-use super::vm::Dot;
+use super::vm::{Dot, GitChip};
 use crate::layout::Side;
 
 mod catalogue;
@@ -113,6 +113,81 @@ fn chip_label_style() -> Style {
         ..text::LABEL
     }
 }
+
+/// A pane's or project's Git state from its left edge `x`, `size::CHIP_H` high and centred on `cy`,
+/// with no border: `⎇` and the branch in SILVER (the branch in `text::DATA`, ellipsized past
+/// `size::GIT_LABEL_MAX_W`), then `●N` in WAITING when files changed, `↑A` and `↓B` in SILVER when
+/// non-zero. The glyph uses the UI font because the mono font has no `⎇`.
+pub(crate) fn git_chip(c: &mut Canvas<'_>, x: f32, cy: f32, chip: &GitChip) -> Rect {
+    let (parts, w) = git_parts(c, chip);
+    for p in parts {
+        c.text(x + p.dx, cy, &p.label, p.style, p.max_w);
+    }
+    let h = c.px(size::CHIP_H);
+    rect(x, cy - h / 2.0, w, h)
+}
+
+/// The width [`git_chip`] takes, to lay out a row before drawing it.
+pub(crate) fn git_chip_width(c: &mut Canvas<'_>, chip: &GitChip) -> f32 {
+    git_parts(c, chip).1
+}
+
+/// One text run of a Git chip, `dx` from its left edge.
+struct GitPart {
+    dx: f32,
+    label: String,
+    style: Style,
+    max_w: Option<f32>,
+}
+
+/// The text runs of a Git chip and its total width.
+fn git_parts(c: &mut Canvas<'_>, chip: &GitChip) -> (Vec<GitPart>, f32) {
+    let glyph = text::META.color(SILVER);
+    let data = text::DATA.color(SILVER);
+    let (tight, gap) = (c.px(space::XS), c.px(space::S));
+    let mut parts = Vec::new();
+    let mut x = 0.0;
+    x += c.width(GIT_GLYPH, glyph);
+    parts.push(GitPart {
+        dx: 0.0,
+        label: GIT_GLYPH.to_owned(),
+        style: glyph,
+        max_w: None,
+    });
+    x += tight;
+    let label_w = c.width(&chip.label, data).min(c.px(size::GIT_LABEL_MAX_W));
+    parts.push(GitPart {
+        dx: x,
+        label: chip.label.clone(),
+        style: data,
+        max_w: Some(label_w),
+    });
+    x += label_w;
+    let counters = [
+        (chip.changed, '●', WAITING),
+        (chip.ahead, '↑', SILVER),
+        (chip.behind, '↓', SILVER),
+    ];
+    for (n, mark, color) in counters {
+        if n == 0 {
+            continue;
+        }
+        let label = format!("{mark}{n}");
+        let st = data.color(color);
+        x += gap;
+        let w = c.width(&label, st);
+        parts.push(GitPart {
+            dx: x,
+            label,
+            style: st,
+            max_w: None,
+        });
+        x += w;
+    }
+    (parts, x)
+}
+
+const GIT_GLYPH: &str = "⎇";
 
 /// A button whose right edge is `right` and top is `top`, `size::CONTROL_H` high, label in
 /// `text::LABEL`. Primary: CYAN fill, VOID label. Secondary: NEBULA fill, NEBULA_2 border, STAR
@@ -408,5 +483,77 @@ pub(crate) fn direction_picker(c: &mut Canvas<'_>, pane: Rect) -> [(Side, Rect);
 }
 
 const PICKER_HINT: &str = "Arrow keys choose where the new pane goes · Esc cancels";
+
+/// `text` broken into lines no wider than `max_w` (physical px) in style `st`, at spaces, and at
+/// newlines. A word wider than `max_w` stays on its own line, where the caller ellipsizes it.
+pub(crate) fn wrap_lines(c: &mut Canvas<'_>, text: &str, st: Style, max_w: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let joined = if line.is_empty() {
+                word.to_owned()
+            } else {
+                format!("{line} {word}")
+            };
+            if line.is_empty() || c.width(&joined, st) <= max_w {
+                line = joined;
+            } else {
+                lines.push(std::mem::replace(&mut line, word.to_owned()));
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// Most lines an error block shows; the last one ends in `…` when the message is longer.
+const ERROR_MAX_LINES: usize = 4;
+
+/// The wrapped lines of an error block of width `w`, and the room they leave inside it.
+fn error_lines(c: &mut Canvas<'_>, w: f32, message: &str) -> (Vec<String>, f32) {
+    let st = text::BODY.color(FAILED);
+    let (pad, gap, mark) = (c.px(space::M), c.px(space::S), c.px(size::STATUS_MARK));
+    let room = (w - 2.0 * pad - mark - gap).max(0.0);
+    let mut lines = wrap_lines(c, message, st, room);
+    if lines.len() > ERROR_MAX_LINES {
+        lines.truncate(ERROR_MAX_LINES);
+        if let Some(last) = lines.last_mut() {
+            last.push('…');
+        }
+    }
+    (lines, room)
+}
+
+/// The height [`error_block`] takes for `message` in a block `w` wide.
+pub(crate) fn error_block_height(c: &mut Canvas<'_>, w: f32, message: &str) -> f32 {
+    let (lines, _) = error_lines(c, w, message);
+    2.0 * c.px(space::M) + lines.len() as f32 * c.px(space::XL)
+}
+
+/// An error message at `(x, y)`, `w` wide: FAILED on VOID, a FAILED border, `radius::CONTROL`, the
+/// Failed triangle and the message in `text::BODY` wrapped to the width, at most four lines. It
+/// says what failed and why; the action that follows is drawn under it by the caller. Returns the
+/// block, as tall as [`error_block_height`].
+pub(crate) fn error_block(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, message: &str) -> Rect {
+    let (lines, room) = error_lines(c, w, message);
+    let (pad, gap, mark) = (c.px(space::M), c.px(space::S), c.px(size::STATUS_MARK));
+    let line_h = c.px(space::XL);
+    let r = rect(x, y, w, error_block_height(c, w, message));
+    c.fill_bordered(r, VOID, radius::CONTROL, FAILED);
+    let first = r.y + pad + line_h / 2.0;
+    status_mark(c, r.x + pad + mark / 2.0, first, Dot::Failed);
+    for (i, line) in lines.iter().enumerate() {
+        let cy = first + i as f32 * line_h;
+        c.text(
+            r.x + pad + mark + gap,
+            cy,
+            line,
+            text::BODY.color(FAILED),
+            Some(room),
+        );
+    }
+    r
+}
 
 pub(crate) use catalogue::catalogue;

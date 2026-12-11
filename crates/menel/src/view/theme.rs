@@ -107,6 +107,8 @@ pub mod size {
     pub const SEARCH_W: f32 = 340.0;
     /// An arrow button of the split direction picker.
     pub const PICKER_BTN: f32 = 28.0;
+    /// The branch name of a Git chip; longer names are ellipsized.
+    pub const GIT_LABEL_MAX_W: f32 = 140.0;
     /// Narrower than this, the search bar is not drawn.
     pub const SEARCH_MIN_W: f32 = 120.0;
     pub const PALETTE_TOP: f32 = 120.0;

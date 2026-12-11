@@ -13,24 +13,26 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use menel_ipc::PROTOCOL_VERSION;
-use menel_ipc::codec::{read_frame, write_frame};
+use menel_ipc::codec::{Frame, read_frame, read_message, write_frame};
 use menel_ipc::msg::guest::{GuestEvent, GuestRequest};
 use menel_ipc::msg::{
     Metrics, MetricsScope, SeqCheck, SeqTracker, SessionId, SessionKind, SessionSpec, Size,
 };
 
-use crate::backend::{Backend, BackendEvent, ProcObservation, SessionHandle};
+use crate::backend::{Backend, BackendEvent, ExecRequest, ProcObservation, SessionHandle};
 
 /// How long to wait for the guest's `Hello` (a cold WSL distro can take a few seconds to boot).
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest `Input` payload per frame.
 const INPUT_CHUNK: usize = 64 * 1024;
+/// Extra time an `Exec` waits for its answer beyond the timeout the guest enforces itself.
+const EXEC_GRACE: Duration = Duration::from_secs(2);
 
 /// How the guest process is started.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +227,9 @@ struct Entry {
 #[derive(Default)]
 struct State {
     sessions: HashMap<u64, Entry>,
+    /// Waiting `Exec` calls by id. Dropping a sender fails its call at once.
+    execs: HashMap<u64, Sender<menel_proc::ExecOutput>>,
+    next_exec: u64,
     dead: bool,
 }
 
@@ -326,6 +331,26 @@ impl Guest {
             },
         );
         Ok(())
+    }
+
+    /// Reserves an exec id and the channel its `ExecDone` will arrive on.
+    fn register_exec(&self) -> io::Result<(u64, Receiver<menel_proc::ExecOutput>)> {
+        let mut st = self.shared.state.lock().unwrap();
+        if st.dead {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "guest is not running",
+            ));
+        }
+        st.next_exec += 1;
+        let id = st.next_exec;
+        let (tx, rx) = channel();
+        st.execs.insert(id, tx);
+        Ok((id, rx))
+    }
+
+    fn forget_exec(&self, id: u64) {
+        self.shared.state.lock().unwrap().execs.remove(&id);
     }
 
     fn send(&self, request: &GuestRequest) -> io::Result<()> {
@@ -430,8 +455,9 @@ fn reader(
 
 fn read_events(out: &mut ChildStdout, shared: &Shared) -> String {
     loop {
-        match read_frame::<_, GuestEvent>(out) {
-            Ok(Some(event)) => handle(event, shared),
+        match read_message::<_, GuestEvent>(out) {
+            Ok(Some(Frame::Msg(event))) => handle(event, shared),
+            Ok(Some(Frame::Unknown)) => hlog!("guest sent an event this host does not know"),
             Ok(None) => return "guest process ended (stdout closed)".into(),
             Err(e) => return format!("guest stream failed: {e}"),
         }
@@ -442,6 +468,7 @@ fn read_events(out: &mut ChildStdout, shared: &Shared) -> String {
 fn fail_all(shared: &Shared, reason: &str) -> usize {
     let mut st = shared.state.lock().unwrap();
     st.dead = true;
+    st.execs.clear();
     let mut ended = 0;
     for (id, entry) in st.sessions.drain() {
         let _ = entry.events.send(BackendEvent::Lost {
@@ -539,6 +566,23 @@ fn handle(event: GuestEvent, shared: &Shared) {
                 });
             }
         }
+        GuestEvent::ExecDone {
+            id,
+            code,
+            stdout,
+            stderr,
+            timed_out,
+        } => {
+            // The waiter may have given up already; its answer is then dropped.
+            if let Some(tx) = st.execs.remove(&id) {
+                let _ = tx.send(menel_proc::ExecOutput {
+                    code,
+                    stdout,
+                    stderr,
+                    timed_out,
+                });
+            }
+        }
         GuestEvent::Hello { .. } => {}
     }
 }
@@ -584,11 +628,40 @@ impl SessionHandle for GuestSession {
             pid => Some(pid),
         }
     }
+
+    fn exec(&self, req: &ExecRequest) -> io::Result<menel_proc::ExecOutput> {
+        let (id, rx) = self.guest.register_exec()?;
+        let sent = self.guest.send(&GuestRequest::Exec {
+            id,
+            argv: req.argv.clone(),
+            cwd: Some(req.cwd.clone()),
+            timeout_ms: u32::try_from(req.timeout.as_millis()).unwrap_or(u32::MAX),
+            max_output: u32::try_from(req.max_output).unwrap_or(u32::MAX),
+        });
+        if let Err(e) = sent {
+            self.guest.forget_exec(id);
+            return Err(e);
+        }
+        match rx.recv_timeout(req.timeout + EXEC_GRACE) {
+            Ok(out) => Ok(out),
+            Err(RecvTimeoutError::Timeout) => {
+                self.guest.forget_exec(id);
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the guest did not answer in time",
+                ))
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the guest ended before it answered",
+            )),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::wsl_guest_args;
+    use super::*;
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
@@ -625,5 +698,44 @@ mod tests {
             let e = wsl_guest_args("", bad).unwrap_err();
             assert!(e.contains("unsupported characters in guest path"), "{e}");
         }
+    }
+
+    fn registered(shared: &Shared) -> (u64, Receiver<menel_proc::ExecOutput>) {
+        let mut st = shared.state.lock().unwrap();
+        st.next_exec += 1;
+        let id = st.next_exec;
+        let (tx, rx) = channel();
+        st.execs.insert(id, tx);
+        (id, rx)
+    }
+
+    #[test]
+    fn exec_done_reaches_its_waiter_and_ignores_unknown_ids() {
+        let shared = Shared::default();
+        let (id, rx) = registered(&shared);
+        let done = |id| GuestEvent::ExecDone {
+            id,
+            code: Some(0),
+            stdout: b"out".to_vec(),
+            stderr: vec![],
+            timed_out: false,
+        };
+        handle(done(id + 100), &shared);
+        assert!(rx.try_recv().is_err());
+        handle(done(id), &shared);
+        let out = rx.try_recv().unwrap();
+        assert_eq!((out.code, out.stdout.as_slice()), (Some(0), &b"out"[..]));
+        assert!(shared.state.lock().unwrap().execs.is_empty());
+    }
+
+    #[test]
+    fn a_dead_guest_fails_waiting_execs() {
+        let shared = Shared::default();
+        let (_, rx) = registered(&shared);
+        fail_all(&shared, "gone");
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
     }
 }

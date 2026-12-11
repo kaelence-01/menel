@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use menel_client::{Client, HostLaunch, Recv, ensure_host};
-use menel_ipc::msg::{ClientMsg, HostMsg, SessionId, SessionInfo, Size};
+use menel_ipc::msg::{ClientMsg, FEATURE_GIT, HostMsg, SessionId, SessionInfo, Size};
 use menel_render::{Rect, Renderer};
 use menel_update::{Applied, Progress, Release, UpdateError};
 use winit::application::ApplicationHandler;
@@ -35,7 +35,8 @@ use crate::layout_store;
 use crate::links;
 use crate::palette::{self, Action, Outcome, Palette};
 use crate::selection::{self, ClickTracker};
-use crate::state::{Here, State};
+use crate::state::{GitEvent, Here, State};
+use crate::switcher;
 use crate::update::Updater;
 use crate::view;
 use crate::view::vm::{Hit, HitRegion, ViewConfig};
@@ -260,6 +261,8 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     state: State,
+    /// The window has keyboard focus: Git status is only polled then.
+    focused: bool,
     client: Option<Client>,
     retry_tx: Option<Sender<()>>,
     /// The host connection dropped while an update was installing; the reconnect request is
@@ -327,6 +330,7 @@ impl App {
             window: None,
             renderer: None,
             state,
+            focused: true,
             client: None,
             retry_tx: None,
             retry_pending: false,
@@ -422,6 +426,15 @@ impl App {
         self.send(msgs);
     }
 
+    /// Sends the Git status requests that are due; the state sends none without the host's
+    /// `"git"` feature.
+    fn poll_git(&mut self) {
+        if self.client.is_some() {
+            let due = self.state.git_requests(Instant::now(), self.focused);
+            self.send(due);
+        }
+    }
+
     /// After anything that can change focus, layout or the session list: attach/detach, resize,
     /// release renderer caches, redraw.
     fn after_change(&mut self, mut msgs: Vec<ClientMsg>) {
@@ -429,6 +442,7 @@ impl App {
         msgs.extend(self.state.sync_attachments());
         self.send(msgs);
         self.relayout();
+        self.poll_git();
         if let Some(r) = self.renderer.as_mut() {
             for id in self.state.take_forgotten() {
                 r.forget_grid(id);
@@ -480,6 +494,9 @@ impl App {
         for (id, text) in self.state.take_clipboard() {
             let from = self.state.sessions.get(&id).map(|s| s.info.name.clone());
             self.copy_text(text, Some(from.unwrap_or_default()));
+        }
+        for event in self.state.take_git_events() {
+            self.git_event(event);
         }
         self.sample_overhead();
         self.after_change(out);
@@ -917,6 +934,7 @@ impl App {
                 &self.config.profiles,
                 std::env::consts::OS,
                 here,
+                self.state.focused_has_git(),
             );
             self.palette = Some(Palette::new(entries));
             self.cancel_held();
@@ -930,6 +948,7 @@ impl App {
         match outcome {
             Outcome::Stay => {}
             Outcome::Close => self.palette = None,
+            Outcome::Request(action) => self.run_action(action),
             Outcome::Run(action) => {
                 self.palette = None;
                 self.run_action(action);
@@ -966,6 +985,96 @@ impl App {
             Action::Paste { text } => {
                 let modes = self.state.focused_modes().unwrap_or_default();
                 self.send_input(input::encode_paste(&text, modes));
+            }
+            Action::OpenSwitcher => {
+                if let Some(id) = self.state.focused {
+                    self.open_switcher(id);
+                }
+            }
+            Action::GitSwitch {
+                session,
+                branch,
+                forced,
+            } => self.git_switch(session, branch, forced),
+            Action::GitWorktree { session, branch } => {
+                self.send(vec![ClientMsg::GitWorktree { session, branch }]);
+            }
+            Action::OpenWorktreeTab { session, path } => self.open_worktree_tab(session, path),
+            Action::Notify(text) => self.banner(text),
+        }
+    }
+
+    // ----- branch switcher -------------------------------------------------------------------
+
+    /// Opens the switcher of `session` at once, loading until the host answers `GitBranches`.
+    fn open_switcher(&mut self, session: SessionId) {
+        let Some(seed) = self.state.switcher_seed(session) else {
+            return;
+        };
+        self.state.close_search();
+        self.send(vec![ClientMsg::GitBranches { session }]);
+        self.palette = Some(Palette::switcher(seed));
+        self.cancel_held();
+        self.last_motion = None;
+        self.update_hover();
+        self.redraw();
+    }
+
+    /// Sends the switch, unless an agent works in the folder and the user has not confirmed it.
+    fn git_switch(&mut self, session: SessionId, branch: String, forced: bool) {
+        let busy = if forced {
+            Vec::new()
+        } else {
+            self.state.busy_agents(session)
+        };
+        if busy.is_empty() {
+            self.send(vec![ClientMsg::GitSwitch { session, branch }]);
+        } else if let Some(p) = self.palette.as_mut() {
+            p.confirm_switch(switcher::busy_message(&busy));
+        }
+    }
+
+    /// New tab of `session`'s project and shell, in the worktree folder `path`.
+    fn open_worktree_tab(&mut self, session: SessionId, path: String) {
+        let env_shell = std::env::var("SHELL").ok();
+        let here = self.state.here_for(
+            session,
+            &self.default_shell(),
+            env_shell.as_deref(),
+            std::env::consts::OS,
+        );
+        match here {
+            Some(here) => self.spawn_here(Here {
+                cwd: Some(path),
+                ..here
+            }),
+            None => self.banner("The session of that branch is gone".into()),
+        }
+    }
+
+    /// Gives a Git answer to the switcher that waits for it; with none, a banner shows it.
+    fn git_event(&mut self, event: GitEvent) {
+        match event {
+            GitEvent::Branches(session) => {
+                if let (Some(p), Some(b)) =
+                    (self.palette.as_mut(), self.state.git_branches(session))
+                {
+                    p.set_branches(session, b.clone());
+                }
+            }
+            GitEvent::Done(session, result) => {
+                let outcome = self
+                    .palette
+                    .as_mut()
+                    .and_then(|p| p.git_done(session, &result));
+                match (outcome, result) {
+                    (Some(outcome), _) => self.palette_outcome(outcome),
+                    (None, Ok(text)) => self.banner(text),
+                    (None, Err(e)) if e.message.is_empty() => {
+                        self.banner("Git could not do that".into());
+                    }
+                    (None, Err(e)) => self.banner(e.message),
+                }
             }
         }
     }
@@ -1089,6 +1198,7 @@ impl App {
             .map(|h| h.hit.clone());
         let outcome = match (hit, self.palette.as_mut()) {
             (Some(Hit::PaletteItem(i)), Some(p)) => p.click(i),
+            (Some(Hit::PaletteAction(i)), Some(p)) => p.click_action(i),
             (Some(Hit::PaletteDismiss), _) => Outcome::Close,
             _ => return,
         };
@@ -1199,7 +1309,8 @@ impl App {
                 }
             }
             // Handled by `palette_click` before a click gets here.
-            Hit::PaletteItem(_) | Hit::PaletteDismiss => {}
+            Hit::PaletteItem(_) | Hit::PaletteAction(_) | Hit::PaletteDismiss => {}
+            Hit::GitChip(session) => self.open_switcher(session),
             Hit::UpdateOpen | Hit::UpdateConfirm | Hit::UpdateLater | Hit::UpdateNotes => {
                 self.update_hit(hit);
             }
@@ -2045,6 +2156,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.state.host = crate::view::vm::HostStatus::Connected;
                 // The host also pushes its state after `Hello`; this makes the first list certain.
                 let _ = client.send(ClientMsg::List);
+                self.state
+                    .set_git_enabled(client.features().iter().any(|f| f == FEATURE_GIT));
                 self.client = Some(client);
                 self.after_change(Vec::new());
             }
@@ -2071,6 +2184,9 @@ impl ApplicationHandler<UserEvent> for App {
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         self.run_deadlines();
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            self.poll_git();
+        }
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.redraw();
         }
     }
@@ -2086,7 +2202,8 @@ impl ApplicationHandler<UserEvent> for App {
             let tick = now + Duration::from_secs(1);
             self.state.flash_deadline(now).map_or(tick, |d| d.min(tick))
         });
-        let wake = [tick, self.resize_deadline, self.layouts_save_due]
+        let git = self.state.git_deadline(self.focused);
+        let wake = [tick, git, self.resize_deadline, self.layouts_save_due]
             .into_iter()
             .flatten()
             .min();
@@ -2171,7 +2288,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Focused(focused) => {
-                if !focused {
+                self.focused = focused;
+                if focused {
+                    self.state.git_refresh_all();
+                    self.poll_git();
+                } else {
                     self.clear_hover();
                 }
                 if self

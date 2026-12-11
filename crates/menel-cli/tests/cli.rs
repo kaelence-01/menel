@@ -203,6 +203,7 @@ fn unknown_session_is_an_error() {
         vec!["forget", "99"],
         vec!["rename", "99", "x"],
         vec!["dump", "99"],
+        vec!["git", "99"],
     ] {
         let o = host.cli(&args);
         assert_eq!(o.code, 1, "{args:?}: {}", o.err);
@@ -330,6 +331,9 @@ fn usage_errors_exit_2() {
         vec!["kill"],
         vec!["rename", "1"],
         vec!["rename", "x", "y"],
+        vec!["git"],
+        vec!["git", "x"],
+        vec!["git", "1", "--nope"],
         vec!["ack", "zz"],
         vec!["setup"],
         vec!["setup", "path"],
@@ -362,6 +366,7 @@ fn help_and_version() {
         "kill",
         "forget",
         "rename",
+        "git",
         "shutdown",
         "agents",
         "attention",

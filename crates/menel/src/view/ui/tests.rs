@@ -414,3 +414,113 @@ fn direction_picker_splits_the_hint_in_a_narrow_pane() {
     assert!(texts.contains(&"Esc cancels"));
     assert!(!texts.contains(&PICKER_HINT));
 }
+
+fn chip(label: &str, changed: u32, ahead: u32, behind: u32) -> GitChip {
+    GitChip {
+        label: label.into(),
+        changed,
+        ahead,
+        behind,
+    }
+}
+
+#[test]
+fn git_chip_shows_the_branch_and_only_the_counters_that_are_not_zero() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = git_chip(&mut c, 10.0, 50.0, &chip("develop", 3, 1, 0));
+    let texts: Vec<_> = c.frame.texts.iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(texts, ["⎇", "develop", "●3", "↑1"]);
+    let color = |s: &str| c.frame.texts.iter().find(|t| t.text == s).unwrap().color;
+    assert_eq!(color("●3"), WAITING);
+    assert_eq!(
+        (color("⎇"), color("develop"), color("↑1")),
+        (SILVER, SILVER, SILVER)
+    );
+    assert_eq!((r.x, r.h), (10.0, size::CHIP_H));
+
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    git_chip(&mut c, 0.0, 50.0, &chip("main", 0, 0, 0));
+    assert_eq!(c.frame.texts.len(), 2);
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    git_chip(&mut c, 0.0, 50.0, &chip("main", 0, 0, 2));
+    assert_eq!(c.frame.texts.last().unwrap().text, "↓2");
+}
+
+#[test]
+fn git_chip_width_matches_the_drawn_chip_and_the_label_is_capped() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    for g in [chip("a", 0, 0, 0), chip("develop", 12, 3, 4)] {
+        let w = git_chip_width(&mut c, &g);
+        assert_eq!(git_chip(&mut c, 0.0, 0.0, &g).w, w);
+    }
+    let long = chip(
+        "feature/a-very-long-branch-name-that-keeps-going-and-going",
+        0,
+        0,
+        0,
+    );
+    let w = git_chip_width(&mut c, &long);
+    let glyph = c.width("⎇", text::META);
+    assert!(w <= glyph + space::XS + size::GIT_LABEL_MAX_W + 0.01, "{w}");
+    git_chip(&mut c, 0.0, 0.0, &long);
+    let drawn = c
+        .frame
+        .texts
+        .iter()
+        .find(|t| t.text.contains('…'))
+        .is_some();
+    assert!(drawn);
+}
+
+#[test]
+fn wrap_lines_breaks_at_spaces_and_newlines_and_keeps_long_words_whole() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let st = text::BODY;
+    let one = c.width("aaa bbb", st);
+    assert_eq!(wrap_lines(&mut c, "aaa bbb", st, one), ["aaa bbb"]);
+    assert_eq!(wrap_lines(&mut c, "aaa bbb", st, one - 1.0), ["aaa", "bbb"]);
+    assert_eq!(wrap_lines(&mut c, "a\nb", st, 1000.0), ["a", "b"]);
+    assert_eq!(
+        wrap_lines(&mut c, "x unbreakable", st, 20.0),
+        ["x", "unbreakable"]
+    );
+    assert!(wrap_lines(&mut c, "", st, 100.0).is_empty());
+}
+
+#[test]
+fn error_block_is_failed_on_void_and_as_tall_as_it_says() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let message = "3 uncommitted changes in this folder. MENEL does not stash them.";
+    let r = error_block(&mut c, 10.0, 20.0, 400.0, message);
+    assert_eq!((r.x, r.y, r.w), (10.0, 20.0, 400.0));
+    assert_eq!(r.h, error_block_height(&mut c, 400.0, message));
+    let fill = &c.frame.rects[0];
+    assert_eq!(fill.color, VOID);
+    assert_eq!(fill.border.map(|b| b.color), Some(FAILED));
+    assert_eq!(c.frame.icons.len(), 1);
+    assert_eq!(c.frame.icons[0].icon, theme::status_icon(Dot::Failed));
+    assert!(c.frame.texts.iter().all(|t| t.color == FAILED));
+}
+
+#[test]
+fn error_block_wraps_when_narrow_and_stops_at_four_lines() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let message = "word ".repeat(60);
+    let wide = error_block_height(&mut c, 2000.0, &message);
+    let narrow = error_block_height(&mut c, 200.0, &message);
+    assert!(narrow > wide);
+    assert_eq!(
+        narrow,
+        2.0 * space::M + 4.0 * space::XL,
+        "at most four lines"
+    );
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    error_block(&mut c, 0.0, 0.0, 200.0, &message);
+    assert_eq!(c.frame.texts.len(), 4);
+    assert!(c.frame.texts.last().unwrap().text.ends_with('…'));
+}

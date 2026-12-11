@@ -10,6 +10,7 @@ mod panes;
 mod right;
 mod search;
 mod sidebar;
+mod switcher;
 mod tabbar;
 pub mod theme;
 mod ui;

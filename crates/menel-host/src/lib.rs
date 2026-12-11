@@ -22,6 +22,7 @@ macro_rules! hlog {
 
 pub mod agents;
 pub mod backend;
+mod git;
 pub mod guest;
 pub mod hostlog;
 pub mod local;

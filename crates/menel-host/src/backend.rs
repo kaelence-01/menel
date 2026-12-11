@@ -7,6 +7,8 @@
 //! - [`GuestBackend`](crate::guest) — WSL2 sessions through `menel-guest` speaking the guest
 //!   protocol over the stdio of `wsl.exe` (ADR-0002).
 //!
+//! A session handle can also run `git` next to its session ([`SessionHandle::exec`]).
+//!
 //! The host core (registry, buffers, engines, IPC) only sees this trait, so both backends are
 //! interchangeable and the core stays OS-agnostic.
 //!
@@ -14,6 +16,7 @@
 
 use std::io;
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 use menel_ipc::msg::{Metrics, SessionId, SessionSpec, Size};
 
@@ -82,6 +85,18 @@ pub enum BackendEvent {
     },
 }
 
+/// One `git` run in a session's own environment (ADR-0014 §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecRequest {
+    /// Starts with `git`; nothing else is run.
+    pub argv: Vec<String>,
+    /// Folder as the session sees it (a WSL path for a WSL session).
+    pub cwd: String,
+    pub timeout: Duration,
+    /// Cap in bytes per output stream.
+    pub max_output: usize,
+}
+
 /// A running session owned by a backend.
 pub trait SessionHandle: Send + Sync {
     /// Writes input bytes to the session.
@@ -92,6 +107,9 @@ pub trait SessionHandle: Send + Sync {
     fn kill(&self) -> io::Result<()>;
     /// Process id of the session leader, when known (a Linux pid for guest sessions).
     fn pid(&self) -> Option<u32>;
+    /// Runs `req` where the session runs, never through its PTY. Blocks until the process ends
+    /// or the timeout passes, so only worker threads may call it.
+    fn exec(&self, req: &ExecRequest) -> io::Result<menel_proc::ExecOutput>;
 }
 
 /// A way to run sessions.
