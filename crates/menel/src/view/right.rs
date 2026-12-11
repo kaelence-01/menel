@@ -244,7 +244,7 @@ mod tests {
 
     use super::*;
     use crate::view::theme::{DONE, WAITING, WORKING};
-    use crate::view::vm::{HostStatus, LayoutMode};
+    use crate::view::vm::HostStatus;
 
     fn measure(t: &str, s: f32, _: FontRole, _: FontWeight, _: f32) -> f32 {
         t.chars().count() as f32 * s * 0.6
@@ -274,8 +274,10 @@ mod tests {
         ViewModel {
             title: "MENEL".into(),
             host: HostStatus::Connected,
-            layout: LayoutMode::Focus,
+            layout: None,
+            tab_bar: None,
             sessions: Vec::new(),
+            projects: Vec::new(),
             panes: Vec::new(),
             attention: vec![
                 item(10, AttentionKind::WaitingForInput),
@@ -291,6 +293,9 @@ mod tests {
             palette: None,
             search: None,
             update: Default::default(),
+            drop_preview: None,
+            tab_insert: None,
+            picker: None,
         }
     }
 

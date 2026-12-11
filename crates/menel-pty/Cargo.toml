@@ -16,4 +16,4 @@ windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security"
 
 # rustix: safe bindings for the PTY, termios and process-group syscalls of the Unix backend.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "pty", "process", "termios", "fs", "stdio"] }
+rustix = { version = "1", default-features = false, features = ["std", "pty", "process", "termios", "fs", "stdio", "event"] }

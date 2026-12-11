@@ -211,6 +211,38 @@ fn lockup_has_symbol_and_wordmark() {
 }
 
 #[test]
+fn monogram_tints_with_the_project_colour_and_is_neutral_without() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = monogram(
+        &mut c,
+        10.0,
+        30.0,
+        size::SYMBOL,
+        "AF",
+        Some(theme::PROJECT_LIME),
+    );
+    assert_eq!((r.w, r.h), (size::SYMBOL, size::SYMBOL));
+    assert_eq!(c.frame.rects[0].color, project_tint(theme::PROJECT_LIME));
+    assert_eq!(c.frame.texts[0].text, "AF");
+    assert_eq!(c.frame.texts[0].color, theme::PROJECT_LIME);
+
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    monogram(&mut c, 10.0, 30.0, size::BADGE, "SE", None);
+    assert_eq!(c.frame.rects[0].color, NEBULA_2);
+    assert_eq!(c.frame.texts[0].color, STAR);
+}
+
+#[test]
+fn icon_button_is_a_square_ending_at_right() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = icon_button(&mut c, 100.0, 30.0, "+");
+    assert_eq!((r.x + r.w, r.w, r.h), (100.0, size::SYMBOL, size::SYMBOL));
+    assert_eq!(c.frame.texts[0].text, "+");
+}
+
+#[test]
 fn components_scale_with_the_canvas() {
     let mut m = measure;
     let mut c = Canvas::new(2.0, VOID, &mut m);
@@ -242,7 +274,253 @@ fn catalogue_shows_every_status_and_role() {
             "{dot:?}"
         );
     }
-    for label in ["Working", "Waiting", "Failed", "Ended", "MENEL", "STATUS"] {
+    for label in [
+        "Working", "Waiting", "Failed", "Ended", "MENEL", "STATUS", "AF",
+    ] {
         assert!(c.frame.texts.iter().any(|t| t.text == label), "{label}");
     }
+}
+
+#[test]
+fn tab_marks_focus_with_a_cyan_underline_and_star_text() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = tab(&mut c, 10.0, 50.0, "main", Dot::Working, 0, false, true);
+    assert_eq!(r.h, size::TAB_BAR_H);
+    let ring = c.frame.rects.iter().find(|p| p.color == CYAN).unwrap();
+    assert_eq!(ring.rect.h, size::FOCUS_RING);
+    assert_eq!((ring.rect.x, ring.rect.w), (r.x, r.w));
+    assert_eq!(c.frame.texts[0].color, STAR);
+    assert_eq!(c.frame.icons[0].color, theme::status_color(Dot::Working));
+}
+
+#[test]
+fn unfocused_tab_is_silver_without_an_underline() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    tab(&mut c, 0.0, 20.0, "main", Dot::Done, 0, false, false);
+    assert!(c.frame.rects.is_empty());
+    assert_eq!(c.frame.texts[0].color, SILVER);
+}
+
+#[test]
+fn sub_agent_tab_has_an_arrow_and_hidden_tab_is_dim_with_its_shape() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    tab(&mut c, 0.0, 20.0, "sub", Dot::Failed, 1, true, false);
+    assert_eq!(c.frame.texts[0].text, "↳ sub");
+    assert_eq!(c.frame.texts[0].color, DIM);
+    assert_eq!(c.frame.icons[0].icon, theme::status_icon(Dot::Failed));
+    assert_eq!(c.frame.icons[0].color, DIM);
+}
+
+#[test]
+fn tab_width_matches_the_drawn_tab_and_is_capped() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = tab(&mut c, 0.0, 20.0, "main", Dot::Idle, 0, false, false);
+    assert_eq!(r.w, tab_width(&mut c, "main", 0));
+    let long = "x".repeat(200);
+    assert_eq!(tab_width(&mut c, &long, 0), size::TAB_MAX_W);
+}
+
+#[test]
+fn segmented_returns_ordered_buttons_ending_at_right_with_one_selected() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let rs = segmented(&mut c, 400.0, 20.0, &["Focus", "Grid", "Columns"], Some(1));
+    assert_eq!(rs.len(), 3);
+    assert!(rs[0].x < rs[1].x && rs[1].x < rs[2].x);
+    assert_eq!(rs[2].x + rs[2].w, 400.0);
+    assert!(rs.iter().all(|r| r.h == size::SEGMENT_H));
+    let cyan = c
+        .frame
+        .rects
+        .iter()
+        .filter(|p| p.border.map(|b| b.color) == Some(CYAN))
+        .count();
+    assert_eq!(cyan, 1);
+    assert!(segmented(&mut c, 10.0, 5.0, &[], None).is_empty());
+}
+
+#[test]
+fn drop_preview_is_a_cyan_tint_with_a_cyan_ring() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = rect(10.0, 20.0, 200.0, 100.0);
+    c.set_popup(true);
+    drop_preview(&mut c, r);
+    assert_eq!(c.frame.popup.rects.len(), 1);
+    let fill = &c.frame.popup.rects[0];
+    assert_eq!((fill.rect, fill.color), (r, theme::DROP_FILL));
+    assert_eq!(fill.color.r, CYAN.r);
+    assert!(fill.color.a > 0 && fill.color.a < 128);
+    let ring = &c.frame.overlay[0];
+    assert_eq!(ring.rect, r);
+    let border = ring.border.unwrap();
+    assert_eq!((border.color, border.width), (CYAN, size::FOCUS_RING));
+}
+
+#[test]
+fn direction_picker_lays_a_pad_of_four_arrows_around_an_empty_centre() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let pane = rect(0.0, 0.0, 400.0, 240.0);
+    c.set_popup(true);
+    let arrows = direction_picker(&mut c, pane);
+    let at = |side| arrows.iter().find(|(s, _)| *s == side).unwrap().1;
+    let (up, left, right, down) = (
+        at(Side::Up),
+        at(Side::Left),
+        at(Side::Right),
+        at(Side::Down),
+    );
+    for r in [up, left, right, down] {
+        assert_eq!((r.w, r.h), (size::PICKER_BTN, size::PICKER_BTN));
+    }
+    assert_eq!(up.x, down.x);
+    assert_eq!(left.y, right.y);
+    assert!(left.x < up.x && up.x < right.x && up.y < left.y && left.y < down.y);
+    // The centre cell is empty: Left and Right are two buttons apart.
+    assert!(right.x - left.x > 2.0 * size::PICKER_BTN);
+    assert_eq!(c.frame.popup.rects[0].color, theme::SCRIM);
+    let glyphs: Vec<&str> = c
+        .frame
+        .popup
+        .texts
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect();
+    for g in ["↑", "←", "→", "↓"] {
+        assert!(glyphs.contains(&g), "{g}");
+    }
+    assert!(glyphs.contains(&PICKER_HINT));
+}
+
+#[test]
+fn direction_picker_splits_the_hint_in_a_narrow_pane() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    c.set_popup(true);
+    direction_picker(&mut c, rect(0.0, 0.0, 200.0, 240.0));
+    let texts: Vec<&str> = c
+        .frame
+        .popup
+        .texts
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect();
+    assert!(texts.iter().any(|t| t.starts_with("Arrow keys")));
+    assert!(texts.contains(&"Esc cancels"));
+    assert!(!texts.contains(&PICKER_HINT));
+}
+
+fn chip(label: &str, changed: u32, ahead: u32, behind: u32) -> GitChip {
+    GitChip {
+        label: label.into(),
+        changed,
+        ahead,
+        behind,
+    }
+}
+
+#[test]
+fn git_chip_shows_the_branch_and_only_the_counters_that_are_not_zero() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = git_chip(&mut c, 10.0, 50.0, &chip("develop", 3, 1, 0));
+    let texts: Vec<_> = c.frame.texts.iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(texts, ["⎇", "develop", "●3", "↑1"]);
+    let color = |s: &str| c.frame.texts.iter().find(|t| t.text == s).unwrap().color;
+    assert_eq!(color("●3"), WAITING);
+    assert_eq!(
+        (color("⎇"), color("develop"), color("↑1")),
+        (SILVER, SILVER, SILVER)
+    );
+    assert_eq!((r.x, r.h), (10.0, size::CHIP_H));
+
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    git_chip(&mut c, 0.0, 50.0, &chip("main", 0, 0, 0));
+    assert_eq!(c.frame.texts.len(), 2);
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    git_chip(&mut c, 0.0, 50.0, &chip("main", 0, 0, 2));
+    assert_eq!(c.frame.texts.last().unwrap().text, "↓2");
+}
+
+#[test]
+fn git_chip_width_matches_the_drawn_chip_and_the_label_is_capped() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    for g in [chip("a", 0, 0, 0), chip("develop", 12, 3, 4)] {
+        let w = git_chip_width(&mut c, &g);
+        assert_eq!(git_chip(&mut c, 0.0, 0.0, &g).w, w);
+    }
+    let long = chip(
+        "feature/a-very-long-branch-name-that-keeps-going-and-going",
+        0,
+        0,
+        0,
+    );
+    let w = git_chip_width(&mut c, &long);
+    let glyph = c.width("⎇", text::META);
+    assert!(w <= glyph + space::XS + size::GIT_LABEL_MAX_W + 0.01, "{w}");
+    git_chip(&mut c, 0.0, 0.0, &long);
+    let drawn = c
+        .frame
+        .texts
+        .iter()
+        .find(|t| t.text.contains('…'))
+        .is_some();
+    assert!(drawn);
+}
+
+#[test]
+fn wrap_lines_breaks_at_spaces_and_newlines_and_keeps_long_words_whole() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let st = text::BODY;
+    let one = c.width("aaa bbb", st);
+    assert_eq!(wrap_lines(&mut c, "aaa bbb", st, one), ["aaa bbb"]);
+    assert_eq!(wrap_lines(&mut c, "aaa bbb", st, one - 1.0), ["aaa", "bbb"]);
+    assert_eq!(wrap_lines(&mut c, "a\nb", st, 1000.0), ["a", "b"]);
+    assert_eq!(
+        wrap_lines(&mut c, "x unbreakable", st, 20.0),
+        ["x", "unbreakable"]
+    );
+    assert!(wrap_lines(&mut c, "", st, 100.0).is_empty());
+}
+
+#[test]
+fn error_block_is_failed_on_void_and_as_tall_as_it_says() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let message = "3 uncommitted changes in this folder. MENEL does not stash them.";
+    let r = error_block(&mut c, 10.0, 20.0, 400.0, message);
+    assert_eq!((r.x, r.y, r.w), (10.0, 20.0, 400.0));
+    assert_eq!(r.h, error_block_height(&mut c, 400.0, message));
+    let fill = &c.frame.rects[0];
+    assert_eq!(fill.color, VOID);
+    assert_eq!(fill.border.map(|b| b.color), Some(FAILED));
+    assert_eq!(c.frame.icons.len(), 1);
+    assert_eq!(c.frame.icons[0].icon, theme::status_icon(Dot::Failed));
+    assert!(c.frame.texts.iter().all(|t| t.color == FAILED));
+}
+
+#[test]
+fn error_block_wraps_when_narrow_and_stops_at_four_lines() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let message = "word ".repeat(60);
+    let wide = error_block_height(&mut c, 2000.0, &message);
+    let narrow = error_block_height(&mut c, 200.0, &message);
+    assert!(narrow > wide);
+    assert_eq!(
+        narrow,
+        2.0 * space::M + 4.0 * space::XL,
+        "at most four lines"
+    );
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    error_block(&mut c, 0.0, 0.0, 200.0, &message);
+    assert_eq!(c.frame.texts.len(), 4);
+    assert!(c.frame.texts.last().unwrap().text.ends_with('…'));
 }

@@ -5,8 +5,8 @@
 //! and compare them with the sessions a host reports ([`plan`]). No I/O besides reading the file
 //! in [`Workspace::load`]; the CLI drives the host.
 //!
-//! In the host a workspace session is named `<workspace>/<session>`, so UIs can group them
-//! without any protocol change.
+//! Declared sessions keep their plain name and join the project named after the workspace through
+//! `SessionSpec::group` (ADR-0012).
 //!
 //! OS-specific code: NOT allowed (ADR-006); the operating system is passed in as a string
 //! (`std::env::consts::OS`), which keeps every function pure and testable.
@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use menel_ipc::msg::{SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size};
+use menel_ipc::msg::{
+    ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+};
 use serde::Deserialize;
 
 /// File name looked up by [`Workspace::find`] in a directory.
@@ -89,6 +91,7 @@ struct RawFile {
 struct RawWorkspace {
     name: String,
     root: Option<String>,
+    color: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,17 +138,17 @@ pub struct Workspace {
     pub root: PathBuf,
     /// `defaults.shell`, if declared.
     pub default_shell: Option<String>,
+    /// `workspace.color`, copied into every declared session.
+    pub color: Option<ProjectColor>,
     sessions: Vec<SessionDef>,
 }
 
 /// A declared session resolved to what the host needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredSession {
-    /// Name inside the workspace (without prefix).
+    /// Name inside the workspace; also `spec.name`.
     pub name: String,
-    /// Name in the host: `<workspace>/<name>`.
-    pub full_name: String,
-    /// Spawn request; `spec.name` is [`DeclaredSession::full_name`].
+    /// Spawn request with `group` set to the workspace name and `declared` set.
     pub spec: SessionSpec,
 }
 
@@ -161,8 +164,8 @@ pub enum Action {
 /// One row of the plan computed by [`plan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanItem {
-    /// Name in the host (`<workspace>/<name>`).
-    pub full_name: String,
+    /// Session name inside the workspace.
+    pub name: String,
     /// What to do.
     pub action: Action,
 }
@@ -239,6 +242,16 @@ impl Workspace {
             None | Some("" | ".") => dir.to_path_buf(),
             Some(r) => dir.join(r),
         };
+        let color = match raw.workspace.color.as_deref() {
+            None => None,
+            Some(c) => Some(ProjectColor::from_name(c).ok_or_else(|| {
+                let all: Vec<&str> = ProjectColor::ALL.iter().map(|c| c.name()).collect();
+                invalid(format!(
+                    "workspace.color `{c}` must be one of {}",
+                    all.join(", ")
+                ))
+            })?),
+        };
         let mut default_shell = None;
         if let Some(d) = raw.defaults {
             m5("defaults.worktree".into(), d.worktree.is_some());
@@ -288,6 +301,7 @@ impl Workspace {
                 name,
                 root,
                 default_shell,
+                color,
                 sessions,
             },
             warnings,
@@ -296,7 +310,8 @@ impl Workspace {
 
     /// Resolves the declared sessions for operating system `os` (`std::env::consts::OS`).
     /// `default_shell` applies to sessions without `shell` when `defaults.shell` is absent too
-    /// (see [`default_shell_for`]). Size is 120x32 and `spec.name` is `<workspace>/<session>`.
+    /// (see [`default_shell_for`]). Size is 120x32; each spec carries the workspace as `group`,
+    /// `declared` and the workspace colour.
     pub fn sessions(&self, os: &str, default_shell: &str) -> Vec<DeclaredSession> {
         self.sessions
             .iter()
@@ -311,19 +326,21 @@ impl Workspace {
                     program = p.clone();
                     args = a.to_vec();
                 }
-                let full_name = format!("{}/{}", self.name, s.name);
                 let cwd = resolve_cwd(&self.root, s.cwd.as_deref(), &kind);
                 DeclaredSession {
                     name: s.name.clone(),
-                    full_name: full_name.clone(),
                     spec: SessionSpec {
-                        name: full_name,
+                        name: s.name.clone(),
                         kind,
                         program,
                         args,
                         cwd,
                         env: s.env.clone(),
                         size: SIZE,
+                        group: Some(self.name.clone()),
+                        parent: None,
+                        declared: true,
+                        color: self.color,
                     },
                 }
             })
@@ -436,8 +453,8 @@ pub fn resolve_cwd(root: &Path, cwd: Option<&str>, kind: &SessionKind) -> Option
 }
 
 /// Compares declared sessions with the host's sessions. A declared session is `Running` when a
-/// session with the same name is `Booting` or `Running` (the lowest id wins); otherwise,
-/// including when only finished sessions of that name exist, it must be spawned.
+/// declared session of the same group and name is `Booting` or `Running` (the lowest id wins);
+/// otherwise, including when only finished sessions of that name exist, it must be spawned.
 pub fn plan(declared: &[DeclaredSession], existing: &[SessionInfo]) -> Vec<PlanItem> {
     declared
         .iter()
@@ -445,13 +462,15 @@ pub fn plan(declared: &[DeclaredSession], existing: &[SessionInfo]) -> Vec<PlanI
             let live = existing
                 .iter()
                 .filter(|s| {
-                    s.name == d.full_name
+                    s.declared
+                        && s.group == d.spec.group
+                        && s.name == d.name
                         && matches!(s.state, SessionState::Booting | SessionState::Running)
                 })
                 .map(|s| s.id)
                 .min();
             PlanItem {
-                full_name: d.full_name.clone(),
+                name: d.name.clone(),
                 action: match live {
                     Some(id) => Action::Running(id),
                     None => Action::Spawn(d.spec.clone()),
@@ -459,6 +478,16 @@ pub fn plan(declared: &[DeclaredSession], existing: &[SessionInfo]) -> Vec<PlanI
             }
         })
         .collect()
+}
+
+/// Sessions of the project named `workspace`, ordered by id.
+pub fn of_workspace<'a>(workspace: &str, all: &'a [SessionInfo]) -> Vec<&'a SessionInfo> {
+    let mut v: Vec<&SessionInfo> = all
+        .iter()
+        .filter(|s| s.group.as_deref() == Some(workspace))
+        .collect();
+    v.sort_by_key(|s| s.id);
+    v
 }
 
 #[cfg(test)]

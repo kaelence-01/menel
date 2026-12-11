@@ -42,6 +42,10 @@ fn spec(env: Vec<(String, String)>) -> SessionSpec {
         cwd: None,
         env,
         size: Size { cols: 80, rows: 24 },
+        group: None,
+        parent: None,
+        declared: false,
+        color: None,
     }
 }
 

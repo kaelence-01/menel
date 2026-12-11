@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use menel_client::{Client, HostLaunch, Recv, ensure_host};
-use menel_ipc::msg::{ClientMsg, HostMsg, SessionId, SessionInfo, Size};
+use menel_ipc::msg::{ClientMsg, FEATURE_GIT, HostMsg, SessionId, SessionInfo, Size};
 use menel_render::{Rect, Renderer};
 use menel_update::{Applied, Progress, Release, UpdateError};
 use winit::application::ApplicationHandler;
@@ -30,10 +30,13 @@ use winit::window::{CursorIcon, Window, WindowId};
 use crate::config::{self, Config, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::input::{self, Key, Mods, MouseBtn, MouseEvent};
 use crate::keys::{self, KillConfirm, Shortcut};
+use crate::layout::{self, Axis, DropZone, Node, Side};
+use crate::layout_store;
 use crate::links;
 use crate::palette::{self, Action, Outcome, Palette};
 use crate::selection::{self, ClickTracker};
-use crate::state::State;
+use crate::state::{GitEvent, Here, State};
+use crate::switcher;
 use crate::update::Updater;
 use crate::view;
 use crate::view::vm::{Hit, HitRegion, ViewConfig};
@@ -197,16 +200,45 @@ fn connect(host: &str, proxy: &EventLoopProxy<UserEvent>) -> Result<Client, Stri
 }
 
 /// What the pressed mouse button is doing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Held {
     /// A drag selection with the left button.
     Select,
     /// The button was reported to a program; the release goes to the same session.
     Report(SessionId, MouseBtn),
+    /// A divider is being dragged. `tree` is the layout at the press: every move is computed from
+    /// it, so the divider follows the pointer without accumulating rounding. Terminals keep their
+    /// size until the release (ADR-0013 §4).
+    Divider {
+        path: Vec<usize>,
+        index: usize,
+        axis: Axis,
+        start: (f32, f32),
+        tree: Node,
+    },
+    /// Pressed on a pane header or a tab (`from_tab`). A release first is a plain click; moving
+    /// more than [`DRAG_SLOP`] makes it a [`Held::Dock`].
+    Pending {
+        source: SessionId,
+        start: (f32, f32),
+        from_tab: bool,
+    },
+    /// Dragging a pane or a tab to dock it on another pane. A tab dragged along the tab bar
+    /// reorders instead.
+    Dock { source: SessionId, from_tab: bool },
 }
+
+/// Pointer travel, in logical px, before a press on a header or a tab becomes a drag.
+const DRAG_SLOP: f32 = 4.0;
+
+/// Quiet time after the last keyboard divider step before the terminals are resized.
+const KEY_RESIZE_DELAY: Duration = Duration::from_millis(300);
 
 /// Minimum time between samples of MENEL's own CPU and memory.
 const OVERHEAD_EVERY: Duration = Duration::from_secs(2);
+
+/// Minimum time between two writes of `layouts.json` while the layout keeps changing.
+const LAYOUTS_SAVE_EVERY: Duration = Duration::from_secs(1);
 
 struct App {
     host: String,
@@ -214,17 +246,23 @@ struct App {
     workspace: Option<PathBuf>,
     clicks: ClickTracker,
     held: Option<Held>,
+    /// The split direction picker is open over this pane.
+    picker: Option<SessionId>,
     /// Last cell reported to a program as pointer motion, to report only changes.
     last_motion: Option<(SessionId, (u16, u16))>,
     /// Cell of the last link lookup while Ctrl is held, so a still pointer costs nothing.
     hover_probe: Option<(SessionId, (u16, u16))>,
     pointer_cursor: bool,
+    /// The cursor icon set on the window.
+    cursor_icon: CursorIcon,
     /// Fraction of a wheel notch not reported yet.
     wheel_accum: f32,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     state: State,
+    /// The window has keyboard focus: Git status is only polled then.
+    focused: bool,
     client: Option<Client>,
     retry_tx: Option<Sender<()>>,
     /// The host connection dropped while an update was installing; the reconnect request is
@@ -249,6 +287,14 @@ struct App {
     size: (u32, u32),
     /// Startup or fatal render failure: exit with an error code.
     failed: bool,
+    /// Where `layouts.json` lives; `None` when no folder is known.
+    layouts_path: Option<PathBuf>,
+    /// Layout change counter and instant of the last save of `layouts.json`.
+    layouts_saved: (u64, Option<Instant>),
+    /// A layout change was held back by the save interval; it is written at this instant.
+    layouts_save_due: Option<Instant>,
+    /// When the terminals are resized after keyboard divider steps; resizes stay frozen until then.
+    resize_deadline: Option<Instant>,
 }
 
 impl App {
@@ -261,6 +307,11 @@ impl App {
         let zoom = config::load_zoom(std::env::consts::OS).unwrap_or(config.font_size);
         let mut state = State::new();
         state.set_home(user_home());
+        let layouts_path = config::layouts_path(std::env::consts::OS, &|k| std::env::var(k).ok());
+        if let Some(path) = &layouts_path {
+            state.set_saved_layouts(layout_store::load(path));
+        }
+        let layouts_saved = (state.layouts_changed(), None);
         if !messages.is_empty() {
             state.set_banner(messages.join("; "), Instant::now());
         }
@@ -269,14 +320,17 @@ impl App {
             workspace,
             clicks: ClickTracker::default(),
             held: None,
+            picker: None,
             last_motion: None,
             hover_probe: None,
             pointer_cursor: false,
+            cursor_icon: CursorIcon::Default,
             wheel_accum: 0.0,
             proxy,
             window: None,
             renderer: None,
             state,
+            focused: true,
             client: None,
             retry_tx: None,
             retry_pending: false,
@@ -298,6 +352,10 @@ impl App {
             last_overhead: None,
             size: (1, 1),
             failed: false,
+            layouts_path,
+            layouts_saved,
+            layouts_save_due: None,
+            resize_deadline: None,
         }
     }
 
@@ -337,12 +395,21 @@ impl App {
             term_font_px: font,
             cell,
         };
+        self.state.set_layout_area(
+            view::layout_area(
+                self.size.0 as f32,
+                self.size.1 as f32,
+                self.state.show_right_panel,
+                &self.cfg,
+            ),
+            view::layout_gap(&self.cfg),
+            view::min_pane(&self.cfg),
+        );
         let visible = self.state.visible();
         let rects = view::pane_rects(
             self.size.0 as f32,
             self.size.1 as f32,
-            self.state.layout,
-            visible.len(),
+            self.state.current_tree().as_ref(),
             self.state.show_right_panel,
             &self.cfg,
         );
@@ -359,18 +426,37 @@ impl App {
         self.send(msgs);
     }
 
+    /// Sends the Git status requests that are due; the state sends none without the host's
+    /// `"git"` feature.
+    fn poll_git(&mut self) {
+        if self.client.is_some() {
+            let due = self.state.git_requests(Instant::now(), self.focused);
+            self.send(due);
+        }
+    }
+
     /// After anything that can change focus, layout or the session list: attach/detach, resize,
     /// release renderer caches, redraw.
     fn after_change(&mut self, mut msgs: Vec<ClientMsg>) {
+        self.save_layouts(false);
         msgs.extend(self.state.sync_attachments());
         self.send(msgs);
         self.relayout();
+        self.poll_git();
         if let Some(r) = self.renderer.as_mut() {
             for id in self.state.take_forgotten() {
                 r.forget_grid(id);
             }
         }
         self.redraw();
+    }
+
+    /// Drops the mouse grab. A divider drag ends as on release: the terminals get their size.
+    fn cancel_held(&mut self) {
+        if matches!(self.held.take(), Some(Held::Divider { .. })) {
+            self.state.set_resize_frozen(false);
+            self.after_change(Vec::new());
+        }
     }
 
     fn drain_host(&mut self) {
@@ -408,6 +494,9 @@ impl App {
         for (id, text) in self.state.take_clipboard() {
             let from = self.state.sessions.get(&id).map(|s| s.info.name.clone());
             self.copy_text(text, Some(from.unwrap_or_default()));
+        }
+        for event in self.state.take_git_events() {
+            self.git_event(event);
         }
         self.sample_overhead();
         self.after_change(out);
@@ -531,7 +620,7 @@ impl App {
                 if let (true, Some(n)) = (self.config.warn_multiline_paste, lines) {
                     self.state.close_search();
                     self.palette = Some(Palette::confirm_paste(t, n));
-                    self.held = None;
+                    self.cancel_held();
                     self.last_motion = None;
                     self.update_hover();
                     self.redraw();
@@ -547,9 +636,31 @@ impl App {
         }
     }
 
+    /// Closes the focused session; a running one needs a second press within the kill window.
+    fn kill_focused(&mut self) {
+        let Some(id) = self.state.focused else {
+            return;
+        };
+        let name = self.state.focused_name().unwrap_or_default();
+        if !self.state.focused_is_active() {
+            // Nothing can be lost: remove the finished session straight away.
+            let msgs: Vec<_> = self.state.close_focused().into_iter().collect();
+            self.send(msgs);
+            self.banner(format!("Removed {name}"));
+        } else if self.kill.press(id, Instant::now()) {
+            let msgs: Vec<_> = self.state.close_focused().into_iter().collect();
+            self.send(msgs);
+            self.banner(format!("Killing {name}"));
+        } else {
+            self.banner(format!("Press Ctrl+Shift+W again to kill {name}"));
+        }
+        self.redraw();
+    }
+
     fn run_shortcut(&mut self, sc: Shortcut) {
         match sc {
-            Shortcut::NewSession => self.spawn_session(),
+            Shortcut::NewTabHere => self.spawn_tab_here(),
+            Shortcut::Split => self.open_picker(),
             Shortcut::ZoomIn => self.set_font_px(self.font_px + 1.0),
             Shortcut::ZoomOut => self.set_font_px(self.font_px - 1.0),
             Shortcut::ZoomReset => self.set_font_px(self.config.font_size),
@@ -562,26 +673,9 @@ impl App {
                 self.redraw();
             }
             Shortcut::Rename => self.start_rename(),
-            Shortcut::KillFocused => {
-                if let Some(id) = self.state.focused {
-                    let name = self.state.focused_name().unwrap_or_default();
-                    if !self.state.focused_is_active() {
-                        // Nothing can be lost: remove the finished session straight away.
-                        let msgs: Vec<_> = self.state.close_focused().into_iter().collect();
-                        self.send(msgs);
-                        self.banner(format!("Removed {name}"));
-                    } else if self.kill.press(id, Instant::now()) {
-                        let msgs: Vec<_> = self.state.close_focused().into_iter().collect();
-                        self.send(msgs);
-                        self.banner(format!("Killing {name}"));
-                    } else {
-                        self.banner(format!("Press Ctrl+Shift+W again to kill {name}"));
-                    }
-                    self.redraw();
-                }
-            }
-            Shortcut::ToggleLayout => {
-                self.state.toggle_layout();
+            Shortcut::KillFocused => self.kill_focused(),
+            Shortcut::CyclePreset => {
+                self.state.cycle_preset();
                 self.after_change(Vec::new());
             }
             Shortcut::ToggleRightPanel => {
@@ -614,12 +708,85 @@ impl App {
                 });
                 self.redraw();
             }
+            Shortcut::FocusPane(side) => self.focus_pane(side),
+            Shortcut::ResizePane(side) => self.resize_pane(side),
             Shortcut::NextSession | Shortcut::PrevSession => {
                 let d = if sc == Shortcut::NextSession { 1 } else { -1 };
                 if self.state.focus_next(d) {
                     self.after_change(Vec::new());
                 }
             }
+        }
+    }
+
+    fn focus_pane(&mut self, side: Side) {
+        let Some(from) = self.state.focused else {
+            return;
+        };
+        if let Some(to) = layout::neighbour(&self.pane_outers(), from, side)
+            && self.state.focus(to)
+        {
+            self.after_change(Vec::new());
+        }
+    }
+
+    /// One keyboard step of the focused pane's divider on `side`. The terminals keep their size
+    /// until [`KEY_RESIZE_DELAY`] after the last step, because a key has no release event.
+    fn resize_pane(&mut self, side: Side) {
+        if matches!(self.held, Some(Held::Divider { .. })) {
+            return;
+        }
+        let (Some(focused), Some(tree)) = (self.state.focused, self.state.current_tree()) else {
+            return;
+        };
+        let Some((_, outer)) = self
+            .pane_outers()
+            .into_iter()
+            .find(|(id, _)| *id == focused)
+        else {
+            return;
+        };
+        let area = view::layout_area(
+            self.size.0 as f32,
+            self.size.1 as f32,
+            self.state.show_right_panel,
+            &self.cfg,
+        );
+        let gap = view::layout_gap(&self.cfg);
+        let dividers = layout::dividers(&tree, area, gap);
+        let Some(d) = layout::divider_beside(&dividers, outer, side) else {
+            return;
+        };
+        let moved = layout::move_divider(
+            tree.clone(),
+            &d.path,
+            d.index,
+            layout::key_step(side, self.cfg.cell),
+            area,
+            gap,
+            view::min_pane(&self.cfg),
+        );
+        if moved == tree {
+            return;
+        }
+        self.state.set_custom_tree(moved);
+        self.state.set_resize_frozen(true);
+        self.resize_deadline = Some(Instant::now() + KEY_RESIZE_DELAY);
+        self.relayout();
+        self.redraw();
+    }
+
+    /// Runs what came due: the terminal resize after keyboard steps and a held-back layout save.
+    fn run_deadlines(&mut self) {
+        let now = Instant::now();
+        if self.resize_deadline.is_some_and(|d| d <= now) {
+            self.resize_deadline = None;
+            self.state.set_resize_frozen(false);
+            self.after_change(Vec::new());
+        }
+        if self.layouts_save_due.is_some_and(|d| d <= now) {
+            self.layouts_save_due = None;
+            self.save_layouts(false);
         }
     }
 
@@ -632,12 +799,35 @@ impl App {
             Some(name) => {
                 self.state.close_search();
                 self.palette = Some(Palette::rename(&name));
-                self.held = None;
+                self.cancel_held();
                 self.last_motion = None;
                 self.update_hover();
             }
         }
         self.redraw();
+    }
+
+    /// Writes `layouts.json` when a layout changed since the last write. Unless `force`, at most
+    /// once a second: a change inside that window is written when it ends (`layouts_save_due`).
+    fn save_layouts(&mut self, force: bool) {
+        let Some(path) = self.layouts_path.as_deref() else {
+            return;
+        };
+        let changed = self.state.layouts_changed();
+        if changed == self.layouts_saved.0 {
+            self.layouts_save_due = None;
+            return;
+        }
+        let next = self.layouts_saved.1.map(|t| t + LAYOUTS_SAVE_EVERY);
+        if !force && let Some(next) = next.filter(|n| *n > Instant::now()) {
+            self.layouts_save_due = Some(next);
+            return;
+        }
+        self.layouts_save_due = None;
+        self.layouts_saved = (changed, Some(Instant::now()));
+        if let Err(e) = layout_store::save(path, &self.state.layouts_snapshot()) {
+            eprintln!("menel: cannot save {}: {e}", path.display());
+        }
     }
 
     /// Remembers the zoom for the next start; the file is removed when it equals the config.
@@ -675,15 +865,58 @@ impl App {
 
     fn spawn_session(&mut self) {
         let shell = self.default_shell();
-        self.spawn(&shell, None, None);
+        self.spawn(&shell, None, None, None);
     }
 
-    fn spawn(&mut self, shell: &str, cwd: Option<&str>, name: Option<&str>) {
+    fn spawn(&mut self, shell: &str, cwd: Option<&str>, name: Option<&str>, group: Option<&str>) {
         let home = user_home();
-        let spec =
-            self.state
-                .new_session_spec(std::env::consts::OS, shell, cwd, name, home.as_deref());
+        let spec = self.state.new_session_spec(
+            std::env::consts::OS,
+            shell,
+            cwd,
+            name,
+            group,
+            home.as_deref(),
+        );
         self.send(vec![ClientMsg::Spawn(spec)]);
+    }
+
+    fn spawn_here(&mut self, here: Here) {
+        self.spawn(
+            &here.shell,
+            here.cwd.as_deref(),
+            None,
+            here.group.as_deref(),
+        );
+    }
+
+    /// New tab in the focused tab's project and folder; a plain new session with none focused.
+    fn spawn_tab_here(&mut self) {
+        let env_shell = std::env::var("SHELL").ok();
+        let here = self.state.here(
+            &self.default_shell(),
+            env_shell.as_deref(),
+            std::env::consts::OS,
+        );
+        match here {
+            Some(here) => self.spawn_here(here),
+            None => self.spawn_session(),
+        }
+    }
+
+    /// The `+` of a project block; an empty `group` is the ungrouped block.
+    fn spawn_tab_in(&mut self, group: &str) {
+        if group.is_empty() {
+            return self.spawn_session();
+        }
+        let env_shell = std::env::var("SHELL").ok();
+        let here = self.state.here_in(
+            group,
+            &self.default_shell(),
+            env_shell.as_deref(),
+            std::env::consts::OS,
+        );
+        self.spawn_here(here);
     }
 
     // ----- command palette -------------------------------------------------------------------
@@ -701,9 +934,10 @@ impl App {
                 &self.config.profiles,
                 std::env::consts::OS,
                 here,
+                self.state.focused_has_git(),
             );
             self.palette = Some(Palette::new(entries));
-            self.held = None;
+            self.cancel_held();
             self.last_motion = None;
             self.update_hover();
         }
@@ -714,6 +948,7 @@ impl App {
         match outcome {
             Outcome::Stay => {}
             Outcome::Close => self.palette = None,
+            Outcome::Request(action) => self.run_action(action),
             Outcome::Run(action) => {
                 self.palette = None;
                 self.run_action(action);
@@ -725,8 +960,13 @@ impl App {
     fn run_action(&mut self, action: Action) {
         match action {
             Action::Shortcut(sc) => self.run_shortcut(sc),
-            Action::NewSession { shell, cwd, name } => {
-                self.spawn(&shell, cwd.as_deref(), name.as_deref());
+            Action::NewSession {
+                shell,
+                cwd,
+                name,
+                group,
+            } => {
+                self.spawn(&shell, cwd.as_deref(), name.as_deref(), group.as_deref());
             }
             Action::ReloadConfig => self.reload_config(),
             Action::CheckUpdates => self.check_updates(),
@@ -745,6 +985,96 @@ impl App {
             Action::Paste { text } => {
                 let modes = self.state.focused_modes().unwrap_or_default();
                 self.send_input(input::encode_paste(&text, modes));
+            }
+            Action::OpenSwitcher => {
+                if let Some(id) = self.state.focused {
+                    self.open_switcher(id);
+                }
+            }
+            Action::GitSwitch {
+                session,
+                branch,
+                forced,
+            } => self.git_switch(session, branch, forced),
+            Action::GitWorktree { session, branch } => {
+                self.send(vec![ClientMsg::GitWorktree { session, branch }]);
+            }
+            Action::OpenWorktreeTab { session, path } => self.open_worktree_tab(session, path),
+            Action::Notify(text) => self.banner(text),
+        }
+    }
+
+    // ----- branch switcher -------------------------------------------------------------------
+
+    /// Opens the switcher of `session` at once, loading until the host answers `GitBranches`.
+    fn open_switcher(&mut self, session: SessionId) {
+        let Some(seed) = self.state.switcher_seed(session) else {
+            return;
+        };
+        self.state.close_search();
+        self.send(vec![ClientMsg::GitBranches { session }]);
+        self.palette = Some(Palette::switcher(seed));
+        self.cancel_held();
+        self.last_motion = None;
+        self.update_hover();
+        self.redraw();
+    }
+
+    /// Sends the switch, unless an agent works in the folder and the user has not confirmed it.
+    fn git_switch(&mut self, session: SessionId, branch: String, forced: bool) {
+        let busy = if forced {
+            Vec::new()
+        } else {
+            self.state.busy_agents(session)
+        };
+        if busy.is_empty() {
+            self.send(vec![ClientMsg::GitSwitch { session, branch }]);
+        } else if let Some(p) = self.palette.as_mut() {
+            p.confirm_switch(switcher::busy_message(&busy));
+        }
+    }
+
+    /// New tab of `session`'s project and shell, in the worktree folder `path`.
+    fn open_worktree_tab(&mut self, session: SessionId, path: String) {
+        let env_shell = std::env::var("SHELL").ok();
+        let here = self.state.here_for(
+            session,
+            &self.default_shell(),
+            env_shell.as_deref(),
+            std::env::consts::OS,
+        );
+        match here {
+            Some(here) => self.spawn_here(Here {
+                cwd: Some(path),
+                ..here
+            }),
+            None => self.banner("The session of that branch is gone".into()),
+        }
+    }
+
+    /// Gives a Git answer to the switcher that waits for it; with none, a banner shows it.
+    fn git_event(&mut self, event: GitEvent) {
+        match event {
+            GitEvent::Branches(session) => {
+                if let (Some(p), Some(b)) =
+                    (self.palette.as_mut(), self.state.git_branches(session))
+                {
+                    p.set_branches(session, b.clone());
+                }
+            }
+            GitEvent::Done(session, result) => {
+                let outcome = self
+                    .palette
+                    .as_mut()
+                    .and_then(|p| p.git_done(session, &result));
+                match (outcome, result) {
+                    (Some(outcome), _) => self.palette_outcome(outcome),
+                    (None, Ok(text)) => self.banner(text),
+                    (None, Err(e)) if e.message.is_empty() => {
+                        self.banner("Git could not do that".into());
+                    }
+                    (None, Err(e)) => self.banner(e.message),
+                }
             }
         }
     }
@@ -796,7 +1126,7 @@ impl App {
             .iter()
             .rev()
             .find(|h| h.rect.contains(x, y))
-            .map(|h| h.hit);
+            .map(|h| h.hit.clone());
         if let Some(
             hit @ (Hit::UpdateConfirm | Hit::UpdateLater | Hit::UpdateNotes | Hit::UpdateOpen),
         ) = hit
@@ -865,9 +1195,10 @@ impl App {
             .iter()
             .rev()
             .find(|h| h.rect.contains(x, y))
-            .map(|h| h.hit);
+            .map(|h| h.hit.clone());
         let outcome = match (hit, self.palette.as_mut()) {
             (Some(Hit::PaletteItem(i)), Some(p)) => p.click(i),
+            (Some(Hit::PaletteAction(i)), Some(p)) => p.click_action(i),
             (Some(Hit::PaletteDismiss), _) => Outcome::Close,
             _ => return,
         };
@@ -922,27 +1253,43 @@ impl App {
         self.redraw();
     }
 
-    fn click(&mut self) {
-        let (x, y) = self.cursor;
-        let Some(hit) = self
-            .hits
+    /// The topmost clickable region of the last frame at `(x, y)`.
+    fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
+        self.hits
             .iter()
             .rev()
             .find(|h| h.rect.contains(x, y))
-            .map(|h| h.hit)
-        else {
+            .map(|h| h.hit.clone())
+    }
+
+    fn click(&mut self) {
+        let (x, y) = self.cursor;
+        let Some(hit) = self.hit_at(x, y) else {
             return;
         };
         match hit {
-            Hit::Session(id) | Hit::Pane(id) => {
+            Hit::Session(id) | Hit::Pane(id) | Hit::Tab(id) => {
                 if self.state.focus(id) {
                     self.after_change(Vec::new());
                 }
             }
             Hit::NewSession => self.spawn_session(),
-            Hit::ToggleLayout => {
-                self.state.toggle_layout();
+            Hit::NewTabIn(group) => self.spawn_tab_in(&group),
+            Hit::ToggleProject(group) => {
+                self.state.toggle_group(&group);
+                self.redraw();
+            }
+            Hit::Preset(p) => {
+                self.state.set_preset(p);
                 self.after_change(Vec::new());
+            }
+            // Handled by `picker_click` while the picker is open, the only time it is drawn.
+            Hit::SplitTo(_) => {}
+            Hit::CloseTab(id) => {
+                if self.state.focus(id) {
+                    self.after_change(Vec::new());
+                }
+                self.kill_focused();
             }
             Hit::ToggleRightPanel => {
                 self.state.toggle_right_panel();
@@ -962,7 +1309,8 @@ impl App {
                 }
             }
             // Handled by `palette_click` before a click gets here.
-            Hit::PaletteItem(_) | Hit::PaletteDismiss => {}
+            Hit::PaletteItem(_) | Hit::PaletteAction(_) | Hit::PaletteDismiss => {}
+            Hit::GitChip(session) => self.open_switcher(session),
             Hit::UpdateOpen | Hit::UpdateConfirm | Hit::UpdateLater | Hit::UpdateNotes => {
                 self.update_hit(hit);
             }
@@ -973,16 +1321,275 @@ impl App {
 
     /// Visible sessions with their content rects, from the current layout.
     fn panes(&self) -> Vec<(SessionId, Rect)> {
-        let visible = self.state.visible();
+        let tree = self.state.current_tree();
+        let visible = tree.as_ref().map(layout::leaves).unwrap_or_default();
         let rects = view::pane_rects(
             self.size.0 as f32,
             self.size.1 as f32,
-            self.state.layout,
-            visible.len(),
+            tree.as_ref(),
             self.state.show_right_panel,
             &self.cfg,
         );
         visible.into_iter().zip(rects).collect()
+    }
+
+    /// Visible sessions with their outer rects (card and header), from the current layout.
+    fn pane_outers(&self) -> Vec<(SessionId, Rect)> {
+        let tree = self.state.current_tree();
+        let visible = tree.as_ref().map(layout::leaves).unwrap_or_default();
+        let outers = view::pane_outers(
+            self.size.0 as f32,
+            self.size.1 as f32,
+            tree.as_ref(),
+            self.state.show_right_panel,
+            &self.cfg,
+        );
+        visible.into_iter().zip(outers).collect()
+    }
+
+    fn divider_at(&self, x: f32, y: f32) -> Option<layout::Divider> {
+        let tree = self.state.current_tree()?;
+        let area = view::layout_area(
+            self.size.0 as f32,
+            self.size.1 as f32,
+            self.state.show_right_panel,
+            &self.cfg,
+        );
+        layout::dividers(&tree, area, view::layout_gap(&self.cfg))
+            .into_iter()
+            .find(|d| d.rect.contains(x, y))
+    }
+
+    /// Starts a divider drag or a pending dock drag when the left button went down on one.
+    fn begin_chrome_drag(&mut self) -> bool {
+        let start @ (x, y) = self.cursor;
+        if let Some(d) = self.divider_at(x, y)
+            && let Some(tree) = self.state.current_tree()
+        {
+            self.state.set_resize_frozen(true);
+            // The release does the one resize, which also covers pending keyboard steps.
+            self.resize_deadline = None;
+            self.held = Some(Held::Divider {
+                path: d.path,
+                index: d.index,
+                axis: d.axis,
+                start,
+                tree,
+            });
+            return true;
+        }
+        let header_h = view::pane_header_h(&self.cfg);
+        let on_header = self.pane_outers().into_iter().find_map(|(id, o)| {
+            let header = Rect { h: header_h, ..o };
+            let top = matches!(self.hit_at(x, y), Some(Hit::Pane(p)) if p == id);
+            (top && header.contains(x, y)).then_some(id)
+        });
+        let on_tab = match self.hit_at(x, y) {
+            Some(Hit::Tab(id)) => Some(id),
+            _ => None,
+        };
+        match (on_header, on_tab) {
+            (Some(source), _) => {
+                self.held = Some(Held::Pending {
+                    source,
+                    start,
+                    from_tab: false,
+                });
+                true
+            }
+            (None, Some(source)) => {
+                self.held = Some(Held::Pending {
+                    source,
+                    start,
+                    from_tab: true,
+                });
+                true
+            }
+            (None, None) => false,
+        }
+    }
+
+    /// Moves the held divider to the pointer. Only the layout changes: no `Resize` goes out while
+    /// the state is frozen.
+    fn drag_divider(&mut self) {
+        let Some(Held::Divider {
+            path,
+            index,
+            axis,
+            start,
+            tree,
+        }) = self.held.clone()
+        else {
+            return;
+        };
+        let (x, y) = self.cursor;
+        let delta = match axis {
+            Axis::Row => x - start.0,
+            Axis::Column => y - start.1,
+        };
+        let area = view::layout_area(
+            self.size.0 as f32,
+            self.size.1 as f32,
+            self.state.show_right_panel,
+            &self.cfg,
+        );
+        let moved = layout::move_divider(
+            tree,
+            &path,
+            index,
+            delta,
+            area,
+            view::layout_gap(&self.cfg),
+            view::min_pane(&self.cfg),
+        );
+        if self.state.current_tree().as_ref() != Some(&moved) {
+            self.state.set_custom_tree(moved);
+            self.relayout();
+            self.redraw();
+        }
+    }
+
+    fn drop_target(&self, source: SessionId) -> Option<(SessionId, DropZone)> {
+        let (x, y) = self.cursor;
+        layout::drop_target(&self.pane_outers(), source, x, y)
+    }
+
+    /// The preview rectangle while a pane or tab is dragged over a pane.
+    fn drop_preview(&self) -> Option<Rect> {
+        let Some(Held::Dock { source, .. }) = self.held else {
+            return None;
+        };
+        if self.reordering_tab() {
+            return None;
+        }
+        let (target, zone) = self.drop_target(source)?;
+        let (_, outer) = self
+            .pane_outers()
+            .into_iter()
+            .find(|(id, _)| *id == target)?;
+        Some(view::drop_preview_rect(outer, zone, &self.cfg))
+    }
+
+    /// A tab is being dragged and the pointer is over the tab bar: the drop reorders.
+    fn reordering_tab(&self) -> bool {
+        let Some(Held::Dock { from_tab: true, .. }) = self.held else {
+            return false;
+        };
+        let (x, y) = self.cursor;
+        view::tab_bar_rect(
+            self.size.0 as f32,
+            self.size.1 as f32,
+            self.state.show_right_panel,
+            &self.cfg,
+        )
+        .contains(x, y)
+    }
+
+    /// Where a tab dropped at the pointer would go: the x of the insertion mark and the top-level
+    /// tab it goes before (`None`: last). Uses the tabs drawn in the last frame.
+    fn tab_insertion(&self) -> Option<(f32, Option<SessionId>)> {
+        let mut tabs: Vec<(SessionId, Rect)> = self
+            .hits
+            .iter()
+            .filter_map(|h| match h.hit {
+                Hit::Tab(id) => Some((id, h.rect)),
+                _ => None,
+            })
+            .collect();
+        tabs.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+        let x = self.cursor.0;
+        let before = tabs
+            .iter()
+            .find(|(id, r)| r.x + r.w / 2.0 > x && self.state.top_level_of(*id) == Some(*id));
+        match before {
+            Some((id, r)) => Some((r.x, Some(*id))),
+            None => tabs.last().map(|(_, r)| (r.x + r.w, None)),
+        }
+    }
+
+    fn finish_dock(&mut self, source: SessionId, from_tab: bool) {
+        if from_tab && self.reordering_tab() {
+            if let Some((_, before)) = self.tab_insertion() {
+                self.state.move_tab(source, before);
+                self.after_change(Vec::new());
+            } else {
+                self.redraw();
+            }
+            return;
+        }
+        match self.drop_target(source) {
+            Some((target, zone)) if self.state.dock(source, target, zone) => {
+                self.after_change(Vec::new());
+            }
+            Some(_) => {
+                self.banner("No room to dock the pane there".into());
+                self.redraw();
+            }
+            None => self.redraw(),
+        }
+    }
+
+    // ----- split picker ----------------------------------------------------------------------
+
+    fn open_picker(&mut self) {
+        let focused = self
+            .state
+            .focused
+            .filter(|f| self.state.visible().contains(f));
+        match focused {
+            None => self.banner("No pane to split".into()),
+            Some(_) if self.state.visible().len() >= layout::MAX_PANES => {
+                self.banner(format!(
+                    "A layout shows at most {} panes",
+                    layout::MAX_PANES
+                ));
+            }
+            Some(id) => {
+                self.state.close_search();
+                self.cancel_held();
+                self.last_motion = None;
+                self.picker = Some(id);
+                self.update_hover();
+            }
+        }
+        self.redraw();
+    }
+
+    fn picker_key(&mut self, key: &Key) {
+        match key {
+            Key::Left => self.choose_split(Side::Left),
+            Key::Right => self.choose_split(Side::Right),
+            Key::Up => self.choose_split(Side::Up),
+            Key::Down => self.choose_split(Side::Down),
+            Key::Escape => {
+                self.picker = None;
+                self.redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn picker_click(&mut self, button: MouseButton) {
+        let (x, y) = self.cursor;
+        match self.hit_at(x, y) {
+            Some(Hit::SplitTo(side)) if button == MouseButton::Left => self.choose_split(side),
+            _ => {
+                self.picker = None;
+                self.redraw();
+            }
+        }
+    }
+
+    /// Opens a new tab like "New tab here", on `side` of the pane the picker is over.
+    fn choose_split(&mut self, side: Side) {
+        let Some(id) = self.picker.take() else {
+            return;
+        };
+        if self.state.focused == Some(id) {
+            self.spawn_tab_here();
+            self.state.split_pending(side);
+        }
+        self.redraw();
     }
 
     /// The pane content under the cursor: session, rect and cell.
@@ -1010,6 +1617,12 @@ impl App {
             }
             return;
         }
+        if self.picker.is_some() {
+            if st == ElementState::Pressed {
+                self.picker_click(button);
+            }
+            return;
+        }
         let btn = match button {
             MouseButton::Left => MouseBtn::Left,
             MouseButton::Right => MouseBtn::Right,
@@ -1025,10 +1638,22 @@ impl App {
 
     fn mouse_release(&mut self, btn: MouseBtn) {
         self.last_motion = None;
-        match self.held {
+        match self.held.clone() {
             Some(Held::Select) if btn == MouseBtn::Left => {
                 self.held = None;
                 self.state.selection_release();
+            }
+            Some(Held::Divider { .. }) if btn == MouseBtn::Left => {
+                self.cancel_held();
+                self.update_cursor();
+            }
+            Some(Held::Pending { .. }) if btn == MouseBtn::Left => {
+                self.held = None;
+                self.click();
+            }
+            Some(Held::Dock { source, from_tab }) if btn == MouseBtn::Left => {
+                self.held = None;
+                self.finish_dock(source, from_tab);
             }
             Some(Held::Report(session, b)) if b == btn => {
                 self.held = None;
@@ -1052,6 +1677,10 @@ impl App {
 
     fn mouse_press(&mut self, btn: MouseBtn) {
         self.last_motion = None;
+        if btn == MouseBtn::Left && self.begin_chrome_drag() {
+            self.update_cursor();
+            return;
+        }
         let Some((id, _, (col, row))) = self.pane_at() else {
             // Chrome: sidebar, buttons, pane headers.
             if btn == MouseBtn::Left {
@@ -1139,26 +1768,65 @@ impl App {
         if self.state.set_hover_link(link) {
             self.redraw();
         }
-        if hovered != self.pointer_cursor {
-            self.pointer_cursor = hovered;
+        self.pointer_cursor = hovered;
+        self.update_cursor();
+    }
+
+    /// Sets the window's cursor icon when it changes: a resize arrow over or while dragging a
+    /// divider, a hand over a link, the arrow otherwise.
+    fn update_cursor(&mut self) {
+        let (x, y) = self.cursor;
+        let axis = match &self.held {
+            Some(Held::Divider { axis, .. }) => Some(*axis),
+            Some(_) => None,
+            None if self.palette.is_some()
+                || self.picker.is_some()
+                || self.updater.dialog_open() =>
+            {
+                None
+            }
+            None => self.divider_at(x, y).map(|d| d.axis),
+        };
+        let icon = match axis {
+            Some(Axis::Row) => CursorIcon::EwResize,
+            Some(Axis::Column) => CursorIcon::NsResize,
+            None if self.pointer_cursor => CursorIcon::Pointer,
+            None => CursorIcon::Default,
+        };
+        if icon != self.cursor_icon {
+            self.cursor_icon = icon;
             if let Some(w) = &self.window {
-                w.set_cursor(if hovered {
-                    CursorIcon::Pointer
-                } else {
-                    CursorIcon::Default
-                });
+                w.set_cursor(icon);
             }
         }
     }
 
     fn pointer_moved(&mut self) {
-        if self.palette.is_some() || self.updater.dialog_open() {
+        self.update_cursor();
+        if self.palette.is_some() || self.updater.dialog_open() || self.picker.is_some() {
             return;
         }
         self.update_hover();
-        match self.held {
+        match &self.held {
             Some(Held::Select) => self.drag_selection(),
-            Some(Held::Report(session, btn)) => self.report_motion(session, Some(btn)),
+            Some(Held::Report(session, btn)) => {
+                let (session, btn) = (*session, *btn);
+                self.report_motion(session, Some(btn));
+            }
+            Some(Held::Divider { .. }) => self.drag_divider(),
+            Some(Held::Pending {
+                source,
+                start,
+                from_tab,
+            }) => {
+                let (source, start, from_tab) = (*source, *start, *from_tab);
+                let (dx, dy) = (self.cursor.0 - start.0, self.cursor.1 - start.1);
+                if dx.hypot(dy) > DRAG_SLOP * self.cfg.scale {
+                    self.held = Some(Held::Dock { source, from_tab });
+                    self.redraw();
+                }
+            }
+            Some(Held::Dock { .. }) => self.redraw(),
             None => self.report_hover(),
         }
     }
@@ -1320,6 +1988,15 @@ impl App {
         let mut vm = self.state.view_model(now);
         vm.palette = self.palette.as_ref().map(Palette::view);
         vm.update = self.updater.view();
+        vm.drop_preview = self.drop_preview();
+        vm.tab_insert = self
+            .reordering_tab()
+            .then(|| self.tab_insertion().map(|(x, _)| x))
+            .flatten();
+        if self.picker.is_some_and(|id| self.state.focused != Some(id)) {
+            self.picker = None;
+        }
+        vm.picker = self.picker;
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
@@ -1479,6 +2156,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.state.host = crate::view::vm::HostStatus::Connected;
                 // The host also pushes its state after `Hello`; this makes the first list certain.
                 let _ = client.send(ClientMsg::List);
+                self.state
+                    .set_git_enabled(client.features().iter().any(|f| f == FEATURE_GIT));
                 self.client = Some(client);
                 self.after_change(Vec::new());
             }
@@ -1503,24 +2182,32 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
+        self.run_deadlines();
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            self.poll_git();
+        }
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.redraw();
         }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.save_layouts(true);
         self.save_zoom();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
-        event_loop.set_control_flow(if self.state.needs_tick(now) {
+        let tick = self.state.needs_tick(now).then(|| {
             let tick = now + Duration::from_secs(1);
-            let wake = self.state.flash_deadline(now).map_or(tick, |d| d.min(tick));
-            ControlFlow::WaitUntil(wake)
-        } else {
-            ControlFlow::Wait
+            self.state.flash_deadline(now).map_or(tick, |d| d.min(tick))
         });
+        let git = self.state.git_deadline(self.focused);
+        let wake = [tick, git, self.resize_deadline, self.layouts_save_due]
+            .into_iter()
+            .flatten()
+            .min();
+        event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -1562,6 +2249,8 @@ impl ApplicationHandler<UserEvent> for App {
                     self.update_key(&key);
                 } else if self.palette.is_some() {
                     self.palette_key(key);
+                } else if self.picker.is_some() {
+                    self.picker_key(&key);
                 } else if self.state.search_open() {
                     match keys::shortcut(&key, self.mods) {
                         Some(Shortcut::Paste) => {
@@ -1580,7 +2269,8 @@ impl ApplicationHandler<UserEvent> for App {
                     self.type_key(key);
                 }
             }
-            WindowEvent::Ime(Ime::Commit(_)) if self.updater.dialog_open() => {}
+            WindowEvent::Ime(Ime::Commit(_))
+                if self.updater.dialog_open() || self.picker.is_some() => {}
             WindowEvent::Ime(Ime::Commit(s)) if self.palette.is_some() => {
                 if let Some(p) = self.palette.as_mut() {
                     p.insert_text(&s);
@@ -1598,7 +2288,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Focused(focused) => {
-                if !focused {
+                self.focused = focused;
+                if focused {
+                    self.state.git_refresh_all();
+                    self.poll_git();
+                } else {
                     self.clear_hover();
                 }
                 if self

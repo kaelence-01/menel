@@ -4,7 +4,7 @@
 //!
 //! Only visible sessions are attached (ADR-0004 §6): the others are neither received nor drawn.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
@@ -12,24 +12,32 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use menel_core::{AlacrittyEngine, EngineEvent, Link, Modes, Rgb, TerminalEngine, Theme};
 use menel_ipc::msg::{
-    AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, ClientMsg, HostMsg, MetricsScope,
-    SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size, check_session_name,
+    AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, ClientMsg, FEATURE_GIT, GitError,
+    GitInfo, HostMsg, MetricsScope, ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec,
+    SessionState, Size, check_session_name,
 };
-use menel_render::GridSnapshot;
+use menel_render::{GridSnapshot, Rect};
 
 use crate::input::{Key, Mods};
+use crate::layout::{self, DropZone, Layout, MAX_PANES, Node, Preset, Side};
+use crate::layout_store::{self, SavedFile, SavedLayout};
 use crate::links;
 use crate::search::{self, Search, SearchOutcome};
 use crate::selection::{self, Selection};
+use crate::switcher::{Branches, Seed, same_path};
 use crate::view::vm::{
-    AttentionRow, BELL_FLASH, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaneView, ResourceRow,
-    SessionRow, UpdateView, ViewModel,
+    AttentionRow, BELL_FLASH, CPU_HISTORY, Dot, GitChip, HostStatus, PaneView, ProjectView,
+    ResourceRow, SessionRow, TabBarView, TabView, UpdateView, ViewModel, monogram, session_label,
 };
+
+/// How often the Git status of a shown session is asked again while the window has focus
+/// (ADR-0014 §4).
+const GIT_POLL: Duration = Duration::from_secs(5);
 
 /// How long a banner stays on the status line.
 const BANNER_TTL: Duration = Duration::from_secs(5);
-/// Panes shown at most in grid layout.
-const GRID_MAX: usize = 4;
+/// Deepest sidebar indent: three levels are shown, anything deeper sits at the third.
+const MAX_DEPTH: u8 = 2;
 /// Size requested for new sessions; the layout resizes them right after.
 const NEW_SESSION_SIZE: Size = Size {
     cols: 120,
@@ -63,8 +71,21 @@ struct Drag {
 #[derive(Debug, Clone)]
 struct WorkspaceInfo {
     name: String,
-    /// Host name of the session that takes the focus, until it does.
+    /// Name of the session (in the workspace's group) that takes the focus, until it does.
     focus_on: Option<String>,
+}
+
+/// Where a new tab opens: the shell that gives the same kind of session as the source, and its
+/// project and folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Here {
+    /// A `menel.toml` shell value.
+    pub shell: String,
+    /// Folder of the source session; `None` when it finished or has not reported one.
+    pub cwd: Option<String>,
+    /// `cwd` as displayed.
+    pub shown: Option<String>,
+    pub group: Option<String>,
 }
 
 /// One session as the UI knows it.
@@ -91,6 +112,11 @@ pub struct Sess {
     flash_until: Option<Instant>,
     /// OSC 52 copies from live output, not yet taken by the app.
     clipboard: Vec<String>,
+    /// Latest `GitStatus` answer; `None` outside a repository and before the first answer.
+    git: Option<GitInfo>,
+    /// When `GitStatus` was last requested. `None` makes the next [`State::git_requests`] ask at
+    /// once: never asked, the folder changed, or the window regained focus.
+    git_asked: Option<Instant>,
 }
 
 impl Sess {
@@ -112,6 +138,8 @@ impl Sess {
             bell: false,
             flash_until: None,
             clipboard: Vec::new(),
+            git: None,
+            git_asked: None,
         }
     }
 
@@ -132,16 +160,35 @@ pub struct State {
     pub attention: BTreeMap<AttentionId, AttentionItem>,
     /// Session with keyboard focus.
     pub focused: Option<SessionId>,
-    /// Centre layout.
-    pub layout: LayoutMode,
+    /// Layout per project, keyed by group name (`""` for the ungrouped sessions).
+    layouts: BTreeMap<String, Layout>,
+    /// Explicit order of each project's top-level tabs, keyed like `layouts`. Tabs missing from it
+    /// follow by id; no entry means all by id.
+    tab_order: BTreeMap<String, Vec<SessionId>>,
+    /// Saved layouts of projects with no sessions yet; they are written back untouched.
+    unrestored: BTreeMap<String, SavedLayout>,
+    /// Saved layouts are waiting for the first full session list.
+    restore_pending: bool,
+    /// Bumped by every layout change, so the app knows when to save.
+    layouts_changed: u64,
+    /// Panes' area, gap and minimum pane size, as the last relayout measured them.
+    area: Option<(Rect, f32, (f32, f32))>,
     /// Whether the right panel is shown.
     pub show_right_panel: bool,
     /// Connection to the host.
     pub host: HostStatus,
     /// Transient status message and when it was set.
     pub banner: Option<(String, Instant)>,
-    /// Name of the session this UI just asked for; the next `SessionCreated` with it takes focus.
-    pending_focus: Option<String>,
+    /// `(group, name)` of the session this UI just asked for; the next `SessionCreated` with both
+    /// takes focus.
+    pending_focus: Option<(Option<String>, String)>,
+    /// The focused pane when this UI asked for the session in `pending_focus`, and the side of it
+    /// the new tab lands on in a custom layout.
+    pending_place: Option<(SessionId, Side)>,
+    /// A divider is being dragged: pane sizes are only recorded, not applied, until it ends.
+    resize_frozen: bool,
+    /// Projects collapsed in the sidebar. UI only: not persisted, the host does not know them.
+    collapsed: BTreeSet<String>,
     /// Grid ids the renderer should forget.
     forgotten: Vec<u64>,
     /// Current mouse selection, drawn on its pane.
@@ -165,6 +212,31 @@ pub struct State {
     overhead: Overhead,
     /// The user's home on this machine, to show a native session's folder as `~`.
     home: Option<String>,
+    /// The host announced [`FEATURE_GIT`]: only then is Git requested or drawn.
+    git_enabled: bool,
+    /// Latest `GitBranches` answer of each session, replaced on every answer.
+    git_branches: BTreeMap<SessionId, Branches>,
+    /// Git answers the app has not handled yet, oldest first.
+    git_events: Vec<GitEvent>,
+}
+
+/// A Git answer for the app to hand to the branch switcher, or to show as a banner when no
+/// switcher waits for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitEvent {
+    /// `GitBranches` arrived: [`State::git_branches`] has the list.
+    Branches(SessionId),
+    Done(SessionId, Result<String, GitError>),
+}
+
+/// An agent that a branch switch would pull the files from under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusyAgent {
+    pub kind: String,
+    /// The session it runs in, as the sidebar names it.
+    pub session: String,
+    /// Waiting for the user instead of working.
+    pub waiting: bool,
 }
 
 impl Default for State {
@@ -233,7 +305,7 @@ fn is_windows_path(path: &str) -> bool {
 /// Folder as shown in a pane header: the home as `~`, and only the last three components when
 /// the path is deeper. `cwd` is a path in the session's own system and keeps its separators;
 /// `home` is the app's home, which only a native session shares.
-fn display_folder(cwd: &str, kind: &SessionKind, home: Option<&str>) -> String {
+pub(crate) fn display_folder(cwd: &str, kind: &SessionKind, home: Option<&str>) -> String {
     const KEEP: usize = 3;
     let sep = cwd.chars().find(|c| matches!(c, '/' | '\\')).unwrap_or('/');
     let (root, comps) = split_path(cwd);
@@ -306,11 +378,6 @@ fn highlight(grid: &GridSnapshot, sel: &Selection) -> GridSnapshot {
         }
     }
     out
-}
-
-/// Splits a host session name into workspace and name at the first `/`.
-fn split_name(name: &str) -> (&str, &str) {
-    name.split_once('/').unwrap_or(("", name))
 }
 
 /// Formats an age in milliseconds as `12s`, `3m` or `1h`.
@@ -417,11 +484,19 @@ impl State {
             agents: BTreeMap::new(),
             attention: BTreeMap::new(),
             focused: None,
-            layout: LayoutMode::Focus,
+            layouts: BTreeMap::new(),
+            tab_order: BTreeMap::new(),
+            unrestored: BTreeMap::new(),
+            restore_pending: false,
+            layouts_changed: 0,
+            area: None,
             show_right_panel: true,
             host: HostStatus::Connecting,
             banner: None,
             pending_focus: None,
+            pending_place: None,
+            resize_frozen: false,
+            collapsed: BTreeSet::new(),
             forgotten: Vec::new(),
             selection: None,
             drag: None,
@@ -435,6 +510,9 @@ impl State {
             host_pid: None,
             overhead: Overhead::default(),
             home: None,
+            git_enabled: false,
+            git_branches: BTreeMap::new(),
+            git_events: Vec::new(),
         }
     }
 
@@ -451,7 +529,12 @@ impl State {
     pub fn apply_at(&mut self, msg: HostMsg, at: Instant) -> Vec<ClientMsg> {
         let mut out = Vec::new();
         match msg {
-            HostMsg::Hello { host_pid, .. } => self.host_pid = Some(host_pid),
+            HostMsg::Hello {
+                host_pid, features, ..
+            } => {
+                self.host_pid = Some(host_pid);
+                self.set_git_enabled(features.iter().any(|f| f == FEATURE_GIT));
+            }
             HostMsg::Sessions(list) => {
                 let mut old = std::mem::take(&mut self.sessions);
                 for info in list {
@@ -466,24 +549,39 @@ impl State {
                     self.sessions.insert(id, sess);
                 }
                 self.forgotten.extend(old.keys().map(|id| id.0));
+                self.restore_saved_layouts();
                 self.fix_focus();
                 self.focus_workspace_session(true);
             }
             HostMsg::SessionCreated(info) => {
                 let id = info.id;
-                let name = info.name.clone();
+                let key = (info.group.clone(), info.name.clone());
+                let (project, parent) = (info.group.clone().unwrap_or_default(), info.parent);
+                let is_new = !self.sessions.contains_key(&id);
                 match self.sessions.get_mut(&id) {
                     Some(s) => s.info = info,
                     None => {
                         self.sessions.insert(id, Sess::new(info));
                     }
                 }
-                if self.pending_focus.as_deref() == Some(name.as_str()) {
+                let asked = self.pending_focus.as_ref() == Some(&key);
+                let place = if asked {
+                    self.pending_place.take()
+                } else {
+                    None
+                };
+                if is_new {
+                    let source = place.or(parent.map(|p| (p, Side::Down)));
+                    self.place_new_tab(&project, id, source);
+                }
+                let prev = self.focused;
+                if asked {
                     self.pending_focus = None;
                     self.focused = Some(id);
                 } else if self.focused.is_none() {
                     self.focused = Some(id);
                 }
+                self.place_focus(prev);
                 self.focus_workspace_session(false);
             }
             HostMsg::SessionState { session, state } => {
@@ -625,7 +723,34 @@ impl State {
             HostMsg::SessionCwd { session, cwd } => {
                 if let Some(s) = self.sessions.get_mut(&session) {
                     s.info.cwd = Some(cwd);
+                    s.git_asked = None;
                 }
+            }
+            HostMsg::GitStatus { session, info } => {
+                if self.git_enabled
+                    && let Some(s) = self.sessions.get_mut(&session)
+                {
+                    s.git = info;
+                }
+            }
+            HostMsg::GitBranches {
+                session,
+                local,
+                remote,
+                worktrees,
+            } => {
+                if self.git_enabled {
+                    let branches = Branches {
+                        local,
+                        remote,
+                        worktrees,
+                    };
+                    self.git_branches.insert(session, branches);
+                    self.git_events.push(GitEvent::Branches(session));
+                }
+            }
+            HostMsg::GitDone { session, result } => {
+                self.git_events.push(GitEvent::Done(session, result));
             }
         }
         self.close_search_if_orphaned();
@@ -698,9 +823,28 @@ impl State {
             return;
         }
         self.forgotten.push(id.0);
+        for s in self.sessions.values_mut() {
+            if s.info.parent == Some(id) {
+                s.info.parent = None;
+            }
+        }
         self.drop_hover_of(id);
         self.agents.retain(|_, a| a.session != id);
         self.attention.retain(|_, i| i.session != id);
+        for l in self.layouts.values_mut() {
+            if let Some(root) = l.root.take() {
+                l.root = layout::remove(root, id);
+            }
+            if l.root.is_none() {
+                l.custom = false;
+            }
+        }
+        for order in self.tab_order.values_mut() {
+            order.retain(|t| *t != id);
+        }
+        self.tab_order.retain(|_, o| !o.is_empty());
+        self.layouts_changed += 1;
+        let prev = self.focused;
         if self.focused == Some(id) {
             self.focused = self
                 .sessions
@@ -709,6 +853,52 @@ impl State {
                 .map(|(k, _)| *k);
         }
         self.fix_focus();
+        self.place_focus(prev);
+    }
+
+    /// In a custom layout, a new tab lands on `side` of `source` when that is a pane of the tree;
+    /// otherwise it stays hidden.
+    fn place_new_tab(&mut self, project: &str, id: SessionId, source: Option<(SessionId, Side)>) {
+        let Some(l) = self.layouts.get_mut(project).filter(|l| l.custom) else {
+            return;
+        };
+        let Some(root) = l.root.take() else {
+            return;
+        };
+        self.layouts_changed += 1;
+        l.root = Some(match source {
+            Some((src, side)) if layout::contains(&root, src) => {
+                layout::insert_beside(Some(root), src, id, side)
+            }
+            _ => root,
+        });
+    }
+
+    /// Keeps the focused tab on screen in a custom layout: a hidden tab that takes the focus
+    /// replaces the pane that had it (ADR-0013 §3). `prev` is the tab that was focused before;
+    /// without it in the tree the last pane gives way.
+    fn place_focus(&mut self, prev: Option<SessionId>) {
+        let (Some(f), Some(project)) = (self.focused, self.active_project()) else {
+            return;
+        };
+        let Some(l) = self.layouts.get_mut(&project).filter(|l| l.custom) else {
+            return;
+        };
+        let Some(root) = l.root.take() else {
+            return;
+        };
+        if layout::contains(&root, f) {
+            l.root = Some(root);
+            return;
+        }
+        self.layouts_changed += 1;
+        let old = prev
+            .filter(|p| layout::contains(&root, *p))
+            .or_else(|| layout::leaves(&root).last().copied());
+        l.root = Some(match old {
+            Some(o) => layout::replace(root, o, f),
+            None => root,
+        });
     }
 
     /// Makes sure the focus points to an existing session when there is one.
@@ -716,6 +906,146 @@ impl State {
         if self.focused.is_none_or(|f| !self.sessions.contains_key(&f)) {
             self.focused = self.sessions.keys().next().copied();
         }
+    }
+
+    /// The Git answers received since the last call, oldest first.
+    pub fn take_git_events(&mut self) -> Vec<GitEvent> {
+        std::mem::take(&mut self.git_events)
+    }
+
+    /// The last `GitBranches` answer for `session`.
+    pub fn git_branches(&self, session: SessionId) -> Option<&Branches> {
+        self.git_branches.get(&session)
+    }
+
+    /// What the switcher of `session` starts from; `None` without Git info or the host's `"git"`
+    /// feature.
+    pub fn switcher_seed(&self, session: SessionId) -> Option<Seed> {
+        let s = self.sessions.get(&session)?;
+        let info = s.git.as_ref().filter(|_| self.git_enabled)?;
+        Some(Seed {
+            session,
+            root: info.root.clone(),
+            chip: GitChip::from(info),
+            kind: s.info.kind.clone(),
+            home: self.home.clone(),
+        })
+    }
+
+    /// Whether the focused session has Git info to switch branches with.
+    pub fn focused_has_git(&self) -> bool {
+        self.focused.is_some_and(|id| self.git_chip(id).is_some())
+    }
+
+    /// The agents Working or WaitingForInput in a session whose repository is `session`'s, in
+    /// agent order. A switch changes the files under all of them.
+    pub fn busy_agents(&self, session: SessionId) -> Vec<BusyAgent> {
+        let root = match self.sessions.get(&session).and_then(|s| s.git.as_ref()) {
+            Some(info) if self.git_enabled => info.root.as_str(),
+            _ => return Vec::new(),
+        };
+        self.agents
+            .values()
+            .filter(|a| matches!(a.state, AgentState::Working | AgentState::WaitingForInput))
+            .filter_map(|a| {
+                let s = self.sessions.get(&a.session)?;
+                let info = s.git.as_ref()?;
+                same_path(&info.root, root).then(|| BusyAgent {
+                    kind: a.kind.0.clone(),
+                    session: session_label(s.info.group.as_deref().unwrap_or(""), &s.info.name),
+                    waiting: a.state == AgentState::WaitingForInput,
+                })
+            })
+            .collect()
+    }
+
+    /// Records whether the connected host has [`FEATURE_GIT`]. Every connection starts from
+    /// nothing: the answers and request times of the previous host are dropped.
+    pub fn set_git_enabled(&mut self, enabled: bool) {
+        self.git_enabled = enabled;
+        self.git_branches.clear();
+        for s in self.sessions.values_mut() {
+            s.git = None;
+            s.git_asked = None;
+        }
+    }
+
+    /// Makes every session's Git status due at the next [`State::git_requests`]: the window
+    /// regained focus, so the chips may be stale.
+    pub fn git_refresh_all(&mut self) {
+        for s in self.sessions.values_mut() {
+            s.git_asked = None;
+        }
+    }
+
+    /// Sessions whose Git state is shown: the visible panes, and the first top-level tab of each
+    /// project for the sidebar. Only running sessions: a finished one has no folder to watch.
+    fn git_targets(&self) -> Vec<SessionId> {
+        let mut out = self.visible();
+        let mut seen = BTreeSet::new();
+        for (id, depth) in self.sidebar_order() {
+            let Some(s) = self.sessions.get(&id) else {
+                continue;
+            };
+            let group = s.info.group.as_deref().unwrap_or_default();
+            if depth == 0 && !group.is_empty() && seen.insert(group) && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out.retain(|id| {
+            self.sessions
+                .get(id)
+                .is_some_and(|s| s.info.state == SessionState::Running)
+        });
+        out
+    }
+
+    /// The `GitStatus` requests due at `now`, and records them as asked. A session never asked, or
+    /// whose folder changed, is due at once; otherwise every [`GIT_POLL`] while the window has
+    /// focus. Nothing when the host lacks [`FEATURE_GIT`].
+    pub fn git_requests(&mut self, now: Instant, window_focused: bool) -> Vec<ClientMsg> {
+        if !self.git_enabled {
+            return Vec::new();
+        }
+        let due = |s: &Sess| match s.git_asked {
+            None => true,
+            Some(at) => window_focused && now.saturating_duration_since(at) >= GIT_POLL,
+        };
+        // Cheap exit: this runs after every host message.
+        if !self.sessions.values().any(due) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for id in self.git_targets() {
+            if let Some(s) = self.sessions.get_mut(&id)
+                && due(s)
+            {
+                s.git_asked = Some(now);
+                out.push(ClientMsg::GitStatus { session: id });
+            }
+        }
+        out
+    }
+
+    /// The instant the next poll falls due, for the app to wake at; `None` while the window is
+    /// unfocused or Git is off, since polling only runs with focus.
+    pub fn git_deadline(&self, window_focused: bool) -> Option<Instant> {
+        if !self.git_enabled || !window_focused {
+            return None;
+        }
+        self.git_targets()
+            .into_iter()
+            .filter_map(|id| self.sessions.get(&id)?.git_asked)
+            .map(|at| at + GIT_POLL)
+            .min()
+    }
+
+    /// The branch chip of `id`, built from its last answer.
+    fn git_chip(&self, id: SessionId) -> Option<GitChip> {
+        if !self.git_enabled {
+            return None;
+        }
+        self.sessions.get(&id)?.git.as_ref().map(GitChip::from)
     }
 
     /// The connection to the host dropped: engines stay for display but nothing is attached.
@@ -739,32 +1069,196 @@ impl State {
 
     // ----- visibility and attachment ---------------------------------------------------------
 
-    /// Session ids in sidebar order: by workspace, then id.
+    /// Session ids in sidebar order, see [`State::sidebar_order`].
     pub fn ordered_ids(&self) -> Vec<SessionId> {
-        let mut v: Vec<_> = self
-            .sessions
-            .values()
-            .map(|s| (split_name(&s.info.name).0.to_string(), s.info.id))
-            .collect();
-        v.sort();
-        v.into_iter().map(|(_, id)| id).collect()
+        self.sidebar_order().into_iter().map(|(id, _)| id).collect()
     }
 
-    /// Sessions shown in the centre, in pane order. Focus: the focused one. Grid: the focused
-    /// session and the ones after it by id, up to four (the last four when fewer follow).
-    pub fn visible(&self) -> Vec<SessionId> {
-        let Some(f) = self.focused.filter(|f| self.sessions.contains_key(f)) else {
-            return Vec::new();
-        };
-        match self.layout {
-            LayoutMode::Focus => vec![f],
-            LayoutMode::Grid => {
-                let ids: Vec<_> = self.sessions.keys().copied().collect();
-                let i = ids.iter().position(|id| *id == f).unwrap_or(0);
-                let start = i.min(ids.len().saturating_sub(GRID_MAX));
-                ids[start..].iter().copied().take(GRID_MAX).collect()
+    /// Sessions in sidebar order with their indent depth: projects by name, ungrouped sessions
+    /// last; in a project the top-level tabs in their saved order (see [`State::move_tab`]; tabs
+    /// not in it follow by id), each followed depth-first by its children (by id).
+    /// A session whose parent is unknown or in another group is a top-level tab. Depth stops
+    /// at [`MAX_DEPTH`].
+    pub fn sidebar_order(&self) -> Vec<(SessionId, u8)> {
+        let mut blocks: BTreeMap<&str, Vec<&Sess>> = BTreeMap::new();
+        let mut ungrouped = Vec::new();
+        for s in self.sessions.values() {
+            match s.info.group.as_deref() {
+                Some(g) => blocks.entry(g).or_default().push(s),
+                None => ungrouped.push(s),
             }
         }
+        let mut out = Vec::with_capacity(self.sessions.len());
+        for (name, block) in blocks.into_iter().chain(std::iter::once(("", ungrouped))) {
+            let mut roots = Vec::new();
+            let mut children: BTreeMap<SessionId, Vec<SessionId>> = BTreeMap::new();
+            for s in &block {
+                match self.parent_in_group(s) {
+                    Some(p) => children.entry(p).or_default().push(s.info.id),
+                    None => roots.push(s.info.id),
+                }
+            }
+            if let Some(order) = self.tab_order.get(name) {
+                roots.sort_by_key(|id| {
+                    (
+                        order.iter().position(|t| t == id).unwrap_or(usize::MAX),
+                        *id,
+                    )
+                });
+            }
+            let mut stack: Vec<_> = roots.into_iter().rev().map(|id| (id, 0u8)).collect();
+            while let Some((id, depth)) = stack.pop() {
+                out.push((id, depth));
+                let next = (depth + 1).min(MAX_DEPTH);
+                stack.extend(
+                    children
+                        .get(&id)
+                        .into_iter()
+                        .flatten()
+                        .rev()
+                        .map(|c| (*c, next)),
+                );
+            }
+        }
+        out
+    }
+
+    /// The parent of `s` when it is a session of the same group the UI knows.
+    fn parent_in_group(&self, s: &Sess) -> Option<SessionId> {
+        let p = self.sessions.get(&s.info.parent?)?;
+        (p.info.group == s.info.group).then_some(p.info.id)
+    }
+
+    /// Colour of a project: the one set on its oldest session that has one, else the stable
+    /// colour of its name.
+    pub fn project_color(&self, group: &str) -> ProjectColor {
+        self.sessions
+            .values()
+            .filter(|s| s.info.group.as_deref() == Some(group))
+            .find_map(|s| s.info.color)
+            .unwrap_or_else(|| ProjectColor::for_group(group))
+    }
+
+    /// Collapses or expands a project block. The focus stays where it is.
+    pub fn toggle_group(&mut self, group: &str) {
+        if !self.collapsed.remove(group) {
+            self.collapsed.insert(group.to_owned());
+        }
+    }
+
+    /// Group of the focused session (`""` when ungrouped); `None` without a focused session.
+    fn active_project(&self) -> Option<String> {
+        let s = self.sessions.get(&self.focused?)?;
+        Some(s.info.group.clone().unwrap_or_default())
+    }
+
+    /// The top-level tab that `id` belongs to: itself, or the ancestor a sub-agent hangs from.
+    pub fn top_level_of(&self, id: SessionId) -> Option<SessionId> {
+        let mut cur = self.sessions.get(&id)?;
+        for _ in 0..self.sessions.len() {
+            match self.parent_in_group(cur) {
+                Some(p) => cur = self.sessions.get(&p)?,
+                None => return Some(cur.info.id),
+            }
+        }
+        None
+    }
+
+    /// Moves the top-level tab of `id` in the active project before the top-level tab of `before`
+    /// (`None`: to the end). Sub-agents travel with their parent. Does nothing when either session
+    /// is unknown or not in the active project, or the order would not change.
+    pub fn move_tab(&mut self, id: SessionId, before: Option<SessionId>) {
+        let Some(project) = self.active_project() else {
+            return;
+        };
+        let depths: BTreeMap<SessionId, u8> = self.sidebar_order().into_iter().collect();
+        let in_project = |s: &Self, t: SessionId| {
+            s.sessions
+                .get(&t)
+                .is_some_and(|x| x.info.group.as_deref().unwrap_or_default() == project)
+        };
+        let Some(source) = self.top_level_of(id).filter(|t| in_project(self, *t)) else {
+            return;
+        };
+        let before = match before {
+            None => None,
+            Some(b) => match self.top_level_of(b).filter(|t| in_project(self, *t)) {
+                Some(t) => Some(t),
+                None => return,
+            },
+        };
+        let current: Vec<SessionId> = self
+            .project_tabs(&project)
+            .into_iter()
+            .filter(|t| depths.get(t) == Some(&0))
+            .collect();
+        let mut order = current.clone();
+        order.retain(|t| *t != source);
+        let at = before
+            .and_then(|b| order.iter().position(|t| *t == b))
+            .unwrap_or(order.len());
+        order.insert(at, source);
+        if order != current {
+            self.tab_order.insert(project, order);
+            self.layouts_changed += 1;
+        }
+    }
+
+    /// The sessions of `project` in sidebar order (`""` is the ungrouped ones).
+    pub fn project_tabs(&self, project: &str) -> Vec<SessionId> {
+        self.sidebar_order()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| {
+                self.sessions
+                    .get(id)
+                    .is_some_and(|s| s.info.group.as_deref().unwrap_or_default() == project)
+            })
+            .collect()
+    }
+
+    /// Records the panes' area, the gap between panes and the smallest pane, in physical pixels.
+    /// A preset layout drops panes that would not fit.
+    pub fn set_layout_area(&mut self, area: Rect, gap: f32, min: (f32, f32)) {
+        self.area = Some((area, gap, min));
+    }
+
+    /// Split tree of the active project. A custom tree loses the leaves that no longer belong to
+    /// the project; a preset is rebuilt from the project's tabs.
+    pub fn current_tree(&self) -> Option<Node> {
+        let project = self.active_project()?;
+        let tabs = self.project_tabs(&project);
+        let l = self.layouts.get(&project).cloned().unwrap_or_default();
+        if l.custom
+            && let Some(mut root) = l.root
+        {
+            for leaf in layout::leaves(&root) {
+                if !tabs.contains(&leaf) {
+                    match layout::remove(root, leaf) {
+                        Some(r) => root = r,
+                        None => return self.preset_tree(l.preset, &tabs),
+                    }
+                }
+            }
+            return Some(root);
+        }
+        self.preset_tree(l.preset, &tabs)
+    }
+
+    fn preset_tree(&self, preset: Preset, tabs: &[SessionId]) -> Option<Node> {
+        match self.area {
+            Some((area, gap, min)) => {
+                layout::build_fitting(preset, tabs, self.focused, area, gap, min)
+            }
+            None => layout::build(preset, tabs, self.focused, MAX_PANES),
+        }
+    }
+
+    /// Sessions shown in the centre, in pane order: the panes of the active project's layout.
+    pub fn visible(&self) -> Vec<SessionId> {
+        self.current_tree()
+            .map(|t| layout::leaves(&t))
+            .unwrap_or_default()
     }
 
     /// Attaches visible sessions that are not attached and detaches the ones that left the view.
@@ -801,8 +1295,15 @@ impl State {
         out
     }
 
+    /// While frozen, [`State::resize_visible`] only records the sizes the layout asks for. Nothing
+    /// is applied on unfreezing: the next `resize_visible` sends one `Resize` per pane whose size
+    /// changed, which is how a divider drag resizes the terminals once, on release.
+    pub fn set_resize_frozen(&mut self, frozen: bool) {
+        self.resize_frozen = frozen;
+    }
+
     /// Applies the pane sizes of the layout (`sizes` in [`State::visible`] order). Visible
-    /// sessions whose size changed are resized locally and on the host.
+    /// sessions whose size changed are resized locally and on the host, unless frozen.
     pub fn resize_visible(&mut self, sizes: &[(SessionId, Size)]) -> Vec<ClientMsg> {
         let visible = self.visible();
         let mut out = Vec::new();
@@ -814,7 +1315,7 @@ impl State {
                 continue;
             };
             s.desired = Some(*size);
-            if s.size != *size {
+            if !self.resize_frozen && s.size != *size {
                 s.size = *size;
                 if let Some(e) = s.engine.as_mut() {
                     e.resize(size.cols, size.rows);
@@ -835,7 +1336,9 @@ impl State {
         if !self.sessions.contains_key(&id) || self.focused == Some(id) {
             return false;
         }
+        let prev = self.focused;
         self.focused = Some(id);
+        self.place_focus(prev);
         self.selection = None;
         self.drag = None;
         self.close_search_if_orphaned();
@@ -877,12 +1380,156 @@ impl State {
         self.focus(ids[next])
     }
 
-    /// Switches between focus and grid layouts.
-    pub fn toggle_layout(&mut self) {
-        self.layout = match self.layout {
-            LayoutMode::Focus => LayoutMode::Grid,
-            LayoutMode::Grid => LayoutMode::Focus,
+    /// Next preset for the active project; the layout is rebuilt from it.
+    pub fn cycle_preset(&mut self) {
+        self.layouts_changed += 1;
+        if let Some(l) = self.active_layout_mut() {
+            let next = l.preset.next();
+            *l = Layout {
+                preset: next,
+                custom: false,
+                root: None,
+            };
+        }
+    }
+
+    /// Applies `preset` to the active project, dropping any custom arrangement.
+    pub fn set_preset(&mut self, preset: Preset) {
+        self.layouts_changed += 1;
+        if let Some(l) = self.active_layout_mut() {
+            *l = Layout {
+                preset,
+                custom: false,
+                root: None,
+            };
+        }
+    }
+
+    /// Stores a hand-made tree for the active project; it keeps its shape from now on.
+    pub fn set_custom_tree(&mut self, root: Node) {
+        self.layouts_changed += 1;
+        if let Some(l) = self.active_layout_mut() {
+            l.custom = true;
+            l.root = Some(root);
+        }
+    }
+
+    /// Docks `source` (a pane or a hidden tab of the active project) on `target` and focuses it:
+    /// beside it for an edge, in its place (a swap, when `source` is a pane) for the centre.
+    /// Returns false, changing nothing, when there is no tree, `source` or `target` do not belong
+    /// to it, the result would show more than [`MAX_PANES`] panes, or an edge drop would push a
+    /// pane below the minimum size.
+    pub fn dock(&mut self, source: SessionId, target: SessionId, zone: DropZone) -> bool {
+        let Some(tree) = self.current_tree() else {
+            return false;
         };
+        if source == target
+            || !layout::contains(&tree, target)
+            || !self.project_tabs_of_active().contains(&source)
+        {
+            return false;
+        }
+        let docked = layout::dock(tree, source, target, zone);
+        let edge = matches!(zone, DropZone::Edge(_));
+        if layout::leaves(&docked).len() > MAX_PANES || (edge && !self.fits(&docked)) {
+            return false;
+        }
+        self.set_custom_tree(docked);
+        self.focus(source);
+        true
+    }
+
+    /// Prepares the layout for a split: it becomes custom, so the session that is about to be
+    /// created lands on `side` of the pane that asked for it. Call after
+    /// [`State::new_session_spec`]. Does nothing when no session was asked for.
+    pub fn split_pending(&mut self, side: Side) {
+        let Some((_, s)) = self.pending_place.as_mut() else {
+            return;
+        };
+        *s = side;
+        let custom = self
+            .active_project()
+            .and_then(|p| self.layouts.get(&p))
+            .is_some_and(|l| l.custom);
+        if !custom && let Some(tree) = self.current_tree() {
+            self.set_custom_tree(tree);
+        }
+    }
+
+    fn project_tabs_of_active(&self) -> Vec<SessionId> {
+        self.active_project()
+            .map(|p| self.project_tabs(&p))
+            .unwrap_or_default()
+    }
+
+    /// Whether every pane of `tree` reaches the minimum size; true while the area is unknown.
+    fn fits(&self, tree: &Node) -> bool {
+        let Some((area, gap, min)) = self.area else {
+            return true;
+        };
+        layout::rects(tree, area, gap)
+            .iter()
+            .all(|(_, r)| r.w >= min.0 && r.h >= min.1)
+    }
+
+    /// Counts layout changes since the state was created; compare two readings to see whether
+    /// anything changed.
+    pub fn layouts_changed(&self) -> u64 {
+        self.layouts_changed
+    }
+
+    /// What `layouts.json` should hold: the live layouts plus the saved ones of projects with no
+    /// session yet.
+    pub fn layouts_snapshot(&self) -> SavedFile {
+        let mut file = layout_store::to_saved(&self.layouts, &self.tab_order, |id| {
+            self.sessions.get(&id).map(|s| s.info.name.clone())
+        });
+        for (project, saved) in &self.unrestored {
+            file.projects
+                .entry(project.clone())
+                .or_insert_with(|| saved.clone());
+        }
+        file
+    }
+
+    /// Keeps `saved` until the first full session list, which is when the sessions to match are
+    /// known.
+    pub fn set_saved_layouts(&mut self, saved: SavedFile) {
+        self.unrestored = saved.projects;
+        self.restore_pending = true;
+    }
+
+    fn restore_saved_layouts(&mut self) {
+        if !std::mem::take(&mut self.restore_pending) {
+            return;
+        }
+        let sessions: Vec<_> = self
+            .sessions
+            .values()
+            .map(|s| (s.info.id, s.info.group.clone(), s.info.name.clone()))
+            .collect();
+        let has = |p: &str| {
+            sessions
+                .iter()
+                .any(|(_, g, _)| g.as_deref().unwrap_or("") == p)
+        };
+        for project in self.unrestored.keys().cloned().collect::<Vec<_>>() {
+            if has(&project)
+                && let Some(saved) = self.unrestored.remove(&project)
+            {
+                let l = layout_store::restore(&saved, &project, &sessions);
+                let order = layout_store::restore_order(&saved, &project, &sessions);
+                if !order.is_empty() {
+                    self.tab_order.insert(project.clone(), order);
+                }
+                self.layouts.insert(project, l);
+            }
+        }
+    }
+
+    fn active_layout_mut(&mut self) -> Option<&mut Layout> {
+        let project = self.active_project()?;
+        Some(self.layouts.entry(project).or_default())
     }
 
     /// Shows or hides the right panel.
@@ -913,18 +1560,24 @@ impl State {
     }
 
     /// Spec of a new session running `shell` (a `menel.toml` shell value); the next created
-    /// session with that name takes focus. `name` is wanted: a taken one gets `-2`, `-3`, ...
-    /// `cwd` is as typed by the user; `home` is the user's home on this machine.
+    /// session with that group and name takes focus. `name` is wanted: one taken within `group`
+    /// gets `-2`, `-3`, ... `cwd` is as typed by the user; `home` is the user's home on this
+    /// machine.
     pub fn new_session_spec(
         &mut self,
         os: &str,
         shell: &str,
         cwd: Option<&str>,
         name: Option<&str>,
+        group: Option<&str>,
         home: Option<&str>,
     ) -> SessionSpec {
         let (kind, program, args) = menel_workspace::resolve_shell(shell, os);
-        let free = |n: &String| self.sessions.values().all(|s| s.info.name != *n);
+        let free = |n: &String| {
+            self.sessions
+                .values()
+                .all(|s| s.info.group.as_deref() != group || s.info.name != *n)
+        };
         let name = match name {
             Some(n) => std::iter::once(n.to_owned())
                 .chain((2u32..).map(|i| format!("{n}-{i}")))
@@ -935,7 +1588,9 @@ impl State {
                 .find(free)
                 .unwrap_or_default(),
         };
-        self.pending_focus = Some(name.clone());
+        let group = group.map(str::to_owned);
+        self.pending_focus = Some((group.clone(), name.clone()));
+        self.pending_place = self.focused.map(|f| (f, Side::Down));
         let cwd = cwd.map(str::trim).filter(|c| !c.is_empty());
         let cwd = match (&kind, cwd) {
             // A new session starts in the user's home, not wherever the app happens to have been
@@ -964,6 +1619,10 @@ impl State {
             cwd,
             env: Vec::new(),
             size: NEW_SESSION_SIZE,
+            group,
+            parent: None,
+            declared: false,
+            color: None,
         }
     }
 
@@ -971,20 +1630,58 @@ impl State {
         self.home = home;
     }
 
-    /// What "New session here" needs, from the focused session: the shell that gives the same
-    /// kind of session, its folder and the folder as displayed. `None` while the session is
-    /// finished or has not reported a folder. `env_shell` is the `SHELL` value, read by the app.
-    pub fn here(
+    /// What "New tab here" needs, from the focused session; `None` without one. `env_shell` is
+    /// the `SHELL` value, read by the app.
+    pub fn here(&self, default_shell: &str, env_shell: Option<&str>, os: &str) -> Option<Here> {
+        let s = self.sessions.get(&self.focused?)?;
+        Some(self.here_of(s, default_shell, env_shell, os))
+    }
+
+    /// Like [`State::here`] for the session `id`, which need not be the focused one.
+    pub fn here_for(
         &self,
+        id: SessionId,
         default_shell: &str,
         env_shell: Option<&str>,
         os: &str,
-    ) -> Option<(String, String, String)> {
-        let s = self.sessions.get(&self.focused?)?;
-        let cwd = s.info.cwd.as_deref().filter(|c| !c.is_empty())?;
-        if !is_active(s.info.state) {
-            return None;
+    ) -> Option<Here> {
+        let s = self.sessions.get(&id)?;
+        Some(self.here_of(s, default_shell, env_shell, os))
+    }
+
+    /// Like [`State::here`] for the `+` of a project block: the focused session when it is in
+    /// `group`, else the newest running one of the group, else the default shell in no folder.
+    pub fn here_in(
+        &self,
+        group: &str,
+        default_shell: &str,
+        env_shell: Option<&str>,
+        os: &str,
+    ) -> Here {
+        let in_group = |s: &&Sess| s.info.group.as_deref() == Some(group);
+        let source = self
+            .focused
+            .and_then(|f| self.sessions.get(&f))
+            .filter(in_group)
+            .or_else(|| {
+                self.sessions
+                    .values()
+                    .rev()
+                    .filter(in_group)
+                    .find(|s| is_active(s.info.state))
+            });
+        match source {
+            Some(s) => self.here_of(s, default_shell, env_shell, os),
+            None => Here {
+                shell: default_shell.to_owned(),
+                cwd: None,
+                shown: None,
+                group: Some(group.to_owned()),
+            },
         }
+    }
+
+    fn here_of(&self, s: &Sess, default_shell: &str, env_shell: Option<&str>, os: &str) -> Here {
         let shell = match &s.info.kind {
             SessionKind::Wsl { distro } if distro.is_empty() => "wsl".to_owned(),
             SessionKind::Wsl { distro } => format!("wsl:{distro}"),
@@ -999,8 +1696,17 @@ impl State {
                 }
             }
         };
-        let shown = display_folder(cwd, &s.info.kind, self.home.as_deref());
-        Some((shell, cwd.to_owned(), shown))
+        let cwd = s
+            .info
+            .cwd
+            .as_deref()
+            .filter(|c| !c.is_empty() && is_active(s.info.state));
+        Here {
+            shell,
+            cwd: cwd.map(str::to_owned),
+            shown: cwd.map(|c| display_folder(c, &s.info.kind, self.home.as_deref())),
+            group: s.info.group.clone(),
+        }
     }
 
     /// Whether the focused session is still running, so closing it destroys work and needs the
@@ -1031,20 +1737,23 @@ impl State {
     /// Checks a new name for the focused session; `Ok(None)` when it is already the name.
     pub fn rename_focused(&self, name: &str) -> Result<Option<ClientMsg>, String> {
         let session = self.focused.ok_or("No session to rename")?;
-        let current = &self
+        let info = &self
             .sessions
             .get(&session)
             .ok_or("No session to rename")?
-            .info
-            .name;
-        if current.contains('/') {
+            .info;
+        if info.declared {
             return Err("Workspace sessions keep the name from menel.toml".into());
         }
         let name = check_session_name(name)?;
-        if name == *current {
+        if name == info.name {
             return Ok(None);
         }
-        if self.sessions.values().any(|s| s.info.name == name) {
+        if self
+            .sessions
+            .values()
+            .any(|s| s.info.group == info.group && s.info.name == name)
+        {
             return Err("Name already in use".into());
         }
         Ok(Some(ClientMsg::Rename { session, name }))
@@ -1059,7 +1768,8 @@ impl State {
     // ----- workspace ---------------------------------------------------------------------------
 
     /// Records the workspace given with `--workspace`: its name is shown at the top of the
-    /// sidebar and the session named `first` (host name) takes the focus once it exists.
+    /// sidebar and the session named `first` in the workspace's group takes the focus once it
+    /// exists.
     pub fn set_workspace(&mut self, name: String, first: Option<String>) {
         self.workspace = Some(WorkspaceInfo {
             name,
@@ -1071,13 +1781,21 @@ impl State {
     /// Focuses the workspace's first session when it is there. From a full session list only a
     /// live session counts (a finished one is about to be spawned again).
     fn focus_workspace_session(&mut self, from_list: bool) {
-        let Some(target) = self.workspace.as_ref().and_then(|w| w.focus_on.clone()) else {
+        let Some((group, target)) = self
+            .workspace
+            .as_ref()
+            .and_then(|w| Some((w.name.clone(), w.focus_on.clone()?)))
+        else {
             return;
         };
         let found = self
             .sessions
             .values()
-            .filter(|s| s.info.name == target && (!from_list || is_active(s.info.state)))
+            .filter(|s| {
+                s.info.group.as_deref() == Some(group.as_str())
+                    && s.info.name == target
+                    && (!from_list || is_active(s.info.state))
+            })
             .map(|s| s.info.id)
             .min();
         if let Some(id) = found {
@@ -1426,21 +2144,24 @@ impl State {
         if let Some(s) = focused.and_then(|f| self.sessions.get_mut(&f)) {
             s.bell = false;
         }
-        let visible = self.visible();
+        let tree = self.current_tree();
+        let visible = tree.as_ref().map(layout::leaves).unwrap_or_default();
+        let tab_bar = self.tab_bar(&visible);
 
-        let sessions = self
-            .ordered_ids()
+        let sessions: Vec<SessionRow> = self
+            .sidebar_order()
             .into_iter()
-            .filter_map(|id| self.sessions.get(&id))
-            .map(|s| {
-                let (group, name) = split_name(&s.info.name);
+            .filter_map(|(id, depth)| Some((self.sessions.get(&id)?, depth)))
+            .map(|(s, depth)| {
                 let (dot, status, agent) = self.dot_status_agent(s);
                 SessionRow {
+                    depth,
+                    parent: self.parent_in_group(s),
                     status,
                     cpu_history: s.cpu_history.iter().copied().collect(),
                     id: s.info.id,
-                    group: group.to_string(),
-                    name: name.to_string(),
+                    group: s.info.group.clone().unwrap_or_default(),
+                    name: s.info.name.clone(),
                     kind_label: kind_label(&s.info.kind),
                     dot,
                     agent,
@@ -1458,21 +2179,33 @@ impl State {
             })
             .collect();
 
+        let projects = self.project_views(&sessions);
+
         let mut panes = Vec::new();
         for id in &visible {
             let Some(s) = self.sessions.get(id) else {
                 continue;
             };
             let (dot, status, agent) = self.dot_status_agent(s);
-            let title = s
+            let group = s.info.group.as_deref().unwrap_or_default();
+            let name = s.info.name.as_str();
+            let title = session_label(group, name);
+            let project = s
+                .info
+                .group
+                .as_ref()
+                .map(|g| (g.clone(), self.project_color(g)));
+            let program_title = s
                 .title
-                .clone()
-                .unwrap_or_else(|| split_name(&s.info.name).1.to_string());
-            panes.push((*id, title, dot, status, agent));
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && *t != name && *t != s.info.name)
+                .map(str::to_owned);
+            panes.push((*id, title, project, program_title, dot, status, agent));
         }
         let panes = panes
             .into_iter()
-            .map(|(id, title, dot, status, agent)| {
+            .map(|(id, title, project, program_title, dot, status, agent)| {
                 let (kind, cpu_pct, rss_bytes) = self
                     .sessions
                     .get(&id)
@@ -1529,12 +2262,15 @@ impl State {
                     rss_bytes,
                     session: id,
                     title,
+                    project,
+                    program_title,
                     dot,
                     status,
                     grid,
                     note,
                     focused: focused == Some(id),
                     flash,
+                    git: self.git_chip(id),
                 }
             })
             .collect();
@@ -1595,7 +2331,9 @@ impl State {
                 .as_ref()
                 .map_or_else(String::new, |w| w.name.clone()),
             host: self.host.clone(),
-            layout: self.layout,
+            layout: tree,
+            tab_bar,
+            projects,
             sessions,
             panes,
             attention,
@@ -1610,7 +2348,84 @@ impl State {
             search: self.search.as_ref().map(Search::view),
             // The app fills this in, like the palette.
             update: UpdateView::default(),
+            // Both belong to the app, which owns the mouse drag and the picker.
+            drop_preview: None,
+            tab_insert: None,
+            picker: None,
         }
+    }
+
+    /// The tab bar of the active project; `visible` are the tabs in its layout.
+    fn tab_bar(&self, visible: &[SessionId]) -> Option<TabBarView> {
+        let project = self.active_project()?;
+        let l = self.layouts.get(&project).cloned().unwrap_or_default();
+        let grouped = !project.is_empty();
+        let depths: BTreeMap<SessionId, u8> = self.sidebar_order().into_iter().collect();
+        let tabs = self
+            .project_tabs(&project)
+            .into_iter()
+            .filter_map(|id| {
+                let s = self.sessions.get(&id)?;
+                Some(TabView {
+                    id,
+                    name: s.info.name.clone(),
+                    dot: self.dot_status_agent(s).0,
+                    depth: depths.get(&id).copied().unwrap_or(0),
+                    hidden: !visible.contains(&id),
+                    focused: self.focused == Some(id),
+                })
+            })
+            .collect();
+        Some(TabBarView {
+            monogram: monogram(&project),
+            color: grouped.then(|| self.project_color(&project)),
+            project,
+            tabs,
+            preset: l.preset,
+            custom: l.custom,
+        })
+    }
+
+    /// Sidebar blocks for `rows`, which are in [`State::sidebar_order`].
+    fn project_views(&self, rows: &[SessionRow]) -> Vec<ProjectView> {
+        const SUMMARY_ORDER: [Dot; 6] = [
+            Dot::Working,
+            Dot::Waiting,
+            Dot::Failed,
+            Dot::Done,
+            Dot::Idle,
+            Dot::Starting,
+        ];
+        let mut views: Vec<ProjectView> = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            if i == 0 || rows[i - 1].group != row.group {
+                let grouped = !row.group.is_empty();
+                views.push(ProjectView {
+                    name: row.group.clone(),
+                    monogram: monogram(&row.group),
+                    color: grouped.then(|| self.project_color(&row.group)),
+                    collapsed: grouped && self.collapsed.contains(&row.group),
+                    tabs: 0,
+                    summary: Vec::new(),
+                    active: false,
+                    branch: grouped.then(|| self.git_chip(row.id)).flatten(),
+                    branch_session: grouped.then_some(row.id),
+                });
+            }
+            let view = views.last_mut().expect("a block was just pushed");
+            view.tabs += 1;
+            view.active |= row.focused;
+            if let Some(count) = view.summary.iter_mut().find(|(d, _)| *d == row.dot) {
+                count.1 += 1;
+            } else if SUMMARY_ORDER.contains(&row.dot) {
+                view.summary.push((row.dot, 1));
+            }
+        }
+        for view in &mut views {
+            view.summary
+                .sort_by_key(|(d, _)| SUMMARY_ORDER.iter().position(|o| o == d));
+        }
+        views
     }
 
     /// The earliest end of a bell flash still on screen at `now`, so the app wakes up then to
@@ -1650,6 +2465,24 @@ mod tests {
             pid: None,
             last_seq: 0,
             cwd: None,
+            group: None,
+            parent: None,
+            declared: false,
+            color: None,
+        }
+    }
+
+    fn ginfo(id: u64, name: &str, group: Option<&str>) -> SessionInfo {
+        SessionInfo {
+            group: group.map(str::to_owned),
+            ..info(id, name)
+        }
+    }
+
+    fn child(id: u64, name: &str, group: &str, parent: u64) -> SessionInfo {
+        SessionInfo {
+            parent: Some(SessionId(parent)),
+            ..ginfo(id, name, Some(group))
         }
     }
 
@@ -1731,35 +2564,82 @@ mod tests {
         let st = focused_with(wsl(), run, Some("/home/u/src"));
         assert_eq!(
             st.here("powershell", None, "windows"),
-            Some(("wsl:Ubuntu".into(), "/home/u/src".into(), "~/src".into()))
+            Some(Here {
+                shell: "wsl:Ubuntu".into(),
+                cwd: Some("/home/u/src".into()),
+                shown: Some("~/src".into()),
+                group: None
+            })
         );
         let st = focused_with(SessionKind::Native, run, Some(r"C:\Users\dev\x"));
         assert_eq!(
             st.here("pwsh", None, "windows"),
-            Some(("pwsh".into(), r"C:\Users\dev\x".into(), r"~\x".into()))
+            Some(Here {
+                shell: "pwsh".into(),
+                cwd: Some(r"C:\Users\dev\x".into()),
+                shown: Some(r"~\x".into()),
+                group: None
+            })
         );
         // A WSL default cannot open a native folder: fall back to the platform shell.
         assert_eq!(
-            st.here("wsl", None, "windows").map(|h| h.0),
+            st.here("wsl", None, "windows").map(|h| h.shell),
             Some("powershell".into())
         );
         assert_eq!(
-            st.here("wsl", Some("/bin/zsh"), "linux").map(|h| h.0),
+            st.here("wsl", Some("/bin/zsh"), "linux").map(|h| h.shell),
             Some("/bin/zsh".into())
         );
     }
 
     #[test]
-    fn here_needs_a_folder_and_a_live_session() {
-        let st = focused_with(SessionKind::Native, SessionState::Running, None);
-        assert_eq!(st.here("pwsh", None, "windows"), None);
+    fn here_without_a_folder_keeps_the_group() {
+        let mut st = focused_with(SessionKind::Native, SessionState::Running, None);
+        st.sessions.get_mut(&sid(1)).unwrap().info.group = Some("api".into());
+        let here = st.here("pwsh", None, "windows").unwrap();
+        assert_eq!(
+            (here.shell.as_str(), here.cwd, here.shown, here.group),
+            ("pwsh", None, None, Some("api".to_owned()))
+        );
         let st = focused_with(
             SessionKind::Native,
             SessionState::Exited(Some(0)),
             Some(r"C:\x"),
         );
-        assert_eq!(st.here("pwsh", None, "windows"), None);
+        let here = st.here("pwsh", None, "windows").unwrap();
+        assert_eq!((here.cwd, here.shown), (None, None));
         assert_eq!(State::new().here("pwsh", None, "windows"), None);
+    }
+
+    #[test]
+    fn here_in_prefers_the_focused_then_the_newest_active_tab_of_the_group() {
+        let mut st = State::new();
+        let mut a1 = ginfo(1, "a1", Some("a"));
+        a1.cwd = Some("/one".into());
+        let mut a2 = ginfo(2, "a2", Some("a"));
+        a2.cwd = Some("/two".into());
+        let mut a3 = ginfo(3, "a3", Some("a"));
+        a3.cwd = Some("/three".into());
+        a3.state = SessionState::Killed;
+        let mut b4 = ginfo(4, "b4", Some("b"));
+        b4.cwd = Some("/four".into());
+        st.apply(HostMsg::Sessions(vec![a1, a2, a3, b4]));
+        st.focus(sid(4));
+        let cwd = |st: &State, g: &str| st.here_in(g, "bash", None, "linux").cwd;
+        assert_eq!(cwd(&st, "a").as_deref(), Some("/two"));
+        assert_eq!(cwd(&st, "b").as_deref(), Some("/four"));
+        st.focus(sid(1));
+        assert_eq!(cwd(&st, "a").as_deref(), Some("/one"));
+        let empty = st.here_in("none", "bash", None, "linux");
+        assert_eq!(
+            empty,
+            Here {
+                shell: "bash".into(),
+                cwd: None,
+                shown: None,
+                group: Some("none".into())
+            }
+        );
     }
 
     #[test]
@@ -1782,6 +2662,7 @@ mod tests {
             "wsl:Ubuntu",
             Some("/home/u/src/api"),
             None,
+            None,
             Some(r"C:\Users\dev"),
         );
         assert_eq!(w.cwd.as_deref(), Some("/home/u/src/api"));
@@ -1790,10 +2671,11 @@ mod tests {
             "powershell",
             Some(r"C:\Users\dev\src"),
             None,
+            None,
             Some(r"C:\Users\dev"),
         );
         assert_eq!(n.cwd.as_deref(), Some(r"C:\Users\dev\src"));
-        let n = st.new_session_spec("windows", "powershell", Some("C:/src"), None, None);
+        let n = st.new_session_spec("windows", "powershell", Some("C:/src"), None, None, None);
         assert_eq!(n.cwd.as_deref(), Some("C:/src"));
     }
 
@@ -1802,6 +2684,7 @@ mod tests {
         st.apply(HostMsg::Sessions(
             (1..=n).map(|i| info(i, &format!("s{i}"))).collect(),
         ));
+        st.set_preset(Preset::Focus);
         st
     }
 
@@ -1892,19 +2775,391 @@ mod tests {
     }
 
     #[test]
-    fn grid_layout_shows_four_including_the_focused() {
-        let mut st = with_sessions(5);
-        st.layout = LayoutMode::Grid;
-        assert_eq!(st.visible(), vec![sid(1), sid(2), sid(3), sid(4)]);
+    fn pane_keeps_the_session_name_and_shows_the_program_title_apart() {
+        let mut st = State::new();
+        st.apply(HostMsg::SessionCreated(ginfo(
+            1,
+            "main",
+            Some("acl-financiero"),
+        )));
+        st.focus(sid(1));
+        st.sync_attachments();
+        let pane = |st: &mut State| st.view_model(Instant::now()).panes[0].clone();
+        assert_eq!(pane(&mut st).title, "acl-financiero › main");
+        assert_eq!(pane(&mut st).program_title, None);
+
+        st.apply(snapshot(1, 1, "\x1b]2;Saludo y conversación\x07"));
+        let p = pane(&mut st);
+        assert_eq!(p.title, "acl-financiero › main");
+        assert_eq!(p.program_title.as_deref(), Some("Saludo y conversación"));
+
+        // A title that only repeats the session name, or is blank, adds nothing.
+        st.apply(output(1, 2, "\x1b]2;main\x07"));
+        assert_eq!(pane(&mut st).program_title, None);
+        st.apply(output(1, 3, "\x1b]2;  \x07"));
+        assert_eq!(pane(&mut st).program_title, None);
+    }
+
+    fn group_state(sessions: Vec<SessionInfo>) -> State {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(sessions));
+        st
+    }
+
+    fn two_projects() -> State {
+        group_state(vec![
+            ginfo(1, "a1", Some("a")),
+            ginfo(2, "a2", Some("a")),
+            ginfo(3, "b1", Some("b")),
+            ginfo(4, "b2", Some("b")),
+            ginfo(5, "b3", Some("b")),
+        ])
+    }
+
+    fn created(st: &mut State, info: SessionInfo) {
+        st.apply(HostMsg::SessionCreated(info));
+    }
+
+    /// A custom layout of `ids` side by side for the active project.
+    fn make_custom(st: &mut State, ids: &[u64]) {
+        let leaves: Vec<_> = ids.iter().map(|i| Node::Leaf(sid(*i))).collect();
+        st.set_custom_tree(
+            layout::normalize(Node::Split {
+                axis: layout::Axis::Row,
+                weights: vec![1.0; leaves.len()],
+                children: leaves,
+            })
+            .unwrap(),
+        );
+    }
+
+    #[test]
+    fn visible_only_holds_the_active_projects_tabs() {
+        let mut st = two_projects();
+        assert_eq!(st.visible(), vec![sid(1), sid(2)]);
+        assert!(st.focus(sid(4)));
+        assert_eq!(st.visible(), vec![sid(3), sid(4), sid(5)]);
+    }
+
+    #[test]
+    fn each_project_keeps_its_own_preset() {
+        let mut st = two_projects();
+        st.set_preset(Preset::Columns);
+        st.focus(sid(3));
+        assert_eq!(st.layouts.get("a").map(|l| l.preset), Some(Preset::Columns));
+        st.set_preset(Preset::Focus);
+        assert_eq!(st.visible(), vec![sid(3)]);
+        st.focus(sid(1));
+        assert_eq!(
+            st.view_model(Instant::now()).tab_bar.unwrap().preset,
+            Preset::Columns
+        );
         st.focus(sid(5));
+        assert_eq!(st.visible(), vec![sid(5)]);
+    }
+
+    #[test]
+    fn a_preset_with_more_tabs_than_the_cap_keeps_the_focused_one() {
+        let mut st = with_sessions(8);
+        st.set_preset(Preset::Columns);
+        assert_eq!(st.visible().len(), MAX_PANES);
+        st.focus(sid(8));
         let v = st.visible();
-        assert_eq!(v.len(), 4);
-        assert!(v.contains(&sid(5)));
-        st.focus(sid(2));
-        assert_eq!(st.visible(), vec![sid(2), sid(3), sid(4), sid(5)]);
-        // Three sessions: all of them.
+        assert_eq!(v.len(), MAX_PANES);
+        assert!(v.contains(&sid(8)));
+    }
+
+    #[test]
+    fn cycle_preset_resets_a_custom_layout() {
         let mut st = with_sessions(3);
-        st.layout = LayoutMode::Grid;
+        st.set_preset(Preset::Grid);
+        make_custom(&mut st, &[1, 3]);
+        assert_eq!(st.visible(), vec![sid(1), sid(3)]);
+        st.cycle_preset();
+        let l = st.layouts.get("").unwrap();
+        assert_eq!(
+            (l.preset, l.custom, l.root.clone()),
+            (Preset::Focus, false, None)
+        );
+        assert_eq!(st.visible(), vec![sid(1)]);
+    }
+
+    #[test]
+    fn focusing_a_hidden_tab_replaces_the_focused_pane() {
+        let mut st = with_sessions(4);
+        st.set_preset(Preset::Grid);
+        make_custom(&mut st, &[1, 2]);
+        assert!(st.focus(sid(2)));
+        assert!(st.focus(sid(4)));
+        assert_eq!(st.visible(), vec![sid(1), sid(4)]);
+        let vm = st.view_model(Instant::now());
+        let hidden: Vec<_> = vm
+            .tab_bar
+            .unwrap()
+            .tabs
+            .iter()
+            .filter(|t| t.hidden)
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(hidden, vec![sid(2), sid(3)]);
+    }
+
+    #[test]
+    fn a_new_tab_here_lands_below_its_source() {
+        let mut st = with_sessions(2);
+        make_custom(&mut st, &[1, 2]);
+        st.focus(sid(1));
+        st.new_session_spec("linux", "sh", None, Some("n"), None, None);
+        created(&mut st, info(3, "n"));
+        assert_eq!(st.focused, Some(sid(3)));
+        assert_eq!(st.visible(), vec![sid(1), sid(3), sid(2)]);
+        let Some(Node::Split { axis, children, .. }) = st.current_tree() else {
+            panic!("a split")
+        };
+        assert_eq!(axis, layout::Axis::Row);
+        assert!(matches!(
+            &children[0],
+            Node::Split {
+                axis: layout::Axis::Column,
+                ..
+            }
+        ));
+        assert_eq!(st.pending_place, None);
+    }
+
+    #[test]
+    fn a_sub_agent_lands_below_its_parent_and_other_tabs_stay_hidden() {
+        let mut st = group_state(vec![ginfo(1, "p", Some("g")), ginfo(2, "q", Some("g"))]);
+        st.set_preset(Preset::Grid);
+        make_custom(&mut st, &[1, 2]);
+        created(&mut st, child(3, "sub", "g", 2));
+        assert_eq!(st.visible(), vec![sid(1), sid(2), sid(3)]);
+        created(&mut st, ginfo(4, "other", Some("g")));
+        assert_eq!(st.visible(), vec![sid(1), sid(2), sid(3)]);
+        assert!(st.project_tabs("g").contains(&sid(4)));
+    }
+
+    fn custom_layout(st: &State) -> bool {
+        st.layouts.values().any(|l| l.custom)
+    }
+
+    #[test]
+    fn a_split_opens_the_new_tab_on_the_chosen_side_and_makes_the_layout_custom() {
+        for (side, order, nested) in [
+            (Side::Left, [3, 1, 2], false),
+            (Side::Right, [1, 3, 2], false),
+            (Side::Up, [3, 1, 2], true),
+            (Side::Down, [1, 3, 2], true),
+        ] {
+            let mut st = with_sessions(2);
+            st.set_preset(Preset::Columns);
+            assert!(!custom_layout(&st));
+            st.focus(sid(1));
+            st.new_session_spec("linux", "sh", None, Some("n"), None, None);
+            st.split_pending(side);
+            assert!(custom_layout(&st), "{side:?}");
+            created(&mut st, info(3, "n"));
+            assert_eq!(st.focused, Some(sid(3)));
+            assert_eq!(st.visible(), order.map(sid).to_vec(), "{side:?}");
+            let Some(Node::Split { children, .. }) = st.current_tree() else {
+                panic!("a split")
+            };
+            let column = |n: &Node| {
+                matches!(
+                    n,
+                    Node::Split {
+                        axis: layout::Axis::Column,
+                        ..
+                    }
+                )
+            };
+            assert_eq!(column(&children[0]), nested, "{side:?}");
+        }
+    }
+
+    #[test]
+    fn a_split_without_a_pending_session_changes_nothing() {
+        let mut st = with_sessions(2);
+        st.set_preset(Preset::Columns);
+        st.split_pending(Side::Left);
+        assert!(!custom_layout(&st));
+    }
+
+    #[test]
+    fn docking_on_an_edge_moves_the_pane_and_the_centre_swaps_two() {
+        let mut st = with_sessions(4);
+        st.set_preset(Preset::Grid);
+        assert!(st.dock(sid(4), sid(1), DropZone::Edge(Side::Left)));
+        assert!(custom_layout(&st));
+        assert_eq!(st.visible(), vec![sid(4), sid(1), sid(2), sid(3)]);
+        assert_eq!(st.focused, Some(sid(4)));
+        assert!(st.dock(sid(2), sid(3), DropZone::Centre));
+        assert_eq!(st.visible(), vec![sid(4), sid(1), sid(3), sid(2)]);
+        assert_eq!(st.focused, Some(sid(2)));
+    }
+
+    #[test]
+    fn a_hidden_tab_dropped_on_an_edge_joins_the_layout() {
+        let mut st = with_sessions(3);
+        make_custom(&mut st, &[1, 2]);
+        assert!(st.dock(sid(3), sid(1), DropZone::Edge(Side::Right)));
+        assert_eq!(st.visible(), vec![sid(1), sid(3), sid(2)]);
+        assert_eq!(st.focused, Some(sid(3)));
+    }
+
+    #[test]
+    fn a_hidden_tab_dropped_on_the_centre_takes_the_place() {
+        let mut st = with_sessions(3);
+        make_custom(&mut st, &[1, 2]);
+        assert!(st.dock(sid(3), sid(2), DropZone::Centre));
+        assert_eq!(st.visible(), vec![sid(1), sid(3)]);
+    }
+
+    #[test]
+    fn docking_refuses_what_would_break_the_layout_limits() {
+        let mut st = with_sessions(7);
+        st.set_preset(Preset::Columns);
+        assert_eq!(st.visible().len(), MAX_PANES);
+        assert!(!st.dock(sid(7), sid(1), DropZone::Edge(Side::Left)));
+        assert!(!custom_layout(&st));
+        assert!(!st.dock(sid(1), sid(1), DropZone::Centre));
+        assert!(!st.dock(sid(1), sid(99), DropZone::Centre));
+
+        let mut small = with_sessions(3);
+        make_custom(&mut small, &[1, 2]);
+        let area = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 100.0,
+        };
+        small.set_layout_area(area, 8.0, (90.0, 50.0));
+        assert!(!small.dock(sid(3), sid(1), DropZone::Edge(Side::Right)));
+        assert_eq!(small.visible(), vec![sid(1), sid(2)]);
+        assert!(small.dock(sid(3), sid(1), DropZone::Centre));
+    }
+
+    #[test]
+    fn saved_layouts_are_restored_with_the_first_session_list() {
+        use crate::layout_store::SavedNode;
+        let leaf = |id, name: &str| SavedNode::Leaf {
+            id,
+            name: name.into(),
+        };
+        let custom = SavedLayout {
+            preset: Preset::Grid,
+            custom: true,
+            root: Some(SavedNode::Split {
+                axis: layout::Axis::Row,
+                weights: vec![0.7, 0.3],
+                children: vec![leaf(40, "p"), leaf(41, "q")],
+            }),
+            order: Vec::new(),
+        };
+        let mut file = SavedFile::default();
+        file.projects.insert("g".into(), custom.clone());
+        file.projects.insert("later".into(), custom.clone());
+        let mut st = State::new();
+        st.set_saved_layouts(file);
+        assert_eq!(st.layouts_snapshot().projects.len(), 2);
+
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "q", Some("g")),
+            ginfo(2, "p", Some("g")),
+            ginfo(3, "z", Some("g")),
+        ]));
+        let l = st.layouts.get("g").unwrap();
+        assert!(l.custom);
+        assert_eq!(
+            layout::leaves(l.root.as_ref().unwrap()),
+            vec![sid(2), sid(1)]
+        );
+        assert_eq!(st.layouts_changed(), 0);
+
+        let snap = st.layouts_snapshot();
+        assert!(snap.projects["g"].custom);
+        assert_eq!(snap.projects["later"], custom);
+
+        let mut again = State::new();
+        again.apply(HostMsg::Sessions(vec![ginfo(1, "q", Some("g"))]));
+        again.set_saved_layouts(snap);
+        again.apply(HostMsg::Sessions(vec![ginfo(1, "q", Some("g"))]));
+        assert!(again.layouts.contains_key("g"));
+    }
+
+    #[test]
+    fn every_layout_change_moves_the_counter() {
+        let mut st = with_sessions(3);
+        let n0 = st.layouts_changed();
+        st.set_preset(Preset::Columns);
+        let n1 = st.layouts_changed();
+        assert!(n1 > n0);
+        st.cycle_preset();
+        let n2 = st.layouts_changed();
+        assert!(n2 > n1);
+        st.set_custom_tree(Node::Leaf(sid(1)));
+        let n3 = st.layouts_changed();
+        assert!(n3 > n2);
+        st.apply(HostMsg::SessionRemoved { session: sid(3) });
+        assert!(st.layouts_changed() > n3);
+    }
+
+    #[test]
+    fn removing_a_session_removes_its_leaf_and_an_empty_tree_goes_back_to_the_preset() {
+        let mut st = with_sessions(3);
+        st.set_preset(Preset::Grid);
+        make_custom(&mut st, &[1, 2]);
+        st.apply(HostMsg::SessionRemoved { session: sid(2) });
+        assert_eq!(st.visible(), vec![sid(1)]);
+        assert!(st.layouts.get("").unwrap().custom);
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        let l = st.layouts.get("").unwrap();
+        assert!(!l.custom && l.root.is_none());
+        assert_eq!(st.visible(), vec![sid(3)]);
+    }
+
+    #[test]
+    fn the_tab_bar_marks_hidden_and_focused_tabs() {
+        let mut st = group_state(vec![
+            ginfo(1, "a", Some("g")),
+            child(2, "sub", "g", 1),
+            ginfo(3, "c", Some("g")),
+        ]);
+        assert!(st.view_model(Instant::now()).tab_bar.is_some());
+        st.set_preset(Preset::Focus);
+        st.focus(sid(3));
+        let bar = st.view_model(Instant::now()).tab_bar.unwrap();
+        assert_eq!((bar.project.as_str(), bar.monogram.as_str()), ("g", "G"));
+        assert!(bar.color.is_some() && !bar.custom);
+        let rows: Vec<_> = bar
+            .tabs
+            .iter()
+            .map(|t| (t.id, t.depth, t.hidden, t.focused))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (sid(1), 0, true, false),
+                (sid(2), 1, true, false),
+                (sid(3), 0, false, true),
+            ]
+        );
+        let ungrouped = with_sessions(1).view_model(Instant::now()).tab_bar.unwrap();
+        assert!(ungrouped.project.is_empty() && ungrouped.color.is_none());
+        assert!(State::new().view_model(Instant::now()).tab_bar.is_none());
+    }
+
+    #[test]
+    fn a_preset_drops_panes_that_do_not_fit_the_area() {
+        let mut st = with_sessions(4);
+        st.set_preset(Preset::Columns);
+        let area = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 320.0,
+            h: 400.0,
+        };
+        st.set_layout_area(area, 4.0, (100.0, 50.0));
         assert_eq!(st.visible().len(), 3);
     }
 
@@ -1948,7 +3203,7 @@ mod tests {
         let mut st = with_sessions(1);
         st.apply(HostMsg::SessionCreated(info(2, "other")));
         assert_eq!(st.focused, Some(sid(1)));
-        let spec = st.new_session_spec("linux", "/bin/zsh", None, None, None);
+        let spec = st.new_session_spec("linux", "/bin/zsh", None, None, None, None);
         assert_eq!(spec.name, "shell-1");
         assert_eq!(spec.program, "/bin/zsh");
         assert_eq!(
@@ -1961,7 +3216,8 @@ mod tests {
         st.apply(HostMsg::SessionCreated(info(3, "shell-1")));
         assert_eq!(st.focused, Some(sid(3)));
         assert_eq!(
-            st.new_session_spec("linux", "sh", None, None, None).name,
+            st.new_session_spec("linux", "sh", None, None, None, None)
+                .name,
             "shell-2"
         );
     }
@@ -1986,6 +3242,44 @@ mod tests {
         let e = st.sessions[&sid(1)].engine.as_ref().unwrap();
         assert_eq!(e.size(), (100, 30));
         assert!(st.resize_visible(&[(sid(1), big)]).is_empty());
+    }
+
+    #[test]
+    fn frozen_resizes_are_only_recorded_and_the_next_pass_sends_the_changed_panes() {
+        let mut st = with_sessions(2);
+        st.set_preset(Preset::Columns);
+        st.sync_attachments();
+        st.apply(snapshot(1, 1, "a"));
+        let wide = Size {
+            cols: 100,
+            rows: 30,
+        };
+        let narrow = Size { cols: 60, rows: 30 };
+        assert_eq!(
+            st.resize_visible(&[(sid(1), wide), (sid(2), wide)]).len(),
+            2
+        );
+
+        st.set_resize_frozen(true);
+        assert!(
+            st.resize_visible(&[(sid(1), narrow), (sid(2), wide)])
+                .is_empty()
+        );
+        let e = st.sessions[&sid(1)].engine.as_ref().unwrap();
+        assert_eq!(e.size(), (100, 30));
+
+        st.set_resize_frozen(false);
+        assert!(st.resize_visible(&[]).is_empty());
+        let out = st.resize_visible(&[(sid(1), narrow), (sid(2), wide)]);
+        assert_eq!(
+            out,
+            vec![ClientMsg::Resize {
+                session: sid(1),
+                size: narrow
+            }]
+        );
+        let e = st.sessions[&sid(1)].engine.as_ref().unwrap();
+        assert_eq!(e.size(), (60, 30));
     }
 
     #[test]
@@ -2048,10 +3342,11 @@ mod tests {
     fn view_model_rows_dots_and_attention_order() {
         let mut st = State::new();
         st.apply(HostMsg::Sessions(vec![
-            info(1, "ws/api"),
+            ginfo(1, "api", Some("ws")),
             info(2, "plain"),
-            info(3, "ws/web"),
+            ginfo(3, "web", Some("ws")),
         ]));
+        st.set_preset(Preset::Focus);
         st.apply(HostMsg::Agents(vec![agent(1, 1, AgentState::Idle)]));
         st.apply(HostMsg::AgentState {
             agent: AgentId(1),
@@ -2070,7 +3365,7 @@ mod tests {
             .collect();
         assert_eq!(
             rows,
-            vec![("", "plain", 2), ("ws", "api", 1), ("ws", "web", 3)]
+            vec![("ws", "api", 1), ("ws", "web", 3), ("", "plain", 2)]
         );
         let api = vm.sessions.iter().find(|r| r.id == sid(1)).unwrap();
         assert_eq!(api.dot, Dot::Waiting);
@@ -2086,7 +3381,7 @@ mod tests {
         assert_eq!(order, vec![8, 7]);
         assert_eq!(vm.panes.len(), 1);
         assert_eq!(vm.panes[0].session, sid(1));
-        assert_eq!(vm.panes[0].title, "api");
+        assert_eq!(vm.panes[0].title, "ws › api");
         assert_eq!(vm.panes[0].status, "Waiting");
         assert_eq!(vm.panes[0].agent.as_deref(), Some("claude"));
         assert_eq!(vm.panes[0].kind_label, "native");
@@ -2197,8 +3492,8 @@ mod tests {
         assert_eq!(st.focused, Some(sid(3)));
         st.focus_next(1);
         assert_eq!(st.focused, Some(sid(1)));
-        st.toggle_layout();
-        assert_eq!(st.layout, LayoutMode::Grid);
+        st.cycle_preset();
+        assert_eq!(st.visible().len(), 3);
         st.toggle_right_panel();
         assert!(!st.show_right_panel);
         assert_eq!(
@@ -2300,56 +3595,108 @@ mod tests {
     fn new_sessions_take_the_lowest_free_shell_name() {
         let mut st = State::new();
         assert_eq!(
-            st.new_session_spec("linux", "sh", None, None, None).name,
+            st.new_session_spec("linux", "sh", None, None, None, None)
+                .name,
             "shell-1"
         );
         st.apply(HostMsg::SessionCreated(info(1, "shell-1")));
         assert_eq!(
-            st.new_session_spec("linux", "sh", None, None, None).name,
+            st.new_session_spec("linux", "sh", None, None, None, None)
+                .name,
             "shell-2"
         );
         st.apply(HostMsg::SessionCreated(info(2, "shell-2")));
         st.apply(HostMsg::SessionRemoved { session: sid(1) });
         assert_eq!(
-            st.new_session_spec("linux", "sh", None, None, None).name,
+            st.new_session_spec("linux", "sh", None, None, None, None)
+                .name,
             "shell-1"
         );
-        assert_eq!(st.pending_focus.as_deref(), Some("shell-1"));
+        assert_eq!(st.pending_focus, Some((None, "shell-1".to_owned())));
     }
 
     #[test]
     fn workspace_session_names_do_not_block_plain_shell_names() {
         let mut st = State::new();
-        st.apply(HostMsg::SessionCreated(info(1, "ws/shell-1")));
+        st.apply(HostMsg::SessionCreated(ginfo(1, "shell-1", Some("ws"))));
         assert_eq!(
-            st.new_session_spec("linux", "sh", None, None, None).name,
+            st.new_session_spec("linux", "sh", None, None, None, None)
+                .name,
             "shell-1"
         );
     }
 
     #[test]
+    fn new_session_names_are_free_within_their_group() {
+        let mut st = State::new();
+        st.apply(HostMsg::SessionCreated(info(1, "shell-1")));
+        st.apply(HostMsg::SessionCreated(ginfo(2, "api", Some("b"))));
+        let spec = st.new_session_spec("linux", "sh", None, None, Some("a"), None);
+        assert_eq!(
+            (spec.name.as_str(), spec.group.as_deref()),
+            ("shell-1", Some("a"))
+        );
+        let spec = st.new_session_spec("linux", "sh", None, Some("api"), Some("a"), None);
+        assert_eq!(spec.name, "api");
+        let spec = st.new_session_spec("linux", "sh", None, Some("api"), Some("b"), None);
+        assert_eq!(spec.name, "api-2");
+        assert_eq!(
+            st.pending_focus,
+            Some((Some("b".to_owned()), "api-2".to_owned()))
+        );
+    }
+
+    #[test]
+    fn pending_focus_needs_the_same_group() {
+        let mut st = State::new();
+        st.apply(HostMsg::SessionCreated(info(1, "other")));
+        st.new_session_spec("linux", "sh", None, None, Some("a"), None);
+        st.apply(HostMsg::SessionCreated(info(2, "shell-1")));
+        assert_eq!(st.focused, Some(sid(1)));
+        st.apply(HostMsg::SessionCreated(ginfo(3, "shell-1", Some("b"))));
+        assert_eq!(st.focused, Some(sid(1)));
+        st.apply(HostMsg::SessionCreated(ginfo(4, "shell-1", Some("a"))));
+        assert_eq!(st.focused, Some(sid(4)));
+        assert_eq!(st.pending_focus, None);
+    }
+
+    #[test]
     fn a_new_native_session_starts_in_the_user_home() {
         let mut st = State::new();
-        let spec = st.new_session_spec("windows", "powershell", None, None, Some(r"C:\Users\dev"));
+        let spec = st.new_session_spec(
+            "windows",
+            "powershell",
+            None,
+            None,
+            None,
+            Some(r"C:\Users\dev"),
+        );
         assert_eq!(spec.kind, SessionKind::Native);
         assert_eq!(spec.cwd.as_deref(), Some(r"C:\Users\dev"));
         // Without a home there is nothing better than what the app inherited.
         assert_eq!(
-            st.new_session_spec("windows", "powershell", None, None, None)
+            st.new_session_spec("windows", "powershell", None, None, None, None)
                 .cwd,
             None
         );
         assert_eq!(
-            st.new_session_spec("windows", "powershell", None, None, Some(""))
+            st.new_session_spec("windows", "powershell", None, None, None, Some(""))
                 .cwd,
             None
         );
         // A WSL session starts in the guest's own home, not in a Windows path.
-        let wsl = st.new_session_spec("linux", "wsl", None, None, Some(r"C:\Users\dev"));
+        let wsl = st.new_session_spec("linux", "wsl", None, None, None, Some(r"C:\Users\dev"));
         assert!(matches!(wsl.kind, SessionKind::Wsl { .. }));
         assert_eq!(wsl.cwd, None);
         // A blank folder is the same as none.
-        let blank = st.new_session_spec("windows", "powershell", Some("  "), None, Some("C:\\h"));
+        let blank = st.new_session_spec(
+            "windows",
+            "powershell",
+            Some("  "),
+            None,
+            None,
+            Some("C:\\h"),
+        );
         assert_eq!(blank.cwd.as_deref(), Some("C:\\h"));
     }
 
@@ -2357,7 +3704,7 @@ mod tests {
     fn a_wanted_name_gets_a_numeric_suffix_when_taken() {
         let mut st = State::new();
         let name = |st: &mut State| {
-            st.new_session_spec("linux", "sh", None, Some("api"), None)
+            st.new_session_spec("linux", "sh", None, Some("api"), None, None)
                 .name
         };
         assert_eq!(name(&mut st), "api");
@@ -2365,7 +3712,7 @@ mod tests {
         assert_eq!(name(&mut st), "api-2");
         st.apply(HostMsg::SessionCreated(info(2, "api-2")));
         assert_eq!(name(&mut st), "api-3");
-        assert_eq!(st.pending_focus.as_deref(), Some("api-3"));
+        assert_eq!(st.pending_focus, Some((None, "api-3".to_owned())));
     }
 
     #[test]
@@ -2373,7 +3720,7 @@ mod tests {
         let mut st = State::new();
         let home = Some(r"C:\Users\dev");
         let mut cwd = |c: &str| {
-            st.new_session_spec("windows", "powershell", Some(c), None, home)
+            st.new_session_spec("windows", "powershell", Some(c), None, None, home)
                 .cwd
         };
         assert_eq!(cwd("~").as_deref(), Some(r"C:\Users\dev"));
@@ -2381,10 +3728,10 @@ mod tests {
         assert_eq!(cwd(r"~\code").as_deref(), Some(r"C:\Users\dev\code"));
         assert_eq!(cwd(r"code\api").as_deref(), Some(r"C:\Users\dev\code\api"));
         assert_eq!(cwd(r"D:\work").as_deref(), Some(r"D:\work"));
-        let unix = st.new_session_spec("linux", "sh", Some("~/x"), None, Some("/home/u"));
+        let unix = st.new_session_spec("linux", "sh", Some("~/x"), None, None, Some("/home/u"));
         assert_eq!(unix.cwd.as_deref(), Some("/home/u/x"));
         // Without a home the folder is used as typed.
-        let bare = st.new_session_spec("linux", "sh", Some("~/x"), None, None);
+        let bare = st.new_session_spec("linux", "sh", Some("~/x"), None, None, None);
         assert_eq!(bare.cwd.as_deref(), Some("~/x"));
     }
 
@@ -2392,7 +3739,7 @@ mod tests {
     fn wsl_folders_convert_windows_paths_and_anchor_relative_ones_at_home() {
         let mut st = State::new();
         let mut cwd = |c: &str| {
-            st.new_session_spec("windows", "wsl", Some(c), None, Some(r"C:\Users\dev"))
+            st.new_session_spec("windows", "wsl", Some(c), None, None, Some(r"C:\Users\dev"))
                 .cwd
         };
         assert_eq!(
@@ -2548,18 +3895,18 @@ mod tests {
     #[test]
     fn workspace_sets_the_title_and_focuses_its_first_session() {
         let mut st = State::new();
-        st.set_workspace("demo".into(), Some("demo/api".into()));
+        st.set_workspace("demo".into(), Some("api".into()));
         assert_eq!(st.view_model(Instant::now()).title, "demo");
         st.apply(HostMsg::Sessions(vec![
             info(1, "other"),
-            info(2, "demo/web"),
+            ginfo(2, "web", Some("demo")),
         ]));
         assert_eq!(st.focused, Some(sid(1)));
         // The spawned first session arrives and takes the focus once.
-        st.apply(HostMsg::SessionCreated(info(3, "demo/api")));
+        st.apply(HostMsg::SessionCreated(ginfo(3, "api", Some("demo"))));
         assert_eq!(st.focused, Some(sid(3)));
         st.focus(sid(1));
-        st.apply(HostMsg::SessionCreated(info(4, "demo/api")));
+        st.apply(HostMsg::SessionCreated(ginfo(4, "api", Some("demo"))));
         assert_eq!(st.focused, Some(sid(1)));
     }
 
@@ -2568,10 +3915,11 @@ mod tests {
         let mut st = State::new();
         st.apply(HostMsg::Sessions(vec![
             info(1, "other"),
-            info(2, "demo/api"),
+            info(2, "api"),
+            ginfo(3, "api", Some("demo")),
         ]));
-        st.set_workspace("demo".into(), Some("demo/api".into()));
-        assert_eq!(st.focused, Some(sid(2)));
+        st.set_workspace("demo".into(), Some("api".into()));
+        assert_eq!(st.focused, Some(sid(3)));
     }
 
     #[test]
@@ -2599,7 +3947,12 @@ mod tests {
         st.apply(HostMsg::Sessions(vec![
             info(1, "s1"),
             info(2, "s2"),
-            info(3, "demo/api"),
+            {
+                let mut i = ginfo(3, "api", Some("demo"));
+                i.declared = true;
+                i
+            },
+            ginfo(4, "s1", Some("demo")),
         ]));
         assert_eq!(
             st.rename_focused(" fresh "),
@@ -2620,6 +3973,15 @@ mod tests {
         assert_eq!(
             st.rename_focused("x"),
             Err("Workspace sessions keep the name from menel.toml".to_string())
+        );
+        // Names only clash within a group.
+        st.focus(sid(4));
+        assert_eq!(
+            st.rename_focused("s2"),
+            Ok(Some(ClientMsg::Rename {
+                session: sid(4),
+                name: "s2".into()
+            }))
         );
     }
 
@@ -2752,7 +4114,7 @@ mod tests {
     #[test]
     fn bell_on_a_visible_unfocused_pane_flashes_and_marks() {
         let mut st = attached(2);
-        st.layout = LayoutMode::Grid;
+        st.set_preset(Preset::Grid);
         let at = Instant::now();
         rings(&mut st, 2, at);
         let vm = st.view_model(at);
@@ -2785,7 +4147,7 @@ mod tests {
     #[test]
     fn flash_deadline_is_the_earliest_flash_still_on_screen() {
         let mut st = attached(2);
-        st.layout = LayoutMode::Grid;
+        st.set_preset(Preset::Grid);
         let at = Instant::now();
         assert_eq!(st.flash_deadline(at), None);
         rings(&mut st, 2, at + Duration::from_millis(50));
@@ -3010,6 +4372,7 @@ mod tests {
         st.apply(HostMsg::Hello {
             version: 1,
             host_pid: 4242,
+            features: vec![],
         });
         assert_eq!(st.host_pid(), Some(4242));
     }
@@ -3018,5 +4381,656 @@ mod tests {
     fn title_is_empty_without_a_workspace() {
         let mut st = State::new();
         assert_eq!(st.view_model(Instant::now()).title, "");
+    }
+
+    fn order(st: &State) -> Vec<(u64, u8)> {
+        st.sidebar_order()
+            .into_iter()
+            .map(|(id, d)| (id.0, d))
+            .collect()
+    }
+
+    #[test]
+    fn sidebar_order_sorts_projects_and_nests_children() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            info(1, "loose"),
+            ginfo(2, "b-tab", Some("beta")),
+            ginfo(3, "a-tab", Some("alpha")),
+            child(4, "sub", "alpha", 3),
+            ginfo(5, "a-tab2", Some("alpha")),
+            child(6, "subsub", "alpha", 4),
+            child(7, "deep", "alpha", 6),
+            child(8, "sub2", "alpha", 3),
+        ]));
+        assert_eq!(
+            order(&st),
+            [
+                (3, 0),
+                (4, 1),
+                (6, 2),
+                (7, 2),
+                (8, 1),
+                (5, 0),
+                (2, 0),
+                (1, 0)
+            ]
+        );
+        let ids: Vec<u64> = st.ordered_ids().into_iter().map(|i| i.0).collect();
+        assert_eq!(ids, [3, 4, 6, 7, 8, 5, 2, 1]);
+    }
+
+    fn tab_state() -> State {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "a", Some("g")),
+            ginfo(2, "b", Some("g")),
+            ginfo(3, "c", Some("g")),
+            child(4, "sub", "g", 1),
+            ginfo(5, "other", Some("h")),
+        ]));
+        st.focus(sid(1));
+        st
+    }
+
+    fn tabs_of(st: &State, project: &str) -> Vec<u64> {
+        st.project_tabs(project).into_iter().map(|i| i.0).collect()
+    }
+
+    #[test]
+    fn move_tab_puts_a_tab_before_another_or_last() {
+        let mut st = tab_state();
+        assert_eq!(tabs_of(&st, "g"), [1, 4, 2, 3]);
+        st.move_tab(sid(3), Some(sid(1)));
+        assert_eq!(tabs_of(&st, "g"), [3, 1, 4, 2]);
+        st.move_tab(sid(3), None);
+        assert_eq!(tabs_of(&st, "g"), [1, 4, 2, 3]);
+        st.move_tab(sid(1), None);
+        assert_eq!(tabs_of(&st, "g"), [2, 3, 1, 4]);
+        st.move_tab(sid(1), Some(sid(3)));
+        assert_eq!(tabs_of(&st, "g"), [2, 1, 4, 3]);
+    }
+
+    #[test]
+    fn a_sub_agent_moves_with_its_parent_and_a_child_target_means_its_parent() {
+        let mut st = tab_state();
+        st.move_tab(sid(4), Some(sid(2)));
+        assert_eq!(tabs_of(&st, "g"), [1, 4, 2, 3]);
+        st.move_tab(sid(3), Some(sid(4)));
+        assert_eq!(tabs_of(&st, "g"), [3, 1, 4, 2]);
+        assert_eq!(st.top_level_of(sid(4)), Some(sid(1)));
+        assert_eq!(st.top_level_of(sid(2)), Some(sid(2)));
+        assert_eq!(st.top_level_of(sid(99)), None);
+    }
+
+    #[test]
+    fn move_tab_ignores_no_ops_and_other_projects() {
+        let mut st = tab_state();
+        let n = st.layouts_changed();
+        st.move_tab(sid(1), Some(sid(2)));
+        st.move_tab(sid(3), None);
+        st.move_tab(sid(5), None);
+        st.move_tab(sid(1), Some(sid(5)));
+        st.move_tab(sid(99), None);
+        assert_eq!(st.layouts_changed(), n);
+        assert_eq!(tabs_of(&st, "g"), [1, 4, 2, 3]);
+        assert_eq!(tabs_of(&st, "h"), [5]);
+        st.move_tab(sid(3), Some(sid(1)));
+        assert!(st.layouts_changed() > n);
+    }
+
+    #[test]
+    fn the_sidebar_the_tab_bar_and_the_presets_follow_the_tab_order() {
+        let mut st = tab_state();
+        st.set_preset(Preset::Columns);
+        st.move_tab(sid(3), Some(sid(1)));
+        let ids: Vec<u64> = st.ordered_ids().into_iter().map(|i| i.0).collect();
+        assert_eq!(ids, [3, 1, 4, 2, 5]);
+        let bar: Vec<u64> = st
+            .view_model(Instant::now())
+            .tab_bar
+            .unwrap()
+            .tabs
+            .iter()
+            .map(|t| t.id.0)
+            .collect();
+        assert_eq!(bar, [3, 1, 4, 2]);
+        let leaves: Vec<u64> = st.visible().into_iter().map(|i| i.0).collect();
+        assert_eq!(leaves, [3, 1, 4, 2]);
+    }
+
+    #[test]
+    fn a_removed_session_leaves_the_tab_order() {
+        let mut st = tab_state();
+        st.move_tab(sid(3), Some(sid(1)));
+        st.apply(HostMsg::SessionRemoved { session: sid(3) });
+        assert_eq!(tabs_of(&st, "g"), [1, 4, 2]);
+        let saved = st.layouts_snapshot();
+        assert!(saved.projects["g"].order.iter().all(|t| t.id != 3));
+    }
+
+    #[test]
+    fn the_tab_order_survives_a_restart_by_name() {
+        let mut st = tab_state();
+        st.move_tab(sid(3), Some(sid(1)));
+        let snap = st.layouts_snapshot();
+        let mut again = State::new();
+        again.set_saved_layouts(snap);
+        again.apply(HostMsg::Sessions(vec![
+            ginfo(11, "a", Some("g")),
+            ginfo(12, "b", Some("g")),
+            ginfo(13, "c", Some("g")),
+        ]));
+        assert_eq!(tabs_of(&again, "g"), [13, 11, 12]);
+    }
+
+    #[test]
+    fn a_parent_from_another_group_or_unknown_is_top_level() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "p", Some("a")),
+            child(2, "x", "b", 1),
+            child(3, "y", "b", 99),
+        ]));
+        assert_eq!(order(&st), [(1, 0), (2, 0), (3, 0)]);
+        let vm = st.view_model(Instant::now());
+        assert!(vm.sessions.iter().all(|r| r.parent.is_none()));
+    }
+
+    #[test]
+    fn removing_a_parent_makes_its_children_top_level() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "p", Some("a")),
+            child(2, "c", "a", 1),
+        ]));
+        assert_eq!(order(&st), [(1, 0), (2, 1)]);
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        assert_eq!(st.sessions[&sid(2)].info.parent, None);
+        assert_eq!(order(&st), [(2, 0)]);
+    }
+
+    #[test]
+    fn project_color_uses_the_oldest_explicit_colour() {
+        let mut st = State::new();
+        let mut a = ginfo(1, "a", Some("p"));
+        let mut b = ginfo(2, "b", Some("p"));
+        let mut c = ginfo(3, "c", Some("p"));
+        b.color = Some(ProjectColor::Lime);
+        c.color = Some(ProjectColor::Orchid);
+        st.apply(HostMsg::Sessions(vec![a.clone(), c, b]));
+        assert_eq!(st.project_color("p"), ProjectColor::Lime);
+        a.color = Some(ProjectColor::Lilac);
+        st.apply(HostMsg::SessionCreated(a));
+        assert_eq!(st.project_color("p"), ProjectColor::Lilac);
+        assert_eq!(st.project_color("q"), ProjectColor::for_group("q"));
+    }
+
+    #[test]
+    fn toggling_a_project_collapses_it_without_moving_the_focus() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "a", Some("p")),
+            ginfo(2, "b", Some("q")),
+            info(3, "loose"),
+        ]));
+        st.focus(sid(1));
+        st.toggle_group("p");
+        let vm = st.view_model(Instant::now());
+        let names: Vec<_> = vm
+            .projects
+            .iter()
+            .map(|p| (p.name.as_str(), p.collapsed))
+            .collect();
+        assert_eq!(names, [("p", true), ("q", false), ("", false)]);
+        assert_eq!(vm.sessions.len(), 3);
+        assert_eq!(st.focused, Some(sid(1)));
+        st.toggle_group("p");
+        assert!(
+            st.view_model(Instant::now())
+                .projects
+                .iter()
+                .all(|p| !p.collapsed)
+        );
+    }
+
+    #[test]
+    fn project_views_summarise_their_tabs() {
+        let mut st = State::new();
+        let mut done = ginfo(2, "b", Some("acl-fin"));
+        done.state = SessionState::Exited(Some(0));
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "a", Some("acl-fin")),
+            done,
+            info(3, "loose"),
+        ]));
+        st.focus(sid(1));
+        let vm = st.view_model(Instant::now());
+        let p = &vm.projects[0];
+        assert_eq!((p.name.as_str(), p.monogram.as_str()), ("acl-fin", "AF"));
+        assert_eq!(p.color, Some(ProjectColor::for_group("acl-fin")));
+        assert_eq!((p.tabs, p.active), (2, true));
+        let last = &vm.projects[1];
+        assert_eq!(
+            (last.name.as_str(), last.color, last.tabs, last.active),
+            ("", None, 1, false)
+        );
+        assert_eq!(
+            vm.panes[0].project.as_ref().map(|(g, _)| g.as_str()),
+            Some("acl-fin")
+        );
+        assert_eq!(vm.sessions[0].group, "acl-fin");
+    }
+
+    #[test]
+    fn project_summary_counts_by_status_in_order() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "a", Some("p")),
+            ginfo(2, "b", Some("p")),
+            ginfo(3, "c", Some("p")),
+        ]));
+        for (id, state) in [
+            (1, AgentState::WaitingForInput),
+            (2, AgentState::Working),
+            (3, AgentState::WaitingForInput),
+        ] {
+            st.agents.insert(AgentId(id), agent(id, id, state));
+        }
+        let vm = st.view_model(Instant::now());
+        assert_eq!(
+            vm.projects[0].summary,
+            [(Dot::Working, 1), (Dot::Waiting, 2)]
+        );
+    }
+
+    fn git_info(branch: Option<&str>, changed: u32, ahead: u32, behind: u32) -> GitInfo {
+        GitInfo {
+            root: "/src/api".into(),
+            branch: branch.map(str::to_owned),
+            head: "a1b2c3d".into(),
+            upstream: None,
+            ahead,
+            behind,
+            changed,
+            linked: false,
+        }
+    }
+
+    fn with_git(mut st: State) -> State {
+        st.set_git_enabled(true);
+        st
+    }
+
+    fn asked(out: &[ClientMsg]) -> Vec<u64> {
+        out.iter()
+            .map(|m| match m {
+                ClientMsg::GitStatus { session } => session.0,
+                other => panic!("not a git request: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn git_is_asked_for_the_visible_panes_and_each_projects_first_tab() {
+        let mut st = with_git(two_projects());
+        let out = st.git_requests(Instant::now(), true);
+        // Project `a` is shown (1, 2); `b` contributes its first tab, 3, for the sidebar.
+        assert_eq!(asked(&out), [1, 2, 3]);
+    }
+
+    #[test]
+    fn git_is_asked_once_until_the_poll_interval_passes() {
+        let mut st = with_git(with_sessions(1));
+        let t0 = Instant::now();
+        assert_eq!(asked(&st.git_requests(t0, true)), [1]);
+        assert!(
+            st.git_requests(t0 + Duration::from_secs(4), true)
+                .is_empty()
+        );
+        assert_eq!(
+            asked(&st.git_requests(t0 + Duration::from_secs(5), true)),
+            [1]
+        );
+        assert!(
+            st.git_requests(t0 + Duration::from_secs(9), true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_new_folder_is_asked_at_once() {
+        let mut st = with_git(with_sessions(1));
+        let t0 = Instant::now();
+        st.git_requests(t0, true);
+        st.apply(HostMsg::SessionCwd {
+            session: sid(1),
+            cwd: "/src/other".into(),
+        });
+        assert_eq!(
+            asked(&st.git_requests(t0 + Duration::from_secs(1), true)),
+            [1]
+        );
+    }
+
+    #[test]
+    fn an_unfocused_window_asks_only_what_was_never_asked() {
+        let mut st = with_git(with_sessions(2));
+        let t0 = Instant::now();
+        assert_eq!(asked(&st.git_requests(t0, false)), [1]);
+        let later = t0 + Duration::from_secs(60);
+        assert!(st.git_requests(later, false).is_empty());
+        assert_eq!(st.git_deadline(false), None);
+        assert!(st.git_deadline(true).is_some());
+        st.git_refresh_all();
+        assert_eq!(asked(&st.git_requests(later, true)), [1]);
+    }
+
+    #[test]
+    fn git_is_never_asked_without_the_feature() {
+        let mut st = with_sessions(1);
+        assert!(st.git_requests(Instant::now(), true).is_empty());
+        st.apply(HostMsg::Hello {
+            version: 4,
+            host_pid: 1,
+            features: vec![],
+        });
+        assert!(st.git_requests(Instant::now(), true).is_empty());
+        assert_eq!(st.git_deadline(true), None);
+    }
+
+    #[test]
+    fn finished_sessions_are_not_asked() {
+        let mut st = with_git(with_sessions(2));
+        st.set_preset(Preset::Columns);
+        set_state(&mut st, 1, SessionState::Exited(Some(0)));
+        set_state(&mut st, 2, SessionState::Lost);
+        assert!(st.git_requests(Instant::now(), true).is_empty());
+        assert_eq!(st.git_deadline(true), None);
+    }
+
+    #[test]
+    fn the_deadline_is_the_next_poll() {
+        let mut st = with_git(with_sessions(1));
+        assert_eq!(st.git_deadline(true), None);
+        let t0 = Instant::now();
+        st.git_requests(t0, true);
+        assert_eq!(st.git_deadline(true), Some(t0 + GIT_POLL));
+    }
+
+    #[test]
+    fn the_answer_builds_the_chip_of_the_pane_and_the_sidebar_block() {
+        let mut st = with_git(group_state(vec![
+            ginfo(1, "a", Some("p")),
+            ginfo(2, "b", Some("p")),
+        ]));
+        assert_eq!(st.view_model(Instant::now()).panes[0].git, None);
+        let status = |session, info| HostMsg::GitStatus { session, info };
+        st.apply(status(sid(1), Some(git_info(Some("develop"), 3, 1, 2))));
+        let vm = st.view_model(Instant::now());
+        let chip = GitChip {
+            label: "develop".into(),
+            changed: 3,
+            ahead: 1,
+            behind: 2,
+        };
+        assert_eq!(vm.panes[0].git.as_ref(), Some(&chip));
+        assert_eq!(vm.projects[0].branch.as_ref(), Some(&chip));
+        assert_eq!(vm.panes[1].git, None);
+
+        st.apply(status(sid(1), Some(git_info(None, 0, 0, 0))));
+        let vm = st.view_model(Instant::now());
+        assert_eq!(
+            vm.panes[0].git.as_ref().map(|g| g.label.as_str()),
+            Some("a1b2c3d")
+        );
+
+        st.apply(status(sid(1), None));
+        assert_eq!(st.view_model(Instant::now()).panes[0].git, None);
+    }
+
+    #[test]
+    fn the_sidebar_shows_the_first_top_level_tab_and_never_the_ungrouped_block() {
+        let mut st = with_git(group_state(vec![
+            ginfo(1, "a", Some("p")),
+            child(2, "sub", "p", 1),
+            ginfo(3, "loose", None),
+        ]));
+        for id in [2, 3] {
+            st.apply(HostMsg::GitStatus {
+                session: sid(id),
+                info: Some(git_info(Some("sub-branch"), 0, 0, 0)),
+            });
+        }
+        let vm = st.view_model(Instant::now());
+        assert!(vm.projects.iter().all(|p| p.branch.is_none()));
+        st.apply(HostMsg::GitStatus {
+            session: sid(1),
+            info: Some(git_info(Some("main"), 0, 0, 0)),
+        });
+        let vm = st.view_model(Instant::now());
+        let branch = |name: &str| {
+            vm.projects
+                .iter()
+                .find(|p| p.name == name)
+                .and_then(|p| p.branch.as_ref())
+                .map(|b| b.label.clone())
+        };
+        assert_eq!(branch("p").as_deref(), Some("main"));
+        assert_eq!(branch(""), None);
+    }
+
+    #[test]
+    fn a_host_without_git_clears_everything_and_stays_silent() {
+        let mut st = State::new();
+        let hello = |features: Vec<String>| HostMsg::Hello {
+            version: 4,
+            host_pid: 7,
+            features,
+        };
+        st.apply(hello(vec![FEATURE_GIT.into()]));
+        st.apply(HostMsg::Sessions(vec![ginfo(1, "a", Some("p"))]));
+        assert_eq!(asked(&st.git_requests(Instant::now(), true)), [1]);
+        st.apply(HostMsg::GitStatus {
+            session: sid(1),
+            info: Some(git_info(Some("main"), 1, 0, 0)),
+        });
+        let vm = st.view_model(Instant::now());
+        assert!(vm.panes[0].git.is_some() && vm.projects[0].branch.is_some());
+
+        st.apply(hello(vec![]));
+        let vm = st.view_model(Instant::now());
+        assert!(vm.panes[0].git.is_none() && vm.projects[0].branch.is_none());
+        assert!(st.git_requests(Instant::now(), true).is_empty());
+        // A late answer from the old host is not kept.
+        st.apply(HostMsg::GitStatus {
+            session: sid(1),
+            info: Some(git_info(Some("main"), 1, 0, 0)),
+        });
+        assert!(st.view_model(Instant::now()).panes[0].git.is_none());
+    }
+
+    #[test]
+    fn a_reconnect_to_a_host_with_git_asks_again() {
+        let mut st = with_git(with_sessions(1));
+        let t0 = Instant::now();
+        st.git_requests(t0, true);
+        st.apply(HostMsg::GitStatus {
+            session: sid(1),
+            info: Some(git_info(Some("main"), 0, 0, 0)),
+        });
+        st.set_git_enabled(true);
+        assert!(st.view_model(t0).panes[0].git.is_none());
+        assert_eq!(asked(&st.git_requests(t0, true)), [1]);
+    }
+
+    fn git_state(cwds: &[(u64, &str, &str)]) -> State {
+        let mut st = with_git(with_sessions(cwds.len() as u64));
+        for (id, root, branch) in cwds {
+            let mut info = git_info(Some(branch), 0, 0, 0);
+            info.root = (*root).into();
+            st.apply(HostMsg::GitStatus {
+                session: sid(*id),
+                info: Some(info),
+            });
+        }
+        st
+    }
+
+    #[test]
+    fn branch_answers_are_kept_per_session_and_reported_once() {
+        let mut st = with_git(with_sessions(2));
+        let answer = |remote: &str| HostMsg::GitBranches {
+            session: sid(1),
+            local: Vec::new(),
+            remote: vec![remote.into()],
+            worktrees: Vec::new(),
+        };
+        st.apply(answer("origin/a"));
+        st.apply(answer("origin/b"));
+        assert_eq!(
+            st.take_git_events(),
+            [GitEvent::Branches(sid(1)), GitEvent::Branches(sid(1))]
+        );
+        assert!(st.take_git_events().is_empty());
+        assert_eq!(st.git_branches(sid(1)).unwrap().remote, ["origin/b"]);
+        assert!(st.git_branches(sid(2)).is_none());
+        st.set_git_enabled(true);
+        assert!(st.git_branches(sid(1)).is_none());
+    }
+
+    #[test]
+    fn a_host_without_git_keeps_no_branch_answers() {
+        let mut st = with_sessions(1);
+        st.apply(HostMsg::GitBranches {
+            session: sid(1),
+            local: Vec::new(),
+            remote: Vec::new(),
+            worktrees: Vec::new(),
+        });
+        assert!(st.git_branches(sid(1)).is_none());
+        assert!(st.take_git_events().is_empty());
+    }
+
+    #[test]
+    fn git_done_is_queued_for_the_app_in_order() {
+        let mut st = with_git(with_sessions(1));
+        let err = GitError {
+            kind: menel_ipc::msg::GitErrorKind::NotFound,
+            message: "no such branch".into(),
+        };
+        st.apply(HostMsg::GitDone {
+            session: sid(1),
+            result: Ok("Switched".into()),
+        });
+        st.apply(HostMsg::GitDone {
+            session: sid(1),
+            result: Err(err.clone()),
+        });
+        assert_eq!(
+            st.take_git_events(),
+            [
+                GitEvent::Done(sid(1), Ok("Switched".into())),
+                GitEvent::Done(sid(1), Err(err)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_switcher_needs_git_info_and_the_feature() {
+        let mut st = with_git(with_sessions(2));
+        assert!(st.switcher_seed(sid(1)).is_none(), "no answer yet");
+        assert!(!st.focused_has_git());
+        st.apply(HostMsg::GitStatus {
+            session: sid(1),
+            info: Some(git_info(Some("develop"), 2, 0, 0)),
+        });
+        let seed = st.switcher_seed(sid(1)).unwrap();
+        assert_eq!(
+            (seed.root.as_str(), seed.chip.label.as_str()),
+            ("/src/api", "develop")
+        );
+        assert!(st.switcher_seed(sid(2)).is_none());
+        assert!(st.switcher_seed(sid(9)).is_none());
+        assert_eq!(st.focused, Some(sid(1)));
+        assert!(st.focused_has_git());
+        st.set_git_enabled(false);
+        assert!(st.switcher_seed(sid(1)).is_none());
+        assert!(!st.focused_has_git());
+    }
+
+    #[test]
+    fn only_working_or_waiting_agents_of_the_same_repository_count_as_busy() {
+        let mut st = git_state(&[
+            (1, "/src/api", "main"),
+            (2, "/src/api/", "main"),
+            (3, "/src/web", "main"),
+            (4, "/src/api", "main"),
+        ]);
+        st.agents
+            .insert(AgentId(1), agent(1, 1, AgentState::Working));
+        st.agents
+            .insert(AgentId(2), agent(2, 2, AgentState::WaitingForInput));
+        st.agents
+            .insert(AgentId(3), agent(3, 3, AgentState::Working));
+        st.agents.insert(AgentId(4), agent(4, 4, AgentState::Idle));
+        let busy = st.busy_agents(sid(1));
+        assert_eq!(
+            busy,
+            [
+                BusyAgent {
+                    kind: "claude".into(),
+                    session: "s1".into(),
+                    waiting: false
+                },
+                BusyAgent {
+                    kind: "claude".into(),
+                    session: "s2".into(),
+                    waiting: true
+                },
+            ]
+        );
+        assert_eq!(st.busy_agents(sid(3)).len(), 1);
+        for state in [
+            AgentState::Idle,
+            AgentState::Done,
+            AgentState::Failed,
+            AgentState::Starting,
+        ] {
+            st.agents.insert(AgentId(1), agent(1, 1, state));
+            st.agents.insert(AgentId(2), agent(2, 2, state));
+        }
+        assert!(st.busy_agents(sid(1)).is_empty());
+        assert!(st.busy_agents(sid(9)).is_empty());
+    }
+
+    #[test]
+    fn busy_agents_use_the_session_label_and_need_git_info() {
+        let mut st = with_git(group_state(vec![ginfo(1, "main", Some("api"))]));
+        st.agents
+            .insert(AgentId(1), agent(1, 1, AgentState::Working));
+        assert!(st.busy_agents(sid(1)).is_empty(), "no Git info yet");
+        st.apply(HostMsg::GitStatus {
+            session: sid(1),
+            info: Some(git_info(Some("main"), 0, 0, 0)),
+        });
+        assert_eq!(st.busy_agents(sid(1))[0].session, "api › main");
+    }
+
+    #[test]
+    fn here_for_follows_any_session_not_only_the_focused_one() {
+        let mut st = State::new();
+        let mut a = ginfo(1, "a", Some("api"));
+        a.cwd = Some("/home/u/api".into());
+        let mut b = ginfo(2, "b", Some("web"));
+        b.kind = wsl();
+        b.cwd = Some("/home/u/web".into());
+        st.apply(HostMsg::Sessions(vec![a, b]));
+        st.focused = Some(sid(1));
+        let here = st.here_for(sid(2), "bash", None, "linux").unwrap();
+        assert_eq!(here.shell, "wsl:Ubuntu");
+        assert_eq!(here.cwd.as_deref(), Some("/home/u/web"));
+        assert_eq!(here.group.as_deref(), Some("web"));
+        assert!(st.here_for(sid(9), "bash", None, "linux").is_none());
     }
 }

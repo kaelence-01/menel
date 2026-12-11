@@ -3,8 +3,8 @@
 use std::time::Instant;
 
 use menel_ipc::msg::{
-    AgentInfo, AgentState, AttentionItem, AttentionKind, Confidence, SessionInfo, SessionKind,
-    SessionState,
+    AgentInfo, AgentState, AttentionItem, AttentionKind, Confidence, GitInfo, SessionInfo,
+    SessionKind, SessionState,
 };
 use serde_json::{Value, json};
 
@@ -215,7 +215,39 @@ pub fn session_json(s: &SessionInfo) -> Value {
         "rows": s.size.rows,
         "pid": s.pid,
         "cwd": s.cwd,
+        "group": s.group,
+        "parent": s.parent.map(|p| p.0),
+        "declared": s.declared,
+        "color": s.color.map(|c| c.name()),
     })
+}
+
+/// Key/value lines of `menel-cli git`, keys padded to the longest one.
+pub fn git_text(g: &GitInfo) -> String {
+    let branch = g
+        .branch
+        .clone()
+        .unwrap_or_else(|| format!("detached at {}", g.head));
+    let rows = [
+        ("branch", branch),
+        ("head", g.head.clone()),
+        ("upstream", g.upstream.clone().unwrap_or_else(|| "-".into())),
+        ("ahead", g.ahead.to_string()),
+        ("behind", g.behind.to_string()),
+        ("changed", g.changed.to_string()),
+        ("root", g.root.clone()),
+        ("worktree", if g.linked { "linked" } else { "main" }.into()),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    rows.iter()
+        .map(|(k, v)| format!("{k:<w$}  {v}\n"))
+        .collect()
+}
+
+/// The `GitInfo` as one JSON line; `null` when there is none.
+pub fn git_json(g: Option<&GitInfo>) -> String {
+    let v = serde_json::to_value(g).unwrap_or(Value::Null);
+    format!("{v}\n")
 }
 
 #[cfg(test)]
@@ -274,5 +306,45 @@ mod tests {
         assert_eq!(bytes_str(1536), "1.5K");
         assert_eq!(bytes_str(12 * 1024 * 1024), "12.0M");
         assert_eq!(hms(3_661_007), "01:01:01.007");
+    }
+
+    fn git_info() -> GitInfo {
+        GitInfo {
+            root: "/w/menel".into(),
+            branch: Some("develop".into()),
+            head: "abc1234".into(),
+            upstream: Some("origin/develop".into()),
+            ahead: 2,
+            behind: 0,
+            changed: 5,
+            linked: false,
+        }
+    }
+
+    #[test]
+    fn git_text_lines() {
+        let t = git_text(&git_info());
+        assert!(t.starts_with("branch    develop\n"), "{t}");
+        assert!(t.contains("upstream  origin/develop\n"));
+        assert!(t.contains("worktree  main\n"));
+        let g = GitInfo {
+            branch: None,
+            upstream: None,
+            linked: true,
+            ..git_info()
+        };
+        let t = git_text(&g);
+        assert!(t.starts_with("branch    detached at abc1234\n"), "{t}");
+        assert!(t.contains("upstream  -\n"));
+        assert!(t.contains("worktree  linked\n"));
+    }
+
+    #[test]
+    fn git_json_shape() {
+        assert_eq!(git_json(None), "null\n");
+        let v: Value = serde_json::from_str(&git_json(Some(&git_info()))).unwrap();
+        assert_eq!(v["branch"], "develop");
+        assert_eq!(v["ahead"], 2);
+        assert_eq!(v["linked"], false);
     }
 }

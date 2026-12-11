@@ -1,0 +1,36 @@
+name: CI macOS
+
+# Not a pull-request check: hosted macOS runners are often unavailable for long stretches, so
+# this workflow must never gate `make merge` or `make release` (both wait on ci.yml only).
+# Run it on a branch before merging: gh workflow run ci-macos.yml --ref <branch>
+on:
+  push:
+    branches: [main, develop]
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace

@@ -16,7 +16,7 @@ use std::time::Duration;
 use menel_ipc::msg::{Metrics, MetricsScope, SessionId, SessionKind, SessionSpec, Size};
 use menel_pty::{Pty, PtyCommand, PtySize};
 
-use crate::backend::{Backend, BackendEvent, ProcObservation, SessionHandle};
+use crate::backend::{Backend, BackendEvent, ExecRequest, ProcObservation, SessionHandle};
 
 /// How long the pump waits for output before checking whether the child exited.
 const POLL: Duration = Duration::from_millis(100);
@@ -55,6 +55,15 @@ impl SessionHandle for LocalSession {
 
     fn pid(&self) -> Option<u32> {
         Some(self.pty.child_id())
+    }
+
+    fn exec(&self, req: &ExecRequest) -> io::Result<menel_proc::ExecOutput> {
+        let Some((program, args)) = req.argv.split_first() else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty argv"));
+        };
+        let mut cmd = menel_proc::git_command(program);
+        cmd.args(args).current_dir(&req.cwd);
+        menel_proc::run_limited(&mut cmd, req.timeout, req.max_output)
     }
 }
 

@@ -50,7 +50,9 @@ fn spawn_and_wait(
     c.send(ClientMsg::Spawn(spec.clone()))?;
     loop {
         match c.recv(Duration::from_secs(30)) {
-            Recv::Msg((_, HostMsg::SessionCreated(info))) if info.name == spec.name => {
+            Recv::Msg((_, HostMsg::SessionCreated(info)))
+                if info.name == spec.name && info.group == spec.group =>
+            {
                 return Ok(Ok(info));
             }
             Recv::Msg((_, HostMsg::Error { code, message })) => {
@@ -74,10 +76,10 @@ pub(crate) fn cmd_up(host: &str, args: &[String], io: &mut Io) -> Result<(), Cli
     let mut rows: Vec<(String, String, Option<u64>, Option<String>)> = Vec::new();
     for item in plan(&l.declared, &existing) {
         match item.action {
-            Action::Running(id) => rows.push((item.full_name, "running".into(), Some(id.0), None)),
+            Action::Running(id) => rows.push((item.name, "running".into(), Some(id.0), None)),
             Action::Spawn(spec) => match spawn_and_wait(&mut c, &spec)? {
-                Ok(info) => rows.push((item.full_name, "started".into(), Some(info.id.0), None)),
-                Err(m) => rows.push((item.full_name, format!("failed: {m}"), None, Some(m))),
+                Ok(info) => rows.push((item.name, "started".into(), Some(info.id.0), None)),
+                Err(m) => rows.push((item.name, format!("failed: {m}"), None, Some(m))),
             },
         }
     }
@@ -123,21 +125,13 @@ pub(crate) fn cmd_up(host: &str, args: &[String], io: &mut Io) -> Result<(), Cli
     Ok(())
 }
 
-/// Sessions of the host that belong to the workspace (name starts with `<workspace>/`).
-fn of_workspace<'a>(ws: &Workspace, all: &'a [SessionInfo]) -> Vec<&'a SessionInfo> {
-    let prefix = format!("{}/", ws.name);
-    let mut v: Vec<&SessionInfo> = all.iter().filter(|s| s.name.starts_with(&prefix)).collect();
-    v.sort_by_key(|s| s.id);
-    v
-}
-
 pub(crate) fn cmd_down(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
     let p = parse("down", args, &["forget", "json"], &[])?;
     at_most_one("down", &p)?;
     let l = load(&p.pos, io)?;
     let mut c = Client::connect(host, "menel-cli")?;
     let (all, _) = c.list()?;
-    let mine = of_workspace(&l.ws, &all);
+    let mine = menel_workspace::of_workspace(&l.ws.name, &all);
     let active: Vec<SessionId> = mine
         .iter()
         .filter(|s| is_active(&s.state))
@@ -165,7 +159,7 @@ pub(crate) fn cmd_down(host: &str, args: &[String], io: &mut Io) -> Result<(), C
     let mut rows: Vec<(String, u64, String)> = Vec::new();
     let mut failed = false;
     let mut to_forget = Vec::new();
-    for s in of_workspace(&l.ws, &now) {
+    for s in menel_workspace::of_workspace(&l.ws.name, &now) {
         let was_active = active.contains(&s.id);
         let result = if is_active(&s.state) {
             failed = true;
@@ -237,10 +231,10 @@ pub(crate) fn cmd_status(host: &str, args: &[String], io: &mut Io) -> Result<(),
         Err(ClientError::NoHost(_)) => Vec::new(),
         Err(e) => return Err(e.into()),
     };
-    let mine = of_workspace(&l.ws, &all);
-    // The live session of a name, else the newest one.
+    let mine = menel_workspace::of_workspace(&l.ws.name, &all);
+    // The live declared session of a name, else the newest one.
     let pick = |name: &str| -> Option<&SessionInfo> {
-        let same = mine.iter().filter(|s| s.name == name);
+        let same = mine.iter().filter(|s| s.declared && s.name == name);
         same.clone()
             .find(|s| is_active(&s.state))
             .or_else(|| same.max_by_key(|s| s.id))
@@ -250,10 +244,10 @@ pub(crate) fn cmd_status(host: &str, args: &[String], io: &mut Io) -> Result<(),
     let mut rows: Vec<(String, bool, Option<&SessionInfo>)> = l
         .declared
         .iter()
-        .map(|d| (d.full_name.clone(), true, pick(&d.full_name)))
+        .map(|d| (d.name.clone(), true, pick(&d.name)))
         .collect();
     for s in &mine {
-        if !l.declared.iter().any(|d| d.full_name == s.name) {
+        if !(s.declared && l.declared.iter().any(|d| d.name == s.name)) {
             rows.push((s.name.clone(), false, Some(s)));
         }
     }

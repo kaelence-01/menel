@@ -13,7 +13,7 @@ use menel_workspace::{Action, Workspace, plan};
 pub struct Launch {
     /// Workspace name (header title).
     pub name: String,
-    /// Host name of the first declared session; it takes the focus.
+    /// Name of the first declared session inside the workspace; it takes the focus.
     pub first: Option<String>,
     /// Sessions to spawn (the ones not running yet).
     pub specs: Vec<SessionSpec>,
@@ -48,7 +48,7 @@ pub fn prepare(
     let file = Workspace::find(path).map_err(|e| format!("menel.toml: {e}"))?;
     let (ws, warnings) = Workspace::load(&file).map_err(|e| format!("menel.toml: {e}"))?;
     let shell = menel_workspace::default_shell_for(os, env_shell);
-    let first = ws.sessions(os, &shell).first().map(|d| d.full_name.clone());
+    let first = ws.sessions(os, &shell).first().map(|d| d.name.clone());
     Ok(Launch {
         name: ws.name.clone(),
         first,
@@ -93,6 +93,19 @@ mod tests {
             pid: None,
             last_seq: 0,
             cwd: None,
+            group: None,
+            parent: None,
+            declared: false,
+            color: None,
+        }
+    }
+
+    /// A declared session of project `group`, as `menel-cli up` spawns it.
+    fn declared(id: u64, group: &str, name: &str, state: SessionState) -> SessionInfo {
+        SessionInfo {
+            group: Some(group.into()),
+            declared: true,
+            ..info(id, name, state)
         }
     }
 
@@ -103,15 +116,15 @@ mod tests {
     #[test]
     fn absent_sessions_are_spawned_in_declared_order() {
         let specs = spawns_for(&ws(), &[], "linux", "sh");
-        assert_eq!(names(&specs), ["demo/api", "demo/web"]);
+        assert_eq!(names(&specs), ["api", "web"]);
     }
 
     #[test]
     fn running_sessions_are_not_spawned() {
         let existing = [
-            info(1, "demo/api", SessionState::Running),
-            info(2, "demo/web", SessionState::Booting),
-            info(3, "other/x", SessionState::Running),
+            declared(1, "demo", "api", SessionState::Running),
+            declared(2, "demo", "web", SessionState::Booting),
+            declared(3, "other", "x", SessionState::Running),
         ];
         assert!(spawns_for(&ws(), &existing, "linux", "sh").is_empty());
     }
@@ -119,21 +132,18 @@ mod tests {
     #[test]
     fn finished_and_lost_sessions_are_spawned_again() {
         let existing = [
-            info(1, "demo/api", SessionState::Exited(Some(0))),
-            info(2, "demo/web", SessionState::Lost),
+            declared(1, "demo", "api", SessionState::Exited(Some(0))),
+            declared(2, "demo", "web", SessionState::Lost),
         ];
         assert_eq!(
             names(&spawns_for(&ws(), &existing, "linux", "sh")),
-            ["demo/api", "demo/web"]
+            ["api", "web"]
         );
         let mixed = [
-            info(1, "demo/api", SessionState::Killed),
-            info(2, "demo/web", SessionState::Running),
+            declared(1, "demo", "api", SessionState::Killed),
+            declared(2, "demo", "web", SessionState::Running),
         ];
-        assert_eq!(
-            names(&spawns_for(&ws(), &mixed, "linux", "sh")),
-            ["demo/api"]
-        );
+        assert_eq!(names(&spawns_for(&ws(), &mixed, "linux", "sh")), ["api"]);
     }
 
     #[test]

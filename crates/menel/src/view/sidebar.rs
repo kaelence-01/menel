@@ -1,13 +1,182 @@
-//! Left sidebar: sessions grouped by workspace.
+//! Left sidebar: project blocks with their tabs and sub-agents (ADR-0012).
+
+use std::borrow::Cow;
 
 use menel_render::Rect;
 
 use super::canvas::{Canvas, rect};
 use super::theme::{
-    NEBULA, NEBULA_2, SILVER, WAITING, format_mem, size, space, status_color, text,
+    BLOCK_FILL, NEBULA, NEBULA_2, SILVER, WAITING, format_mem, project_color, project_tint, radius,
+    size, space, status_color, text,
 };
 use super::ui::{self, ButtonKind};
-use super::vm::{Dot, Hit, SessionRow, ViewModel};
+use super::vm::{Dot, Hit, ProjectView, SessionRow, ViewModel, monogram};
+
+/// Status marks a collapsed block shows before it folds the rest into `+N`.
+const COLLAPSED_MARKS: usize = 8;
+
+/// One project block of the sidebar and the rows of `vm.sessions` it covers.
+struct Block<'a> {
+    project: Cow<'a, ProjectView>,
+    rows: &'a [SessionRow],
+    /// Index of `rows[0]` in `vm.sessions`.
+    first: usize,
+}
+
+/// The blocks in the order of `vm.sessions`, which keeps a project's rows together. A block
+/// without a `ProjectView` in `vm.projects` is drawn as an expanded, uncoloured one.
+fn blocks(vm: &ViewModel) -> Vec<Block<'_>> {
+    let mut out = Vec::new();
+    let mut first = 0;
+    while first < vm.sessions.len() {
+        let group = vm.sessions[first].group.as_str();
+        let len = vm.sessions[first..]
+            .iter()
+            .take_while(|s| s.group == group)
+            .count();
+        let rows = &vm.sessions[first..first + len];
+        let project = match vm.projects.iter().find(|p| p.name == group) {
+            Some(p) => Cow::Borrowed(p),
+            None => Cow::Owned(ProjectView {
+                name: group.to_owned(),
+                monogram: monogram(group),
+                color: None,
+                collapsed: false,
+                tabs: len,
+                summary: Vec::new(),
+                active: rows.iter().any(|s| s.focused),
+                branch: None,
+                branch_session: None,
+            }),
+        };
+        out.push(Block {
+            project,
+            rows,
+            first,
+        });
+        first += len;
+    }
+    out
+}
+
+/// Vertical sizes of a block, in physical px.
+#[derive(Clone, Copy)]
+struct Metrics {
+    head: f32,
+    summary: f32,
+    row: f32,
+    pad: f32,
+    gap: f32,
+}
+
+impl Metrics {
+    fn new(c: &Canvas<'_>) -> Self {
+        Self {
+            head: c.px(size::SECTION_H),
+            summary: c.px(size::SUMMARY_H),
+            row: c.px(size::ROW_H),
+            pad: c.px(space::XS),
+            gap: c.px(space::M),
+        }
+    }
+
+    /// Height of a block without its rows.
+    fn fixed(&self, b: &Block<'_>) -> f32 {
+        let summary = if has_summary_line(&b.project) {
+            self.summary
+        } else {
+            0.0
+        };
+        self.head + summary + self.pad
+    }
+}
+
+/// An open block has a line under its header when it has statuses or a branch to show.
+fn has_summary_line(p: &ProjectView) -> bool {
+    !p.collapsed && (!p.summary.is_empty() || p.branch.is_some())
+}
+
+/// A block that fits, with the rows of `vm.sessions` it draws (`from..to`; empty when collapsed).
+struct Placed {
+    block: usize,
+    from: usize,
+    to: usize,
+}
+
+struct Plan {
+    placed: Vec<Placed>,
+    /// Rows of expanded blocks before `start`.
+    above: usize,
+    /// Rows of expanded blocks that do not fit under the last placed block.
+    below: usize,
+}
+
+/// Lays blocks out from session `start` down to `limit`, top at `y`.
+///
+/// Rows of collapsed blocks are never counted in `above` or `below`: they are not drawn on
+/// purpose, only the rows that do not fit are "more". A block is drawn only when its header,
+/// summary and first row fit; the others stop the walk. Only the block that holds `start` can
+/// begin mid-way, and it keeps its header.
+fn plan(blocks: &[Block<'_>], start: usize, mut y: f32, limit: f32, m: Metrics) -> Plan {
+    let mut out = Plan {
+        placed: Vec::new(),
+        above: 0,
+        below: 0,
+    };
+    let mut full = false;
+    for (i, b) in blocks.iter().enumerate() {
+        let end = b.first + b.rows.len();
+        let expanded = !b.project.collapsed;
+        if end <= start {
+            if expanded {
+                out.above += b.rows.len();
+            }
+            continue;
+        }
+        let from = b.first.max(start);
+        if expanded {
+            out.above += from - b.first;
+        }
+        if full {
+            if expanded {
+                out.below += end - from;
+            }
+            continue;
+        }
+        if !expanded {
+            if y + m.head + m.pad > limit {
+                full = true;
+                continue;
+            }
+            out.placed.push(Placed {
+                block: i,
+                from,
+                to: from,
+            });
+            y += m.head + m.pad + m.gap;
+            continue;
+        }
+        let top = y + m.fixed(b);
+        let mut n = 0;
+        while from + n < end && top + (n + 1) as f32 * m.row <= limit {
+            n += 1;
+        }
+        if n == 0 {
+            full = true;
+            out.below += end - from;
+            continue;
+        }
+        out.placed.push(Placed {
+            block: i,
+            from,
+            to: from + n,
+        });
+        out.below += end - from - n;
+        full = from + n < end;
+        y = top + n as f32 * m.row + m.gap;
+    }
+    out
+}
 
 /// Draws the sidebar card into `area` (physical px).
 pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
@@ -19,7 +188,7 @@ pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
         area.w,
         (area.h - brand.h).max(0.0),
     );
-    let band = ui::section_heading(c, below, "Sessions");
+    let band = ui::section_heading(c, below, "Projects");
     let new = ui::button(
         c,
         band.x + band.w - c.px(space::L),
@@ -31,16 +200,19 @@ pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
 
     let inset = c.px(space::XS);
     let pad = c.px(space::L);
-    let (group_h, row_h) = (c.px(space::XXL), c.px(size::ROW_H));
     let more_h = c.px(space::XL);
+    let m = Metrics::new(c);
     let list_x = area.x + inset;
     let list_w = area.w - 2.0 * inset;
     let bottom = area.y + area.h - inset;
     let mut y = band.y + band.h + inset;
 
+    let all = blocks(vm);
     let start = vm.sidebar_scroll.min(vm.sessions.len().saturating_sub(1));
-    if start > 0 {
-        let t = format!("▲ {start} more");
+    let mut limit = bottom;
+    let mut layout = plan(&all, start, y, limit, m);
+    if layout.above > 0 {
+        let t = format!("▲ {} more", layout.above);
         c.text(
             area.x + pad,
             y + more_h / 2.0,
@@ -49,54 +221,22 @@ pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
             Some(area.w - 2.0 * pad),
         );
         y += more_h;
+        layout = plan(&all, start, y, limit, m);
     }
-    // Number of rows from `start` that fit above `limit`; the first one always gets its label.
-    let fit = |limit: f32| {
-        let (mut yy, mut cur, mut n) = (y, None, 0);
-        for s in &vm.sessions[start..] {
-            let new_group = cur != Some(s.group.as_str());
-            let need = if new_group { group_h + row_h } else { row_h };
-            if yy + need > limit {
-                break;
-            }
-            cur = Some(s.group.as_str());
-            yy += need;
-            n += 1;
-        }
-        n
-    };
-    let mut count = fit(bottom);
-    let mut hidden_below = vm.sessions.len() - start - count;
-    let mut limit = bottom;
-    if hidden_below > 0 {
+    if layout.below > 0 {
         // Reserve the space of the "more" line and fit again.
         limit = bottom - more_h;
-        count = fit(limit);
-        hidden_below = vm.sessions.len() - start - count;
+        layout = plan(&all, start, y, limit, m);
     }
-    let mut current: Option<&str> = None;
-    for s in &vm.sessions[start..start + count] {
-        if current != Some(s.group.as_str()) {
-            current = Some(s.group.as_str());
-            let label = if s.group.is_empty() {
-                "Sessions"
-            } else {
-                &s.group
-            };
-            c.text(
-                area.x + pad,
-                y + group_h / 2.0,
-                &label.to_uppercase(),
-                text::SECTION,
-                Some(area.w - 2.0 * pad),
-            );
-            y += group_h;
-        }
-        row(c, s, rect(list_x, y, list_w, row_h));
-        y += row_h;
+    for placed in &layout.placed {
+        let b = &all[placed.block];
+        let rows = &vm.sessions[placed.from..placed.to];
+        let h = m.fixed(b) + rows.len() as f32 * m.row;
+        block(c, b, rows, rect(list_x, y, list_w, h), m);
+        y += h + m.gap;
     }
-    if hidden_below > 0 {
-        let t = format!("▼ {hidden_below} more");
+    if layout.below > 0 {
+        let t = format!("▼ {} more", layout.below);
         c.text(
             area.x + pad,
             limit + more_h / 2.0,
@@ -104,6 +244,161 @@ pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
             text::META,
             Some(area.w - 2.0 * pad),
         );
+    }
+}
+
+/// One project block in `r`: frame, header, summary and the rows in `rows` (the ones that fit).
+fn block(c: &mut Canvas<'_>, b: &Block<'_>, rows: &[SessionRow], r: Rect, m: Metrics) {
+    let p = &b.project;
+    let border = if p.active { NEBULA_2 } else { NEBULA };
+    c.fill_bordered(r, BLOCK_FILL, radius::CARD, border);
+    let color = p.color.map(project_color);
+    if let Some(color) = color {
+        let corner = c.px(radius::CARD);
+        c.fill(
+            rect(
+                r.x,
+                r.y + corner,
+                c.px(size::ACCENT_BAR),
+                (r.h - 2.0 * corner).max(0.0),
+            ),
+            color,
+            0.0,
+        );
+    }
+    block_header(c, b, rect(r.x, r.y, r.w, m.head));
+    if p.collapsed {
+        return;
+    }
+    let mut y = r.y + m.head;
+    if has_summary_line(p) {
+        summary(c, p, rect(r.x, y, r.w, m.summary));
+        y += m.summary;
+    }
+    let inset = c.px(space::XS);
+    let step = c.px(space::L);
+    let guide = color.map_or(NEBULA_2, project_tint);
+    let line = c.px(size::BORDER);
+    for s in rows {
+        let indent = f32::from(s.depth) * step;
+        let row_r = rect(r.x + inset + indent, y, r.w - 2.0 * inset - indent, m.row);
+        // One guide per level, centred in that level's indent, so a child hangs under its parent.
+        for level in 0..s.depth {
+            let gx = r.x + inset + f32::from(level) * step + step / 2.0;
+            c.fill(rect(gx, y, line, m.row), guide, 0.0);
+        }
+        row(c, s, row_r);
+        y += m.row;
+    }
+}
+
+/// Chevron, monogram, name with its tab count (or the tab marks when collapsed) and the `+`.
+fn block_header(c: &mut Canvas<'_>, b: &Block<'_>, band: Rect) {
+    let p = &b.project;
+    let grouped = !p.name.is_empty();
+    let cy = band.y + band.h / 2.0;
+    let gap = c.px(space::S);
+    let mut x = band.x + c.px(space::L);
+    let right = band.x + band.w - c.px(space::S);
+
+    let plus = grouped.then(|| ui::icon_button(c, right, cy, "+"));
+    let edge = plus.map_or(right, |r| r.x - gap);
+
+    let chevron = if p.collapsed { "▸" } else { "▾" };
+    c.text(x, cy, chevron, text::META, None);
+    x += c.px(space::XL);
+    if !p.monogram.is_empty() {
+        let color = p.color.map(project_color);
+        x += ui::monogram(c, x, cy, size::SYMBOL, &p.monogram, color).w + c.px(space::M);
+    }
+
+    let title = if grouped { p.name.as_str() } else { "Sessions" };
+    let mark = c.px(size::STATUS_MARK);
+    let mark_step = mark + c.px(space::XS);
+    let shown = b.rows.len().min(COLLAPSED_MARKS);
+    let extra = (b.rows.len() > shown).then(|| format!("+{}", b.rows.len() - shown));
+    let tail = if p.collapsed {
+        let more = extra
+            .as_deref()
+            .map_or(0.0, |t| gap + c.width(t, text::META));
+        shown as f32 * mark_step + more
+    } else {
+        c.width(&tabs_label(b.rows.len()), text::META)
+    };
+    let name_max = (edge - x - gap - tail).max(0.0);
+    let name_w = c.text(x, cy, title, text::LABEL, Some(name_max));
+    let mut tx = x + name_w + gap;
+    if p.collapsed {
+        for s in &b.rows[..shown] {
+            ui::status_mark(c, tx + mark / 2.0, cy, s.dot);
+            tx += mark_step;
+        }
+        if let Some(t) = &extra {
+            c.text(tx, cy, t, text::META, None);
+        }
+    } else if tx + tail <= edge {
+        c.text(tx, cy, &tabs_label(b.rows.len()), text::META, None);
+    }
+
+    let toggle_right = plus.map_or(band.x + band.w, |r| r.x);
+    c.hit(
+        rect(band.x, band.y, toggle_right - band.x, band.h),
+        Hit::ToggleProject(p.name.clone()),
+    );
+    if let Some(r) = plus {
+        c.hit(r, Hit::NewTabIn(p.name.clone()));
+    }
+}
+
+fn tabs_label(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "tab" } else { "tabs" })
+}
+
+/// `⎇ develop ●3 · 2 working   1 waiting`: the branch of the project's first tab, then the
+/// block's statuses with their marks, as many as fit. The branch is cut to the line and the
+/// statuses are dropped before it.
+fn summary(c: &mut Canvas<'_>, p: &ProjectView, band: Rect) {
+    let cy = band.y + band.h / 2.0;
+    let mark = c.px(size::STATUS_MARK);
+    let gap = c.px(space::XS);
+    let sep = c.px(space::L);
+    let right = band.x + band.w - c.px(space::L);
+    let mut x = band.x + c.px(space::L);
+    if let Some(chip) = &p.branch
+        && ui::git_chip_width(c, chip) <= right - x
+    {
+        let shown = ui::git_chip(c, x, cy, chip);
+        if let Some(session) = p.branch_session {
+            c.hit(shown, Hit::GitChip(session));
+        }
+        x += shown.w;
+        if !p.summary.is_empty() {
+            x += sep / 2.0;
+            x += c.text(x, cy, "·", text::META, None) + sep / 2.0;
+        }
+    }
+    for (dot, n) in &p.summary {
+        let label = format!("{n} {}", status_word(*dot));
+        let w = mark + gap + c.width(&label, text::META);
+        if x + w > right {
+            break;
+        }
+        ui::status_mark(c, x + mark / 2.0, cy, *dot);
+        c.text(x + mark + gap, cy, &label, text::META, None);
+        x += w + sep;
+    }
+}
+
+fn status_word(dot: Dot) -> &'static str {
+    match dot {
+        Dot::Starting => "starting",
+        Dot::Working => "working",
+        Dot::Waiting => "waiting",
+        Dot::Idle => "idle",
+        Dot::Done => "done",
+        Dot::Failed => "failed",
+        Dot::Shell => "shell",
+        Dot::Ended => "ended",
     }
 }
 
@@ -208,12 +503,12 @@ fn row(c: &mut Canvas<'_>, s: &SessionRow, r: Rect) {
 
 #[cfg(test)]
 mod tests {
-    use menel_ipc::msg::SessionId;
+    use menel_ipc::msg::{ProjectColor, SessionId};
     use menel_render::{FontRole, FontWeight, Icon, IconPrim, RectPrim};
 
     use super::*;
-    use crate::view::theme::{CYAN, WORKING};
-    use crate::view::vm::{HostStatus, LayoutMode, ResourceRow};
+    use crate::view::theme::{CYAN, FAILED, PROJECT_LIME, WORKING};
+    use crate::view::vm::{HostStatus, ResourceRow};
 
     fn measure(t: &str, s: f32, _: FontRole, _: FontWeight, _: f32) -> f32 {
         t.chars().count() as f32 * s * 0.6
@@ -223,6 +518,8 @@ mod tests {
         SessionRow {
             id: SessionId(id),
             group: "web".into(),
+            depth: 0,
+            parent: None,
             name: format!("s{id}"),
             kind_label: "native".into(),
             dot,
@@ -238,6 +535,29 @@ mod tests {
         }
     }
 
+    fn tab(id: u64, group: &str, depth: u8) -> SessionRow {
+        SessionRow {
+            group: group.into(),
+            depth,
+            parent: (depth > 0).then_some(SessionId(1)),
+            ..session(id, Dot::Working)
+        }
+    }
+
+    fn project(name: &str, color: Option<ProjectColor>, collapsed: bool) -> ProjectView {
+        ProjectView {
+            name: name.into(),
+            monogram: monogram(name),
+            color,
+            collapsed,
+            tabs: 0,
+            summary: vec![(Dot::Working, 2), (Dot::Waiting, 1)],
+            active: false,
+            branch: None,
+            branch_session: None,
+        }
+    }
+
     fn model(sessions: Vec<SessionRow>) -> ViewModel {
         let zero = |label: &str| ResourceRow {
             label: label.into(),
@@ -246,9 +566,11 @@ mod tests {
             cpu_share: 0.0,
         };
         ViewModel {
+            projects: Vec::new(),
             title: "MENEL".into(),
             host: HostStatus::Connected,
-            layout: LayoutMode::Focus,
+            layout: None,
+            tab_bar: None,
             sessions,
             panes: Vec::new(),
             attention: Vec::new(),
@@ -262,6 +584,9 @@ mod tests {
             palette: None,
             search: None,
             update: Default::default(),
+            drop_preview: None,
+            tab_insert: None,
+            picker: None,
         }
     }
 
@@ -365,5 +690,198 @@ mod tests {
             .count();
         assert_eq!(sessions, 3);
         assert_eq!(d.hits.iter().filter(|h| **h == Hit::NewSession).count(), 1);
+    }
+
+    fn blocks_model(collapsed: bool) -> ViewModel {
+        let mut rows = vec![
+            tab(1, "api", 0),
+            tab(2, "api", 1),
+            tab(3, "api", 0),
+            tab(4, "", 0),
+        ];
+        for row in &mut rows[..3] {
+            row.dot = Dot::Failed;
+        }
+        let mut vm = model(rows);
+        vm.projects = vec![
+            project("api", Some(ProjectColor::Lime), collapsed),
+            project("", None, false),
+        ];
+        vm
+    }
+
+    fn session_x(vm: &ViewModel, id: u64) -> f32 {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
+        draw(&mut c, vm, rect(0.0, 0.0, 240.0, 600.0));
+        c.hits
+            .iter()
+            .find(|h| h.hit == Hit::Session(SessionId(id)))
+            .expect("row is drawn")
+            .rect
+            .x
+    }
+
+    fn on_branch(vm: &mut ViewModel) {
+        vm.projects[0].branch = Some(crate::view::vm::GitChip {
+            label: "develop".into(),
+            changed: 3,
+            ahead: 0,
+            behind: 0,
+        });
+    }
+
+    #[test]
+    fn project_line_starts_with_the_branch_then_the_statuses() {
+        let mut vm = blocks_model(false);
+        on_branch(&mut vm);
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
+        draw(&mut c, &vm, rect(0.0, 0.0, 240.0, 600.0));
+        let x = |s: &str| c.frame.texts.iter().find(|t| t.text == s).map(|t| t.x);
+        let (branch, changed, dot, working) = (x("develop"), x("●3"), x("·"), x("2 working"));
+        assert!(branch < changed && changed < dot && dot < working);
+        assert!(x("⎇").is_some());
+        assert!(x("3 tabs").is_some());
+    }
+
+    #[test]
+    fn the_project_chip_opens_the_switcher_of_its_session() {
+        let mut vm = blocks_model(false);
+        on_branch(&mut vm);
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
+        draw(&mut c, &vm, rect(0.0, 0.0, 240.0, 600.0));
+        assert!(!c.hits.iter().any(|h| matches!(h.hit, Hit::GitChip(_))));
+
+        vm.projects[0].branch_session = Some(SessionId(2));
+        let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
+        draw(&mut c, &vm, rect(0.0, 0.0, 240.0, 600.0));
+        let chips: Vec<_> = c
+            .hits
+            .iter()
+            .filter(|h| h.hit == Hit::GitChip(SessionId(2)))
+            .collect();
+        assert_eq!(chips.len(), 1);
+        assert!(chips[0].rect.w > 0.0);
+    }
+
+    #[test]
+    fn project_line_is_unchanged_without_a_branch() {
+        let d = drawn(&blocks_model(false));
+        assert!(!d.texts.iter().any(|t| t == "⎇" || t == "·"));
+        assert!(d.texts.iter().any(|t| t == "2 working"));
+    }
+
+    #[test]
+    fn a_branch_alone_still_gets_its_line() {
+        let mut vm = blocks_model(false);
+        on_branch(&mut vm);
+        vm.projects[0].summary.clear();
+        let with = session_y(&vm, 1);
+        let mut plain = blocks_model(false);
+        plain.projects[0].summary.clear();
+        assert!(with > session_y(&plain, 1));
+        assert!(drawn(&vm).texts.iter().any(|t| t == "develop"));
+        assert!(!drawn(&vm).texts.iter().any(|t| t == "·"));
+    }
+
+    fn session_y(vm: &ViewModel, id: u64) -> f32 {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
+        draw(&mut c, vm, rect(0.0, 0.0, 240.0, 600.0));
+        c.hits
+            .iter()
+            .find(|h| h.hit == Hit::Session(SessionId(id)))
+            .expect("row is drawn")
+            .rect
+            .y
+    }
+
+    #[test]
+    fn heading_says_projects() {
+        let d = drawn(&blocks_model(false));
+        assert!(d.texts.iter().any(|t| t == "PROJECTS"));
+    }
+
+    #[test]
+    fn collapsed_block_draws_no_rows_but_toggles() {
+        let d = drawn(&blocks_model(true));
+        let rows: Vec<_> = d
+            .hits
+            .iter()
+            .filter_map(|h| match h {
+                Hit::Session(id) => Some(id.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows, [4]);
+        assert!(d.hits.contains(&Hit::ToggleProject("api".into())));
+        assert!(d.texts.iter().any(|t| t == "api"));
+        assert!(!d.texts.iter().any(|t| t == "s1"));
+        // One status mark per hidden tab.
+        let marks = d.icons.iter().filter(|i| i.color == FAILED).count();
+        assert_eq!(marks, 3);
+    }
+
+    #[test]
+    fn expanded_block_has_a_plus_and_one_hit_per_row() {
+        let d = drawn(&blocks_model(false));
+        let sessions = d
+            .hits
+            .iter()
+            .filter(|h| matches!(h, Hit::Session(_)))
+            .count();
+        assert_eq!(sessions, 4);
+        assert!(d.hits.contains(&Hit::NewTabIn("api".into())));
+        assert!(d.hits.contains(&Hit::ToggleProject("api".into())));
+        assert!(d.texts.iter().any(|t| t == "2 working"));
+        assert!(d.texts.iter().any(|t| t == "3 tabs"));
+    }
+
+    #[test]
+    fn ungrouped_block_has_no_new_tab_hit() {
+        let d = drawn(&blocks_model(false));
+        assert!(!d.hits.contains(&Hit::NewTabIn(String::new())));
+        assert!(d.texts.iter().any(|t| t == "Sessions"));
+        assert!(d.hits.contains(&Hit::ToggleProject(String::new())));
+    }
+
+    #[test]
+    fn child_rows_are_indented_under_their_parent() {
+        let vm = blocks_model(false);
+        assert!(session_x(&vm, 2) > session_x(&vm, 1));
+        assert_eq!(session_x(&vm, 3), session_x(&vm, 1));
+    }
+
+    #[test]
+    fn coloured_block_has_a_coloured_edge_and_monogram() {
+        let d = drawn(&blocks_model(false));
+        let lime = |r: &RectPrim| r.color == PROJECT_LIME;
+        assert!(
+            d.rects
+                .iter()
+                .any(|r| lime(r) && r.rect.w == size::ACCENT_BAR)
+        );
+        assert!(d.texts.iter().any(|t| t == "AP"));
+        let plain = drawn(&model(vec![tab(1, "", 0)]));
+        assert!(!plain.rects.iter().any(lime));
+    }
+
+    #[test]
+    fn rows_of_collapsed_blocks_are_not_counted_as_more() {
+        let mut rows: Vec<SessionRow> = (1..=3).map(|i| tab(i, "old", 0)).collect();
+        rows.extend((4..=40).map(|i| tab(i, "", 0)));
+        let mut vm = model(rows);
+        vm.projects = vec![project("old", None, true), project("", None, false)];
+        let d = drawn(&vm);
+        let shown = d
+            .hits
+            .iter()
+            .filter(|h| matches!(h, Hit::Session(_)))
+            .count();
+        let down = d.texts.iter().find(|t| t.starts_with('▼')).unwrap();
+        assert_eq!(*down, format!("▼ {} more", 37 - shown));
+        assert!(!d.texts.iter().any(|t| t.starts_with('▲')));
     }
 }

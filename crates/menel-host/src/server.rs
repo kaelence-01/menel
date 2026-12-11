@@ -7,7 +7,7 @@ use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
 
-use menel_ipc::codec::{read_frame, write_frame};
+use menel_ipc::codec::{Frame, read_frame, read_message, write_frame};
 use menel_ipc::msg::{ClientMsg, ErrorCode, HostMsg, PROTOCOL_VERSION};
 use menel_ipc::transport::{Connection, Listener};
 
@@ -99,10 +99,16 @@ fn serve_connection(
         })?;
 
     let result = loop {
-        match read_frame::<_, ClientMsg>(&mut reader) {
-            Ok(Some(msg)) => {
+        match read_message::<_, ClientMsg>(&mut reader) {
+            Ok(Some(frame)) => {
+                let cmd = match frame {
+                    Frame::Msg(msg) => Cmd::Client(id, msg),
+                    // Goes through the core so the answer keeps its order among the client's
+                    // other messages and uses the client's own writer.
+                    Frame::Unknown => Cmd::UnknownRequest(id),
+                };
                 // The core dropped this client (too slow): stop on its next request.
-                if !alive.load(Ordering::Acquire) || cmd_tx.send(Cmd::Client(id, msg)).is_err() {
+                if !alive.load(Ordering::Acquire) || cmd_tx.send(cmd).is_err() {
                     break Ok(());
                 }
             }

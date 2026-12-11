@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use menel_ipc::codec::{read_frame, write_frame};
+use menel_ipc::codec::{Frame, read_message, write_frame};
 use menel_ipc::msg::guest::{GuestEvent, GuestRequest, ProcEntry};
 use menel_ipc::msg::{PROTOCOL_VERSION, Size};
 
@@ -72,8 +72,10 @@ impl Hub {
         let mut stdout = child.stdout.take().ok_or("no stdout")?;
         let (tx, rx) = sync_channel::<GuestEvent>(256);
         thread::spawn(move || {
-            while let Ok(Some(event)) = read_frame::<_, GuestEvent>(&mut stdout) {
-                if tx.send(event).is_err() {
+            while let Ok(Some(frame)) = read_message::<_, GuestEvent>(&mut stdout) {
+                if let Frame::Msg(event) = frame
+                    && tx.send(event).is_err()
+                {
                     break;
                 }
             }
@@ -178,7 +180,7 @@ impl Hub {
                 self.streams.entry(id).or_default().trees.push(procs)
             }
             GuestEvent::Error { message } => eprintln!("spike: guest error: {message}"),
-            GuestEvent::Hello { .. } => {}
+            GuestEvent::Hello { .. } | GuestEvent::ExecDone { .. } => {}
         }
     }
 

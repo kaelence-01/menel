@@ -7,19 +7,33 @@ use menel_render::{GridLayer, Rect};
 use super::canvas::{Canvas, rect};
 use super::geometry::PaneGeom;
 use super::theme::{
-    CYAN, NEBULA, OBSIDIAN, SILVER, VOID, WAITING, format_mem, radius, size, space, text,
+    CYAN, NEBULA, OBSIDIAN, SILVER, VOID, WAITING, format_mem, project_color, radius, size, space,
+    text,
 };
-use super::ui::{status_chip, status_chip_width};
-use super::vm::{Hit, PaneView};
+use super::ui::{git_chip, git_chip_width, monogram, status_chip, status_chip_width};
+use super::vm::{self, Hit, PaneView};
 
 /// Share of the header the title may take before it is ellipsized.
 const TITLE_SHARE: f32 = 0.4;
+/// Share of the header the program's window title may take before it is ellipsized.
+const PROGRAM_TITLE_SHARE: f32 = 0.3;
 
 /// Draws one pane at `g`.
 pub(crate) fn draw(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, font_px: f32) {
     let o = g.outer;
     c.fill_bordered(o, OBSIDIAN, radius::CARD, NEBULA);
-    let hh = header(c, p, o);
+    let (hh, chip) = header(c, p, o);
+    if let Some((_, color)) = &p.project {
+        // Inset by the corner radius so the edge stays inside the card's rounded top.
+        let corner = c.px(radius::CARD);
+        let edge = rect(
+            o.x + corner,
+            o.y,
+            (o.w - 2.0 * corner).max(0.0),
+            c.px(size::FOCUS_RING),
+        );
+        c.fill(edge, project_color(*color), 0.0);
+    }
     let body = body_rect(c, o, hh);
     draw_body(c, p, g, body, font_px);
 
@@ -28,10 +42,15 @@ pub(crate) fn draw(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, font_px: f32)
         c.ring(o, ring, radius::CARD, size::FOCUS_RING);
     }
     c.hit(o, Hit::Pane(p.session));
+    // After the pane's own region, which covers the header, so the chip wins under the pointer.
+    if let Some(r) = chip {
+        c.hit(r, Hit::GitChip(p.session));
+    }
 }
 
-/// Draws the header band and its divider; returns the band height in physical px.
-fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect) -> f32 {
+/// Draws the header band and its divider; returns the band height in physical px and the
+/// clickable area of the Git chip, as tall as the band, when it is drawn.
+fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect) -> (f32, Option<Rect>) {
     let hh = c.px(size::PANE_HEADER_H).min(o.h);
     let line = c.px(size::BORDER);
     c.fill(
@@ -51,28 +70,40 @@ fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect) -> f32 {
     let avail = (o.w - 2.0 * pad).max(0.0);
 
     let chip_w = status_chip_width(c, &p.status);
+    // The project monogram stays with the name and the chip: it is what tells panes apart.
+    let tile = p
+        .project
+        .as_ref()
+        .map(|(group, color)| (vm::monogram(group), project_color(*color)));
+    let tile_w = tile.as_ref().map_or(0.0, |_| c.px(size::BADGE) + gap);
     let title_w = c
         .width(&p.title, text::TITLE)
         .min(avail * TITLE_SHARE)
-        .min((avail - gap - chip_w).max(0.0));
+        .min((avail - gap - chip_w - tile_w).max(0.0));
     let kind = p
         .folder
         .as_deref()
         .or(Some(p.kind_label.as_str()))
         .filter(|k| !k.is_empty());
+    let program = p.program_title.as_deref();
     let agent = p.agent.as_deref();
     let metrics = metrics_text(p);
 
     // Optional items are kept in priority order and dropped from the end, so a narrow pane
-    // loses the metrics first and never shows an item without the ones before it.
+    // loses the metrics first and never shows an item without the ones before it. The program
+    // title is drawn right after the session name but ranks below the folder; the Git chip is
+    // drawn after the folder and ranks between them, so it drops before the folder does.
     let data = text::DATA.color(SILVER);
+    let program_w = program.map(|t| c.width(t, text::META).min(avail * PROGRAM_TITLE_SHARE));
     let widths = [
         kind.map(|k| c.width(k, data)),
+        p.git.as_ref().map(|g| git_chip_width(c, g)),
+        program_w,
         agent.map(|a| c.width(a, text::META)),
         metrics.as_deref().map(|m| c.width(m, data)),
     ];
-    let mut used = title_w + gap + chip_w;
-    let mut keep = [false; 3];
+    let mut used = tile_w + title_w + gap + chip_w;
+    let mut keep = [false; 5];
     for (slot, w) in keep.iter_mut().zip(widths) {
         match w {
             Some(w) if used + gap + w <= avail => {
@@ -85,20 +116,32 @@ fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect) -> f32 {
     }
 
     let mut x = o.x + pad;
+    if let Some((letters, color)) = &tile {
+        x += monogram(c, x, cy, size::BADGE, letters, Some(*color)).w + gap;
+    }
     if title_w > 0.0 {
         x += c.text(x, cy, &p.title, text::TITLE, Some(title_w)) + gap;
+    }
+    if let (true, Some(t), Some(w)) = (keep[2], program, program_w) {
+        x += c.text(x, cy, t, text::META, Some(w)) + gap;
     }
     if let (true, Some(k)) = (keep[0], kind) {
         x += c.text(x, cy, k, data, None) + gap;
     }
+    let mut chip = None;
+    if let (true, Some(g)) = (keep[1], p.git.as_ref()) {
+        let shown = git_chip(c, x, cy, g);
+        chip = Some(rect(shown.x, o.y, shown.w, hh));
+        x += shown.w + gap;
+    }
     x += status_chip(c, x, cy, p.dot, &p.status).w + gap;
-    if let (true, Some(a)) = (keep[1], agent) {
+    if let (true, Some(a)) = (keep[3], agent) {
         c.text(x, cy, a, text::META, None);
     }
-    if let (true, Some(m)) = (keep[2], metrics.as_deref()) {
+    if let (true, Some(m)) = (keep[4], metrics.as_deref()) {
         c.text_right(o.x + o.w - pad, cy, m, data);
     }
-    hh
+    (hh, chip)
 }
 
 fn metrics_text(p: &PaneView) -> Option<String> {
@@ -157,7 +200,7 @@ mod tests {
 
     use super::*;
     use crate::view::theme::status_icon;
-    use crate::view::vm::Dot;
+    use crate::view::vm::{Dot, GitChip};
 
     fn measure(t: &str, s: f32, _: FontRole, _: FontWeight, _: f32) -> f32 {
         t.chars().count() as f32 * s * 0.6
@@ -165,8 +208,10 @@ mod tests {
 
     fn pane() -> PaneView {
         PaneView {
+            project: None,
             session: SessionId(7),
             title: "build".into(),
+            program_title: None,
             dot: Dot::Working,
             status: "working".into(),
             kind_label: "native".into(),
@@ -178,6 +223,7 @@ mod tests {
             note: "Attaching…".into(),
             focused: false,
             flash: false,
+            git: None,
         }
     }
 
@@ -253,6 +299,92 @@ mod tests {
     }
 
     #[test]
+    fn program_title_follows_the_session_name() {
+        let mut p = pane();
+        p.title = "acl-financiero › main".into();
+        p.program_title = Some("Saludo y conversación".into());
+        let f = drawn(&p, 900.0);
+        let x = |s: &str| f.texts.iter().find(|t| t.text.contains(s)).map(|t| t.x);
+        let (name, program) = (x("acl-financiero › main"), x("Saludo"));
+        assert!(name.is_some() && program.is_some());
+        assert!(name < program);
+    }
+
+    #[test]
+    fn narrow_pane_drops_the_program_title_before_the_name() {
+        let mut p = pane();
+        p.program_title = Some("Saludo y conversación".into());
+        assert!(has_text(&drawn(&p, 600.0), "Saludo"));
+        let f = drawn(&p, 200.0);
+        assert!(has_text(&f, "build"));
+        assert!(has_text(&f, "working"));
+        assert!(!has_text(&f, "Saludo"));
+    }
+
+    fn on_branch(mut p: PaneView) -> PaneView {
+        p.folder = Some("~/src/api".into());
+        p.git = Some(GitChip {
+            label: "develop".into(),
+            changed: 3,
+            ahead: 1,
+            behind: 0,
+        });
+        p
+    }
+
+    #[test]
+    fn git_chip_follows_the_folder() {
+        let f = drawn(&on_branch(pane()), 600.0);
+        let x = |s: &str| f.texts.iter().find(|t| t.text == s).map(|t| t.x);
+        let (folder, branch) = (x("~/src/api"), x("develop"));
+        assert!(folder.is_some() && branch.is_some());
+        assert!(folder < branch);
+        assert!(x("●3").is_some() && x("↑1").is_some() && x("↓0").is_none());
+        assert!(!has_text(&drawn(&pane(), 600.0), "⎇"));
+    }
+
+    #[test]
+    fn git_chip_opens_the_switcher_and_wins_over_the_pane_under_it() {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, VOID, &mut m);
+        draw(&mut c, &on_branch(pane()), &geom(600.0), 16.0);
+        let chip = c
+            .hits
+            .iter()
+            .position(|h| h.hit == Hit::GitChip(SessionId(7)));
+        let pane_at = c.hits.iter().position(|h| h.hit == Hit::Pane(SessionId(7)));
+        let (chip, pane_at) = (chip.expect("chip hit"), pane_at.expect("pane hit"));
+        assert!(chip > pane_at, "the last registered hit wins");
+        let r = c.hits[chip].rect;
+        assert_eq!((r.y, r.h), (20.0, size::PANE_HEADER_H));
+
+        let mut c = Canvas::new(1.0, VOID, &mut m);
+        draw(&mut c, &pane(), &geom(600.0), 16.0);
+        assert!(!c.hits.iter().any(|h| matches!(h.hit, Hit::GitChip(_))));
+    }
+
+    #[test]
+    fn narrow_pane_drops_the_git_chip_before_the_folder() {
+        let p = on_branch(pane());
+        let f = drawn(&p, 400.0);
+        assert!(has_text(&f, "~/src/api") && has_text(&f, "develop"));
+        let f = drawn(&p, 250.0);
+        assert!(has_text(&f, "~/src/api"));
+        assert!(!has_text(&f, "develop") && !has_text(&f, "⎇"));
+        let f = drawn(&p, 150.0);
+        assert!(!has_text(&f, "~/src/api") && !has_text(&f, "develop"));
+    }
+
+    #[test]
+    fn git_chip_ranks_above_the_program_title() {
+        let mut p = on_branch(pane());
+        p.program_title = Some("Saludo y conversación".into());
+        let f = drawn(&p, 330.0);
+        assert!(has_text(&f, "develop"));
+        assert!(!has_text(&f, "Saludo"));
+    }
+
+    #[test]
     fn note_shows_without_a_grid() {
         let f = drawn(&pane(), 600.0);
         assert!(has_text(&f, "Attaching"));
@@ -275,5 +407,48 @@ mod tests {
         let f = drawn(&p, 600.0);
         assert_eq!(f.grids[0].origin, (g.content.x, g.content.y));
         assert!(!has_text(&f, "Attaching"));
+    }
+
+    fn grouped() -> PaneView {
+        PaneView {
+            project: Some(("acl-financiero".into(), menel_ipc::msg::ProjectColor::Lime)),
+            title: "acl-financiero › build".into(),
+            ..pane()
+        }
+    }
+
+    #[test]
+    fn grouped_header_has_the_project_edge_and_monogram() {
+        let color = crate::view::theme::PROJECT_LIME;
+        let f = drawn(&grouped(), 600.0);
+        let edge = f
+            .rects
+            .iter()
+            .find(|r| r.color == color && r.rect.h == size::FOCUS_RING)
+            .expect("top edge");
+        assert_eq!(edge.rect.y, 20.0);
+        assert!(has_text(&f, "AF"));
+        let plain = drawn(&pane(), 600.0);
+        assert!(!plain.rects.iter().any(|r| r.color == color));
+    }
+
+    #[test]
+    fn focus_ring_stays_cyan_on_a_grouped_pane() {
+        let mut p = grouped();
+        p.focused = true;
+        let f = drawn(&p, 600.0);
+        assert_eq!(f.overlay[0].border.unwrap().color, CYAN);
+    }
+
+    #[test]
+    fn monogram_stays_with_the_name_when_the_rest_drops() {
+        let mut p = grouped();
+        p.program_title = Some("a long program title".into());
+        p.folder = Some("~/src".into());
+        let wide = drawn(&p, 700.0);
+        assert!(has_text(&wide, "AF") && has_text(&wide, "~/src"));
+        let f = drawn(&p, 200.0);
+        assert!(!has_text(&f, "a long program title") && !has_text(&f, "~/src"));
+        assert!(has_text(&f, "AF") && has_text(&f, "working"));
     }
 }

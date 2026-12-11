@@ -6,11 +6,21 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod git;
 pub mod guest;
+
+pub use git::{GitBranch, GitError, GitErrorKind, GitInfo, GitWorktree};
 
 /// Version of the client/host protocol announced in the `Hello` messages.
 /// Version 2 added `SessionInfo::cwd`, which changes the wire encoding of `SessionInfo`.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// Version 3 added `group`, `parent`, `declared` and `color` to `SessionSpec` and `SessionInfo`
+/// (ADR-0012).
+/// Version 4 made decoding tolerant and added `HostMsg::Hello::features` (ADR-0014).
+pub const PROTOCOL_VERSION: u16 = 4;
+
+/// Host feature: it answers the Git requests of ADR-0014 (`GitStatus`, `GitBranches`,
+/// `GitSwitch`, `GitWorktree`). A client sends them only when `Hello::features` lists it.
+pub const FEATURE_GIT: &str = "git";
 
 /// Identifier of a terminal session, unique within a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -45,6 +55,56 @@ pub enum SessionKind {
     },
 }
 
+/// Entry of the project palette (ADR-0012). The UI maps each one to a colour token.
+/// Variant order is part of the wire format: append only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProjectColor {
+    Periwinkle,
+    Lilac,
+    Violet,
+    Orchid,
+    Lime,
+}
+
+impl ProjectColor {
+    pub const ALL: [ProjectColor; 5] = [
+        ProjectColor::Periwinkle,
+        ProjectColor::Lilac,
+        ProjectColor::Violet,
+        ProjectColor::Orchid,
+        ProjectColor::Lime,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ProjectColor::Periwinkle => "periwinkle",
+            ProjectColor::Lilac => "lilac",
+            ProjectColor::Violet => "violet",
+            ProjectColor::Orchid => "orchid",
+            ProjectColor::Lime => "lime",
+        }
+    }
+
+    /// Case-insensitive; surrounding spaces are ignored.
+    pub fn from_name(s: &str) -> Option<ProjectColor> {
+        let s = s.trim();
+        Self::ALL
+            .into_iter()
+            .find(|c| c.name().eq_ignore_ascii_case(s))
+    }
+
+    /// Colour for a group when no session of it carries one. FNV-1a over the UTF-8 bytes, so it
+    /// is stable across runs and machines.
+    pub fn for_group(group: &str) -> ProjectColor {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in group.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self::ALL[(hash % Self::ALL.len() as u64) as usize]
+    }
+}
+
 /// Everything needed to start a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSpec {
@@ -62,6 +122,18 @@ pub struct SessionSpec {
     pub env: Vec<(String, String)>,
     /// Initial terminal size.
     pub size: Size,
+    /// Project the session belongs to; `None` is ungrouped.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Session that started this one (an orchestrator); `None` for a top-level tab.
+    #[serde(default)]
+    pub parent: Option<SessionId>,
+    /// Started by `menel-cli up` from a `menel.toml`.
+    #[serde(default)]
+    pub declared: bool,
+    /// Project colour override; `None` lets the UI pick one.
+    #[serde(default)]
+    pub color: Option<ProjectColor>,
 }
 
 /// Lifecycle state of a session.
@@ -104,6 +176,18 @@ pub struct SessionInfo {
     /// `state.json` files written before it existed.
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Project the session belongs to; `None` is ungrouped.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Session that started this one (an orchestrator); `None` for a top-level tab.
+    #[serde(default)]
+    pub parent: Option<SessionId>,
+    /// Started by `menel-cli up` from a `menel.toml`.
+    #[serde(default)]
+    pub declared: bool,
+    /// Project colour override; `None` lets the UI pick one.
+    #[serde(default)]
+    pub color: Option<ProjectColor>,
 }
 
 /// Kind of agent, named after its detection template (for example `"claude"`).
@@ -220,6 +304,9 @@ pub struct AttentionItem {
 }
 
 /// Message from a client to the host.
+///
+/// Wire format rule (ADR-0014): variant order is part of the format. New variants go at the end;
+/// the version bumps only when an existing message changes shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
     /// First message on a connection.
@@ -286,9 +373,21 @@ pub enum ClientMsg {
         session: SessionId,
     },
     /// Give a session a new display name (checked with [`check_session_name`]). Refused with
-    /// `BadRequest` for workspace sessions (their name holds a `/`) and for a name another
-    /// session already has. Answered by a broadcast `SessionRenamed`.
+    /// `BadRequest` for declared sessions and for a name another session of the same group
+    /// already has. Answered by a broadcast `SessionRenamed`.
     Rename { session: SessionId, name: String },
+    /// Ask for the Git state of the session's folder. Answered by `HostMsg::GitStatus`.
+    /// Feature [`FEATURE_GIT`].
+    GitStatus { session: SessionId },
+    /// Ask for the branches and worktrees of the session's repository. Answered by
+    /// `HostMsg::GitBranches`. Feature [`FEATURE_GIT`].
+    GitBranches { session: SessionId },
+    /// Switch the session's folder to `branch` (a local name, or `<remote>/<branch>` to track a
+    /// remote one). Answered by `HostMsg::GitDone`. Feature [`FEATURE_GIT`].
+    GitSwitch { session: SessionId, branch: String },
+    /// Create, or find, the worktree of `branch`. Answered by `HostMsg::GitDone` with its path.
+    /// Feature [`FEATURE_GIT`].
+    GitWorktree { session: SessionId, branch: String },
 }
 
 /// Error category in [`HostMsg::Error`].
@@ -307,6 +406,9 @@ pub enum ErrorCode {
 }
 
 /// Message from the host to a client.
+///
+/// Wire format rule (ADR-0014): variant order is part of the format. New variants go at the end;
+/// the version bumps only when an existing message changes shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostMsg {
     /// Answer to the client's `Hello`.
@@ -315,6 +417,8 @@ pub enum HostMsg {
         version: u16,
         /// Process id of the host.
         host_pid: u32,
+        /// Optional abilities of this host, such as [`FEATURE_GIT`].
+        features: Vec<String>,
     },
     /// Answer to `List`.
     Sessions(Vec<SessionInfo>),
@@ -395,6 +499,26 @@ pub enum HostMsg {
     /// A session's working directory changed (see [`SessionInfo::cwd`]). Sent only on a change,
     /// not on every prompt. Appended last to keep the wire encoding of the earlier variants.
     SessionCwd { session: SessionId, cwd: String },
+    /// Answer to `ClientMsg::GitStatus`; `None` when the folder is not in a repository or the
+    /// session has not reported its folder yet. Feature [`FEATURE_GIT`].
+    GitStatus {
+        session: SessionId,
+        info: Option<GitInfo>,
+    },
+    /// Answer to `ClientMsg::GitBranches`. `remote` holds names such as `origin/main`.
+    /// Feature [`FEATURE_GIT`].
+    GitBranches {
+        session: SessionId,
+        local: Vec<GitBranch>,
+        remote: Vec<String>,
+        worktrees: Vec<GitWorktree>,
+    },
+    /// Answer to `GitSwitch` and `GitWorktree`: git's message, or for a worktree its path.
+    /// Feature [`FEATURE_GIT`].
+    GitDone {
+        session: SessionId,
+        result: Result<String, GitError>,
+    },
 }
 
 /// Shortest time between two [`HostMsg::Bell`] of the same session, in milliseconds.
@@ -404,23 +528,32 @@ pub const BELL_MIN_INTERVAL_MS: u64 = 1_000;
 pub const MAX_SESSION_NAME: usize = 64;
 
 /// Checks a new name for `Rename`: 1 to [`MAX_SESSION_NAME`] characters once trimmed, no control
-/// characters and no `/` (reserved for `<workspace>/<session>`). Returns the trimmed name, or a
-/// one-line reason for the user.
+/// characters and no `/` (kept forbidden so names stay unambiguous in logs and CLI output).
+/// Returns the trimmed name, or a one-line reason for the user.
 pub fn check_session_name(name: &str) -> Result<String, String> {
+    check_name(name, "name")
+}
+
+/// Checks a project name (`SessionSpec::group`) with the rules of [`check_session_name`].
+pub fn check_group_name(name: &str) -> Result<String, String> {
+    check_name(name, "project name")
+}
+
+fn check_name(name: &str, what: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("the name is empty".into());
+        return Err(format!("the {what} is empty"));
     }
     if name.chars().count() > MAX_SESSION_NAME {
         return Err(format!(
-            "the name is longer than {MAX_SESSION_NAME} characters"
+            "the {what} is longer than {MAX_SESSION_NAME} characters"
         ));
     }
     if name.chars().any(char::is_control) {
-        return Err("the name has control characters".into());
+        return Err(format!("the {what} has control characters"));
     }
     if name.contains('/') {
-        return Err("`/` is reserved for workspace sessions".into());
+        return Err(format!("`/` is not allowed in a {what}"));
     }
     Ok(name.to_owned())
 }
@@ -536,6 +669,39 @@ mod tests {
     }
 
     #[test]
+    fn project_color_names_round_trip() {
+        for c in ProjectColor::ALL {
+            assert_eq!(ProjectColor::from_name(c.name()), Some(c));
+        }
+        assert_eq!(
+            ProjectColor::from_name("  LiLaC "),
+            Some(ProjectColor::Lilac)
+        );
+        assert_eq!(ProjectColor::from_name("red"), None);
+    }
+
+    #[test]
+    fn project_color_for_group_is_stable_and_spread() {
+        let groups = ["web", "api", "menel", "acl-financiero", "shop", "docs"];
+        let colors: Vec<_> = groups.iter().map(|g| ProjectColor::for_group(g)).collect();
+        for (g, c) in groups.iter().zip(&colors) {
+            assert_eq!(ProjectColor::for_group(g), *c);
+        }
+        let distinct: std::collections::HashSet<_> = colors.into_iter().collect();
+        assert!(distinct.len() >= 3, "{distinct:?}");
+    }
+
+    #[test]
+    fn group_names_follow_session_name_rules() {
+        assert_eq!(check_group_name("  web ").as_deref(), Ok("web"));
+        assert!(check_group_name("  ").is_err());
+        assert!(check_group_name("a\nb").is_err());
+        assert!(check_group_name(&"x".repeat(MAX_SESSION_NAME + 1)).is_err());
+        let slash = check_group_name("a/b").unwrap_err();
+        assert!(slash.contains("project name"), "{slash}");
+    }
+
+    #[test]
     fn messages_round_trip() {
         let spec = SessionSpec {
             name: "dev".into(),
@@ -550,6 +716,10 @@ mod tests {
                 cols: 120,
                 rows: 30,
             },
+            group: Some("web".into()),
+            parent: Some(SessionId(4)),
+            declared: true,
+            color: Some(ProjectColor::Lime),
         };
         let msgs = vec![
             ClientMsg::Hello {
@@ -640,5 +810,143 @@ mod tests {
         assert_eq!(idx(&m), idx(&bell) + 1);
         let bytes = postcard::to_stdvec(&m).unwrap();
         assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+    }
+
+    #[test]
+    fn git_messages_round_trip_and_are_appended() {
+        let session = SessionId(2);
+        let client = vec![
+            ClientMsg::GitStatus { session },
+            ClientMsg::GitBranches { session },
+            ClientMsg::GitSwitch {
+                session,
+                branch: "main".into(),
+            },
+            ClientMsg::GitWorktree {
+                session,
+                branch: "feature/x".into(),
+            },
+        ];
+        let first = postcard::to_stdvec(&ClientMsg::Rename {
+            session,
+            name: "x".into(),
+        })
+        .unwrap()[0];
+        for (i, m) in client.into_iter().enumerate() {
+            let bytes = postcard::to_stdvec(&m).unwrap();
+            assert_eq!(bytes[0], first + 1 + i as u8);
+            assert_eq!(postcard::from_bytes::<ClientMsg>(&bytes).unwrap(), m);
+        }
+        let info = GitInfo {
+            root: "/src/menel".into(),
+            branch: None,
+            head: "abc1234".into(),
+            upstream: Some("origin/main".into()),
+            ahead: 1,
+            behind: 2,
+            changed: 3,
+            linked: true,
+        };
+        let host = [
+            HostMsg::GitStatus {
+                session,
+                info: Some(info),
+            },
+            HostMsg::GitStatus {
+                session,
+                info: None,
+            },
+            HostMsg::GitBranches {
+                session,
+                local: vec![GitBranch {
+                    name: "main".into(),
+                    current: true,
+                    worktree: Some("/src/menel".into()),
+                }],
+                remote: vec!["origin/main".into()],
+                worktrees: vec![GitWorktree {
+                    path: "/src/menel".into(),
+                    branch: Some("main".into()),
+                    head: "abc1234".into(),
+                    main: true,
+                }],
+            },
+            HostMsg::GitDone {
+                session,
+                result: Ok("Switched".into()),
+            },
+            HostMsg::GitDone {
+                session,
+                result: Err(GitError {
+                    kind: GitErrorKind::Uncommitted { changed: 4 },
+                    message: "4 changes".into(),
+                }),
+            },
+            HostMsg::GitDone {
+                session,
+                result: Err(GitError {
+                    kind: GitErrorKind::CheckedOutElsewhere { path: "/w".into() },
+                    message: "elsewhere".into(),
+                }),
+            },
+        ];
+        let cwd = postcard::to_stdvec(&HostMsg::SessionCwd {
+            session,
+            cwd: "/".into(),
+        })
+        .unwrap()[0];
+        for (i, m) in host.iter().enumerate() {
+            let bytes = postcard::to_stdvec(m).unwrap();
+            let expected = match i {
+                0 | 1 => cwd + 1,
+                2 => cwd + 2,
+                _ => cwd + 3,
+            };
+            assert_eq!(bytes[0], expected);
+            assert_eq!(&postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+        }
+        for kind in [
+            GitErrorKind::NotFound,
+            GitErrorKind::Timeout,
+            GitErrorKind::Failed,
+        ] {
+            let e = GitError {
+                kind,
+                message: String::new(),
+            };
+            let bytes = postcard::to_stdvec(&e).unwrap();
+            assert_eq!(postcard::from_bytes::<GitError>(&bytes).unwrap(), e);
+        }
+    }
+
+    #[test]
+    fn hello_features_round_trip() {
+        let m = HostMsg::Hello {
+            version: PROTOCOL_VERSION,
+            host_pid: 7,
+            features: vec![FEATURE_GIT.into()],
+        };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+    }
+
+    #[test]
+    fn host_variant_indexes_are_pinned() {
+        let idx = |m: &HostMsg| postcard::to_stdvec(m).unwrap()[0];
+        assert_eq!(
+            idx(&HostMsg::Hello {
+                version: 4,
+                host_pid: 1,
+                features: vec![]
+            }),
+            0
+        );
+        assert_eq!(
+            idx(&HostMsg::SessionCwd {
+                session: SessionId(1),
+                cwd: String::new()
+            }),
+            17
+        );
     }
 }

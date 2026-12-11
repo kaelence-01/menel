@@ -46,6 +46,19 @@ pub enum GuestRequest {
     },
     /// Ask the guest to exit.
     Shutdown,
+    /// Run `git` once, without a PTY, and answer with `ExecDone`. The guest refuses any
+    /// `argv[0]` other than `git` (ADR-0014). `id` is its own namespace, not the `Spawn` ids.
+    /// Appended last to keep the wire encoding of the earlier variants.
+    Exec {
+        id: u64,
+        /// `argv[0]` must be `git`.
+        argv: Vec<String>,
+        cwd: Option<String>,
+        /// The guest kills the process after this long.
+        timeout_ms: u32,
+        /// Per-stream cap in bytes; the rest of the output is dropped.
+        max_output: u32,
+    },
 }
 
 /// One process of a session's tree, as seen by the guest.
@@ -116,6 +129,15 @@ pub enum GuestEvent {
         /// Human-readable detail.
         message: String,
     },
+    /// Answer to `Exec`, with the `id` of the request. Appended last, like `Exec`.
+    ExecDone {
+        id: u64,
+        /// Exit code; `None` when killed, refused or not started.
+        code: Option<i32>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        timed_out: bool,
+    },
 }
 
 #[cfg(test)]
@@ -133,6 +155,28 @@ mod tests {
                 argv: vec!["claude".into(), "--resume".into()],
                 start_time: 123,
             }],
+        };
+        let b = postcard::to_stdvec(&e).unwrap();
+        assert_eq!(postcard::from_bytes::<GuestEvent>(&b).unwrap(), e);
+    }
+
+    #[test]
+    fn exec_round_trip() {
+        let r = GuestRequest::Exec {
+            id: 5,
+            argv: vec!["git".into(), "status".into()],
+            cwd: Some("/src".into()),
+            timeout_ms: 5000,
+            max_output: 1 << 20,
+        };
+        let b = postcard::to_stdvec(&r).unwrap();
+        assert_eq!(postcard::from_bytes::<GuestRequest>(&b).unwrap(), r);
+        let e = GuestEvent::ExecDone {
+            id: 5,
+            code: Some(0),
+            stdout: b"ok".to_vec(),
+            stderr: vec![],
+            timed_out: false,
         };
         let b = postcard::to_stdvec(&e).unwrap();
         assert_eq!(postcard::from_bytes::<GuestEvent>(&b).unwrap(), e);

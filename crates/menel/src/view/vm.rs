@@ -6,8 +6,10 @@
 
 use std::sync::Arc;
 
-use menel_ipc::msg::{AttentionId, AttentionKind, SessionId};
+use menel_ipc::msg::{AttentionId, AttentionKind, GitInfo, ProjectColor, SessionId};
 use menel_render::{GridSnapshot, Rect};
+
+use crate::layout;
 
 /// Connection to `menel-host`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,25 +43,19 @@ pub enum Dot {
     Ended,
 }
 
-/// How the centre area shows sessions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LayoutMode {
-    /// One session fills the centre.
-    #[default]
-    Focus,
-    /// Up to four sessions side by side (1: full; 2: two columns; 3–4: 2x2).
-    Grid,
-}
-
 /// One session in the sidebar.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionRow {
     /// Session id.
     pub id: SessionId,
-    /// Workspace name (the part before `/` in the host session name), or `""`.
+    /// `SessionInfo::group`: the project; empty when ungrouped.
     pub group: String,
-    /// Name without the workspace prefix.
+    /// The tab's name, without the project.
     pub name: String,
+    /// Indent level in the sidebar tree: 0 for a tab, 1 for its sub-agents, at most 2.
+    pub depth: u8,
+    /// The session that started this one, when it is a row of the same project.
+    pub parent: Option<SessionId>,
     /// `"native"` or `"wsl:<distro>"` (`"wsl"` for the default distro).
     pub kind_label: String,
     /// Status dot.
@@ -85,6 +81,89 @@ pub struct SessionRow {
     pub bell: bool,
 }
 
+/// One project block of the sidebar: the sessions that share a group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectView {
+    /// Group name; empty for the ungrouped block.
+    pub name: String,
+    /// Two-letter monogram, see [`monogram`].
+    pub monogram: String,
+    /// `None` for the ungrouped block.
+    pub color: Option<ProjectColor>,
+    pub collapsed: bool,
+    /// Number of tabs (sessions) in the block.
+    pub tabs: usize,
+    /// Counts per status for the summary line, in this order: Working, Waiting, Failed, Done,
+    /// Idle, Starting; zero counts omitted.
+    pub summary: Vec<(Dot, usize)>,
+    /// The block holds the focused session.
+    pub active: bool,
+    /// Git chip of the project's first top-level tab; `None` for the ungrouped block, outside a
+    /// repository and before the first answer.
+    pub branch: Option<GitChip>,
+    /// The session `branch` belongs to, where a click on the chip opens the switcher.
+    pub branch_session: Option<SessionId>,
+}
+
+/// What the Git chip of a pane header or project block shows (ADR-0014 §5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitChip {
+    /// The branch, or the short commit hash when HEAD is detached.
+    pub label: String,
+    /// Changed plus untracked files.
+    pub changed: u32,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+impl From<&GitInfo> for GitChip {
+    fn from(info: &GitInfo) -> Self {
+        Self {
+            label: info.branch.clone().unwrap_or_else(|| info.head.clone()),
+            changed: info.changed,
+            ahead: info.ahead,
+            behind: info.behind,
+        }
+    }
+}
+
+/// The project's tab bar above the panes (ADR-0013 §5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabBarView {
+    /// Project name; empty for the ungrouped sessions.
+    pub project: String,
+    pub monogram: String,
+    /// `None` for the ungrouped sessions.
+    pub color: Option<ProjectColor>,
+    /// Every tab of the project in sidebar order.
+    pub tabs: Vec<TabView>,
+    pub preset: layout::Preset,
+    pub custom: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabView {
+    pub id: SessionId,
+    pub name: String,
+    pub dot: Dot,
+    /// 0 for a top-level tab; sub-agents are 1 or more (draw `↳`).
+    pub depth: u8,
+    /// Not in the layout: detached, drawn dimmed.
+    pub hidden: bool,
+    pub focused: bool,
+}
+
+/// Two-letter badge of a project: the initials of its first two words (split on `-`, `_`, `.` and
+/// spaces), else its first two characters, in capitals.
+pub fn monogram(name: &str) -> String {
+    let mut parts = name.split(['-', '_', '.', ' ']).filter(|p| !p.is_empty());
+    let letters: String = match (parts.next(), parts.next()) {
+        (Some(a), Some(b)) => a.chars().take(1).chain(b.chars().take(1)).collect(),
+        _ => name.trim().chars().take(2).collect(),
+    };
+    letters.to_uppercase()
+}
+
 /// One open attention item.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttentionRow {
@@ -107,8 +186,14 @@ pub struct AttentionRow {
 pub struct PaneView {
     /// Session shown.
     pub session: SessionId,
-    /// Pane title (session name, or the program's window title when set).
+    /// The session as the sidebar names it, from [`session_label`].
     pub title: String,
+    /// Project name and colour; `None` when the session is ungrouped.
+    pub project: Option<(String, ProjectColor)>,
+    /// Window title set by the program (OSC 0/2), shown after [`PaneView::title`]; `None` when
+    /// unset, empty or equal to the session name. Programs such as Claude Code put a summary of
+    /// their own work here, which says nothing about which session the pane is.
+    pub program_title: Option<String>,
     /// Status dot.
     pub dot: Dot,
     /// The status chip's label, as in [`SessionRow::status`].
@@ -130,6 +215,18 @@ pub struct PaneView {
     pub focused: bool,
     /// Draw the bell flash: the program rang the bell less than [`BELL_FLASH`] ago.
     pub flash: bool,
+    /// The session's branch; `None` outside a repository, before the first answer and when the
+    /// host lacks the `"git"` feature.
+    pub git: Option<GitChip>,
+}
+
+/// A session's display name: `group › name`, or just `name` outside a group.
+pub fn session_label(group: &str, name: &str) -> String {
+    if group.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{group} › {name}")
+    }
 }
 
 /// Samples kept for a session's CPU sparkline.
@@ -158,10 +255,14 @@ pub struct ViewModel {
     pub title: String,
     /// Host connection.
     pub host: HostStatus,
-    /// Centre layout.
-    pub layout: LayoutMode,
-    /// Sidebar rows, already ordered (by group, then creation).
+    /// Split tree of the shown project; `None` without a session.
+    pub layout: Option<layout::Node>,
+    /// The shown project's tab bar; `None` without a focused session.
+    pub tab_bar: Option<TabBarView>,
+    /// Sidebar rows in tree order (see `State::sidebar_order`), also those of collapsed projects.
     pub sessions: Vec<SessionRow>,
+    /// Sidebar blocks in the order of `sessions`: projects by name, the ungrouped block last.
+    pub projects: Vec<ProjectView>,
     /// Panes in the order of [`super::pane_rects`].
     pub panes: Vec<PaneView>,
     /// Open attention items, oldest first.
@@ -187,6 +288,13 @@ pub struct ViewModel {
     pub search: Option<SearchView>,
     /// The version mark at the top of the sidebar and the update dialog.
     pub update: UpdateView,
+    /// Where a dragged pane or tab would dock, in physical px: drawn over the panes.
+    pub drop_preview: Option<Rect>,
+    /// x, in physical px, of the insertion mark drawn in the tab bar while a tab is dragged along
+    /// it to reorder.
+    pub tab_insert: Option<f32>,
+    /// The pane over which the split direction picker is open.
+    pub picker: Option<SessionId>,
 }
 
 /// The version mark next to the wordmark and the update dialog (ADR-0010). The app fills it in.
@@ -245,6 +353,58 @@ pub struct PaletteView {
     pub items: Vec<PaletteItem>,
     /// Highlighted item; `None` when `items` is empty.
     pub selected: Option<usize>,
+    /// The branch switcher; when set it is drawn instead of the prompt, query and `items`.
+    pub switcher: Option<SwitcherView>,
+}
+
+/// The branch and worktree switcher (ADR-0014 §5), a mode of the palette.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitcherView {
+    /// Last component of the repository folder.
+    pub repo: String,
+    /// The session's current branch, drawn as a Git chip next to `repo`.
+    pub chip: GitChip,
+    pub query: String,
+    pub body: SwitcherBody,
+}
+
+/// What fills the switcher under its title.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SwitcherBody {
+    /// The host has not answered `GitBranches` yet.
+    Loading,
+    /// Sections and branches. `selected` indexes `rows`, never a heading; `None` when nothing is
+    /// listed.
+    List {
+        rows: Vec<SwitcherRow>,
+        selected: Option<usize>,
+    },
+    /// A request is in flight.
+    Working { text: String },
+    /// A confirmation (`error` false) or a refusal (`error` true) with what can be done next.
+    /// `Hit::PaletteItem` indexes `items`.
+    Notice {
+        text: String,
+        error: bool,
+        items: Vec<PaletteItem>,
+        selected: usize,
+    },
+}
+
+/// One line of the switcher's list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitcherRow {
+    /// A section title: Local, Remote or Worktrees.
+    Heading(String),
+    Branch {
+        label: String,
+        /// Greyed after the label: the worktree path that holds the branch, or a short hash.
+        detail: String,
+        /// The branch (or worktree) the session is on: drawn with a CYAN dot.
+        marked: bool,
+        /// Show the "Open as tab" button when the row is selected (`Hit::PaletteAction`).
+        open_tab: bool,
+    },
 }
 
 /// One line of the palette.
@@ -256,7 +416,7 @@ pub struct PaletteItem {
 }
 
 /// What a click on a region does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hit {
     /// Focus this session (sidebar row).
     Session(SessionId),
@@ -264,8 +424,18 @@ pub enum Hit {
     Pane(SessionId),
     /// Start a new shell session.
     NewSession,
-    /// Switch between focus and grid layouts.
-    ToggleLayout,
+    /// Collapse or expand the project block of this group.
+    ToggleProject(String),
+    /// New tab in this group (the `+` of its block); empty for the ungrouped block.
+    NewTabIn(String),
+    /// Focus this tab of the project tab bar.
+    Tab(SessionId),
+    /// Close this tab of the project tab bar.
+    CloseTab(SessionId),
+    /// Apply this preset to the shown project.
+    Preset(layout::Preset),
+    /// An arrow of the split picker: open the new tab on this side of the focused pane.
+    SplitTo(layout::Side),
     /// Show or hide the right panel.
     ToggleRightPanel,
     /// Open the item: focus its session and acknowledge it.
@@ -276,8 +446,12 @@ pub enum Hit {
     PaletteItem(usize),
     /// The command line at the bottom of the window: open the palette.
     OpenPalette,
+    /// The "Open as tab" button of the switcher row at this index of `SwitcherBody::List::rows`.
+    PaletteAction(usize),
     /// A click outside the palette box: close the palette.
     PaletteDismiss,
+    /// A Git chip: open the branch switcher of this session.
+    GitChip(SessionId),
     /// Click on the version mark: open the update dialog.
     UpdateOpen,
     /// The dialog's Update or Retry button.
@@ -289,7 +463,7 @@ pub enum Hit {
 }
 
 /// A clickable area of the last frame.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HitRegion {
     /// Area in physical pixels.
     pub rect: Rect,
@@ -306,4 +480,19 @@ pub struct ViewConfig {
     pub term_font_px: f32,
     /// Terminal cell `(width, height)` for `term_font_px` (from `Renderer::cell_size`).
     pub cell: (f32, f32),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::monogram;
+
+    #[test]
+    fn monogram_takes_word_initials_or_the_first_two_letters() {
+        assert_eq!(monogram("acl-financiero"), "AF");
+        assert_eq!(monogram("my_cool.app"), "MC");
+        assert_eq!(monogram("two words"), "TW");
+        assert_eq!(monogram("menel"), "ME");
+        assert_eq!(monogram("x"), "X");
+        assert_eq!(monogram(""), "");
+    }
 }

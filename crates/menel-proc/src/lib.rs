@@ -11,8 +11,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 
+pub mod exec;
 pub mod platform;
 
+pub use exec::{ExecOutput, git_command, run_limited};
 pub use platform::{attach_parent_console, detach_background, hide_console_window, open_url};
 
 /// Operating-system process identifier.

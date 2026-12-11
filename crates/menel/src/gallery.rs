@@ -8,12 +8,15 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use menel_core::{AlacrittyEngine, TerminalEngine, Theme};
-use menel_ipc::msg::{AttentionId, AttentionKind, SessionId};
+use menel_ipc::msg::{AttentionId, AttentionKind, ProjectColor, SessionId};
 use menel_render::{GridSnapshot, OffscreenRenderer, RenderError, icons};
 
+use crate::layout::{self, Node, Preset};
+use crate::palette::Palette;
 use crate::view::vm::{
-    AttentionRow, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaletteItem, PaletteView, PaneView,
-    ResourceRow, SessionRow, UpdateState, UpdateView, ViewConfig, ViewModel,
+    AttentionRow, CPU_HISTORY, Dot, GitChip, HostStatus, PaletteItem, PaletteView, PaneView,
+    ProjectView, ResourceRow, SessionRow, TabBarView, TabView, UpdateState, UpdateView, ViewConfig,
+    ViewModel, monogram, session_label,
 };
 use crate::view::{self, pane_rects};
 
@@ -34,6 +37,8 @@ enum Screen {
 enum SceneKind {
     Grid,
     FocusPalette,
+    Switcher,
+    SwitcherError,
     Empty,
     Catalogue,
     Update,
@@ -57,6 +62,8 @@ fn render_all(dir: &Path) -> Result<(), String> {
     for (name, scale, kind) in [
         ("window-grid.png", 1.0, SceneKind::Grid),
         ("window-focus-palette.png", 1.0, SceneKind::FocusPalette),
+        ("window-switcher.png", 1.0, SceneKind::Switcher),
+        ("window-switcher-error.png", 1.0, SceneKind::SwitcherError),
         ("window-empty.png", 1.0, SceneKind::Empty),
         ("catalogue.png", 1.0, SceneKind::Catalogue),
         ("window-grid@1.5.png", 1.5, SceneKind::Grid),
@@ -82,6 +89,8 @@ fn render_all(dir: &Path) -> Result<(), String> {
         let vm = match kind {
             SceneKind::Grid => Some(grid_scene(&cfg, w, h, &theme)),
             SceneKind::FocusPalette => Some(focus_palette_scene(&cfg, w, h, &theme)),
+            SceneKind::Switcher => Some(switcher_scene(&cfg, w, h, &theme, false)),
+            SceneKind::SwitcherError => Some(switcher_scene(&cfg, w, h, &theme, true)),
             SceneKind::Empty => Some(empty_scene()),
             SceneKind::Update => Some(update_scene(&cfg, w, h, &theme)),
             SceneKind::Catalogue => None,
@@ -158,11 +167,10 @@ fn pane_grid(screen: Screen, size: (u16, u16), theme: &Theme) -> Arc<GridSnapsho
 fn pane_sizes(
     cfg: &ViewConfig,
     (width, height): (f32, f32),
-    layout: LayoutMode,
-    count: usize,
+    tree: &Node,
     right_panel: bool,
 ) -> Vec<(u16, u16)> {
-    pane_rects(width, height, layout, count, right_panel, cfg)
+    pane_rects(width, height, Some(tree), right_panel, cfg)
         .iter()
         .map(|r| {
             (
@@ -179,6 +187,8 @@ fn session(id: u64, group: &str, name: &str, kind: &str, dot: Dot, status: &str)
         cpu_history: Vec::new(),
         id: SessionId(id),
         group: group.into(),
+        depth: 0,
+        parent: None,
         name: name.into(),
         kind_label: kind.into(),
         dot,
@@ -245,8 +255,10 @@ fn base_vm() -> ViewModel {
         overhead: None,
         title: String::new(),
         host: HostStatus::Connected,
-        layout: LayoutMode::Grid,
+        layout: None,
+        tab_bar: None,
         sessions: Vec::new(),
+        projects: Vec::new(),
         panes: Vec::new(),
         attention: Vec::new(),
         resources: Vec::new(),
@@ -261,46 +273,95 @@ fn base_vm() -> ViewModel {
             current: "0.1.0".into(),
             ..Default::default()
         },
+        drop_preview: None,
+        tab_insert: None,
+        picker: None,
     }
 }
 
+/// Sample projects and their colours, in sidebar order; `web-shop` is shown collapsed.
+const PROJECTS: [(&str, ProjectColor, bool); 3] = [
+    ("acl-financiero", ProjectColor::Periwinkle, false),
+    ("menel", ProjectColor::Lime, false),
+    ("web-shop", ProjectColor::Orchid, true),
+];
+
+/// Sessions in sidebar order: projects by name, the ungrouped one last, sub-agents under their
+/// parent tab.
 fn sessions() -> Vec<SessionRow> {
+    let child = |mut s: SessionRow, parent: u64| {
+        s.depth = 1;
+        s.parent = Some(SessionId(parent));
+        s
+    };
     let mut s = vec![
         with_usage(
             with_agent(
-                session(1, "web", "api", "native", Dot::Working, "Working"),
+                session(
+                    1,
+                    "acl-financiero",
+                    "main",
+                    "native",
+                    Dot::Working,
+                    "Working",
+                ),
                 "claude",
             ),
             38.5,
             612,
         ),
-        with_usage(
-            with_agent(
-                session(2, "web", "frontend", "wsl:Ubuntu", Dot::Waiting, "Waiting"),
-                "claude",
+        child(
+            with_usage(
+                with_agent(
+                    session(
+                        2,
+                        "acl-financiero",
+                        "sub-api",
+                        "wsl:Ubuntu",
+                        Dot::Waiting,
+                        "Waiting",
+                    ),
+                    "claude",
+                ),
+                4.2,
+                340,
             ),
-            4.2,
-            340,
+            1,
         ),
-        with_usage(
-            session(3, "", "build", "native", Dot::Failed, "Exited 1"),
-            0.0,
-            48,
+        child(
+            with_usage(
+                session(
+                    3,
+                    "acl-financiero",
+                    "sub-tests",
+                    "native",
+                    Dot::Failed,
+                    "Exited 1",
+                ),
+                0.0,
+                48,
+            ),
+            1,
         ),
+        session(10, "acl-financiero", "docs", "native", Dot::Shell, "Shell"),
+        session(11, "acl-financiero", "release", "native", Dot::Done, "Done"),
         with_usage(
-            session(4, "", "notes", "native", Dot::Shell, "Shell"),
+            session(4, "menel", "notes", "native", Dot::Shell, "Shell"),
             0.3,
             22,
         ),
         with_usage(
             with_agent(
-                session(5, "", "deploy", "wsl:Ubuntu", Dot::Idle, "Idle"),
+                session(5, "menel", "deploy", "wsl:Ubuntu", Dot::Idle, "Idle"),
                 "codex",
             ),
             1.1,
             180,
         ),
-        session(6, "", "old-shell", "native", Dot::Ended, "Exited"),
+        session(6, "web-shop", "storefront", "native", Dot::Done, "Done"),
+        session(7, "web-shop", "checkout", "native", Dot::Working, "Working"),
+        session(8, "web-shop", "cart", "native", Dot::Waiting, "Waiting"),
+        session(9, "", "old-shell", "native", Dot::Ended, "Exited"),
     ];
     s[0].focused = true;
     s[1].attention = 2;
@@ -308,20 +369,114 @@ fn sessions() -> Vec<SessionRow> {
     s
 }
 
+/// The sidebar blocks of `rows`, like `State` builds them.
+fn projects(rows: &[SessionRow]) -> Vec<ProjectView> {
+    let mut names: Vec<&str> = rows.iter().map(|s| s.group.as_str()).collect();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|name| {
+            let tabs: Vec<&SessionRow> = rows.iter().filter(|s| s.group == name).collect();
+            let sample = PROJECTS.iter().find(|(n, ..)| *n == name);
+            let summary = [
+                Dot::Working,
+                Dot::Waiting,
+                Dot::Failed,
+                Dot::Done,
+                Dot::Idle,
+                Dot::Starting,
+            ]
+            .into_iter()
+            .filter_map(|d| {
+                let n = tabs.iter().filter(|s| s.dot == d).count();
+                (n > 0).then_some((d, n))
+            })
+            .collect();
+            ProjectView {
+                name: name.into(),
+                monogram: monogram(name),
+                color: sample.map(|(_, c, _)| *c),
+                collapsed: sample.is_some_and(|(_, _, collapsed)| *collapsed),
+                tabs: tabs.len(),
+                summary,
+                active: tabs.iter().any(|s| s.focused),
+                branch: tabs
+                    .first()
+                    .filter(|_| !name.is_empty())
+                    .and_then(|s| gallery_git(s.id.0)),
+                branch_session: tabs.first().map(|s| s.id),
+            }
+        })
+        .collect()
+}
+
+/// The tab bar of project `name`: the tabs of its sessions, those without a pane hidden.
+fn tab_bar(name: &str, rows: &[SessionRow]) -> TabBarView {
+    let sample = PROJECTS.iter().find(|(n, ..)| *n == name);
+    TabBarView {
+        project: name.into(),
+        monogram: monogram(name),
+        color: sample.map(|(_, c, _)| *c),
+        tabs: rows
+            .iter()
+            .filter(|s| s.group == name)
+            .map(|s| TabView {
+                id: s.id,
+                name: s.name.clone(),
+                dot: s.dot,
+                depth: s.depth,
+                hidden: !s.visible,
+                focused: s.focused,
+            })
+            .collect(),
+        preset: Preset::Grid,
+        custom: false,
+    }
+}
+
+/// Window title of the first sample session, as Claude Code sets one.
+fn gallery_program_title(id: u64) -> Option<String> {
+    (id == 1).then(|| "✳ Review the PTY fix".into())
+}
+
 /// Folders for the sample sessions; the others show the kind label.
 fn gallery_folder(id: u64) -> Option<String> {
     match id {
-        1 => Some("~/kaelence/menel".into()),
-        2 => Some("~/src/shop-api".into()),
+        1 => Some("~/menel".into()),
+        2 => Some("~/api".into()),
         3 => Some(r"…\shop\web\dist".into()),
+        10 => Some("~/menel/docs".into()),
+        _ => None,
+    }
+}
+
+/// Git state of the sample sessions: a dirty branch ahead of its upstream, a clean feature
+/// branch, a detached HEAD, and one folder outside any repository (no chip).
+fn gallery_git(id: u64) -> Option<GitChip> {
+    let chip = |label: &str, changed, ahead| GitChip {
+        label: label.into(),
+        changed,
+        ahead,
+        behind: 0,
+    };
+    match id {
+        1 => Some(chip("develop", 3, 1)),
+        2 => Some(chip("feature/api", 0, 0)),
+        10 => Some(chip("a1b2c3d", 0, 0)),
         _ => None,
     }
 }
 
 fn pane(row: &SessionRow, grid: Arc<GridSnapshot>, focused: bool) -> PaneView {
+    let project = PROJECTS
+        .iter()
+        .find(|(n, ..)| *n == row.group)
+        .map(|(n, c, _)| ((*n).to_owned(), *c));
     PaneView {
+        project,
         session: row.id,
-        title: row.name.clone(),
+        title: session_label(&row.group, &row.name),
+        program_title: gallery_program_title(row.id.0),
         dot: row.dot,
         status: row.status.clone(),
         kind_label: row.kind_label.clone(),
@@ -333,18 +488,27 @@ fn pane(row: &SessionRow, grid: Arc<GridSnapshot>, focused: bool) -> PaneView {
         note: String::new(),
         focused,
         flash: false,
+        git: gallery_git(row.id.0),
     }
 }
 
 fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
     let mut sessions = sessions();
+    // The four visible tabs of `acl-financiero`; its fifth tab, `release`, is hidden.
     let shown = [
         (0, Screen::Approval),
         (1, Screen::CargoTest),
         (2, Screen::Prompt),
         (3, Screen::Colours),
     ];
-    let sizes = pane_sizes(cfg, (width, height), LayoutMode::Grid, shown.len(), true);
+    let ids: Vec<SessionId> = shown.iter().map(|&(i, _)| sessions[i].id).collect();
+    let tree = layout::build(Preset::Grid, &ids, None, ids.len());
+    let sizes = pane_sizes(
+        cfg,
+        (width, height),
+        tree.as_ref().expect("four panes"),
+        true,
+    );
     let panes = shown
         .iter()
         .zip(sizes)
@@ -357,6 +521,9 @@ fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewM
     ViewModel {
         overhead: Some(resource("MENEL", 0.6, 71)),
         title: "web-shop".into(),
+        layout: tree,
+        tab_bar: Some(tab_bar("acl-financiero", &sessions)),
+        projects: projects(&sessions),
         sessions,
         panes,
         attention: vec![
@@ -364,7 +531,7 @@ fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewM
                 1,
                 2,
                 wait,
-                "frontend",
+                "sub-api",
                 "Waiting for approval to run a command",
                 "42s",
             ),
@@ -372,14 +539,14 @@ fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewM
                 2,
                 3,
                 AttentionKind::Failed,
-                "build",
+                "sub-tests",
                 "Exited with code 1",
                 "3m",
             ),
         ],
         resources: vec![
-            resource("api", 38.5, 612),
-            resource("frontend", 4.2, 340),
+            resource("main", 38.5, 612),
+            resource("sub-api", 4.2, 340),
             resource("deploy", 1.1, 180),
         ],
         total: resource("Total", 44.1, 1202),
@@ -405,7 +572,8 @@ fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme)
     let mut sessions = sessions();
     sessions[0].visible = true;
     let row = sessions[0].clone();
-    let size = pane_sizes(cfg, (width, height), LayoutMode::Focus, 1, false)[0];
+    let tree = Node::Leaf(row.id);
+    let size = pane_sizes(cfg, (width, height), &tree, false)[0];
     let item = |label: &str, hint: &str| PaletteItem {
         label: label.into(),
         hint: hint.into(),
@@ -413,7 +581,8 @@ fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme)
     ViewModel {
         overhead: Some(resource("MENEL", 0.6, 71)),
         title: "web-shop".into(),
-        layout: LayoutMode::Focus,
+        layout: Some(tree),
+        projects: projects(&sessions),
         sessions,
         panes: vec![pane(&row, pane_grid(Screen::CargoTest, size, theme), true)],
         show_right_panel: false,
@@ -423,12 +592,105 @@ fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme)
             query: "new".into(),
             placeholder: "Type a command".into(),
             items: vec![
-                item("New session", "Ctrl+Shift+T"),
+                item("New session", ""),
+                item("New tab here", "Ctrl+Shift+T"),
                 item("New session in folder…", ""),
                 item("New WSL session", "Ctrl+Shift+W"),
             ],
             selected: Some(0),
+            switcher: None,
         }),
+        ..base_vm()
+    }
+}
+
+/// The branch switcher of the first session, built by the switcher's own logic: the list of a
+/// repository with a worktree and a remote branch, or, with `refused`, the refusal of a switch
+/// over uncommitted changes.
+fn switcher_scene(
+    cfg: &ViewConfig,
+    width: f32,
+    height: f32,
+    theme: &Theme,
+    refused: bool,
+) -> ViewModel {
+    use crate::input::{Key, Mods};
+    use crate::switcher::{Branches, Seed};
+    use menel_ipc::msg::{GitBranch, GitError, GitErrorKind, GitWorktree, SessionKind};
+
+    let mut sessions = sessions();
+    sessions[0].visible = true;
+    let row = sessions[0].clone();
+    let tree = Node::Leaf(row.id);
+    let size = pane_sizes(cfg, (width, height), &tree, false)[0];
+    let branch = |name: &str, current, worktree: Option<&str>| GitBranch {
+        name: name.into(),
+        current,
+        worktree: worktree.map(str::to_owned),
+    };
+    let worktree = |path: &str, branch: &str, main| GitWorktree {
+        path: path.into(),
+        branch: Some(branch.into()),
+        head: "a1b2c3d".into(),
+        main,
+    };
+    let seed = Seed {
+        session: row.id,
+        root: "/home/dev/src/web-shop".into(),
+        chip: GitChip {
+            label: "develop".into(),
+            changed: 3,
+            ahead: 1,
+            behind: 0,
+        },
+        kind: SessionKind::Native,
+        home: Some("/home/dev".into()),
+    };
+    let mut palette = Palette::switcher(seed);
+    palette.set_branches(
+        row.id,
+        Branches {
+            local: vec![
+                branch("develop", true, Some("/home/dev/src/web-shop")),
+                branch(
+                    "feature/api",
+                    false,
+                    Some("/home/dev/src/web-shop.worktrees/feature-api"),
+                ),
+                branch("fix/login", false, None),
+            ],
+            remote: vec!["origin/develop".into(), "origin/release".into()],
+            worktrees: vec![
+                worktree("/home/dev/src/web-shop", "develop", true),
+                worktree(
+                    "/home/dev/src/web-shop.worktrees/feature-api",
+                    "feature/api",
+                    false,
+                ),
+            ],
+        },
+    );
+    if refused {
+        let none = Mods::default();
+        palette.key(&Key::Down, none);
+        palette.key(&Key::Enter, none);
+        palette.git_done(
+            row.id,
+            &Err(GitError {
+                kind: GitErrorKind::Uncommitted { changed: 3 },
+                message: String::new(),
+            }),
+        );
+    }
+    ViewModel {
+        overhead: Some(resource("MENEL", 0.6, 71)),
+        title: "web-shop".into(),
+        layout: Some(tree),
+        projects: projects(&sessions),
+        sessions,
+        panes: vec![pane(&row, pane_grid(Screen::CargoTest, size, theme), true)],
+        show_right_panel: false,
+        palette: Some(palette.view()),
         ..base_vm()
     }
 }
@@ -437,7 +699,6 @@ fn empty_scene() -> ViewModel {
     ViewModel {
         title: String::new(),
         host: HostStatus::Connecting,
-        layout: LayoutMode::Focus,
         ..base_vm()
     }
 }
@@ -467,9 +728,9 @@ mod tests {
         let vm = grid_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
         assert_eq!(vm.panes.len(), 4);
         assert!(vm.panes.iter().all(|p| p.grid.is_some()));
-        assert_eq!(vm.sessions.len(), 6);
+        assert_eq!(vm.sessions.len(), 11);
         let grouped = vm.sessions.iter().filter(|s| !s.group.is_empty());
-        assert_eq!(grouped.count(), 2);
+        assert_eq!(grouped.count(), 10);
         assert_eq!(vm.sessions.iter().filter(|s| s.visible).count(), 4);
         assert_eq!(vm.attention.len(), 2);
         assert!(vm.show_right_panel && vm.banner.is_none());
@@ -481,19 +742,58 @@ mod tests {
     }
 
     #[test]
+    fn grid_scene_draws_coloured_projects_a_collapsed_one_and_sub_agents() {
+        let vm = grid_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
+        let names: Vec<&str> = vm.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["acl-financiero", "menel", "web-shop", ""]);
+        assert!(vm.projects[..3].iter().all(|p| p.color.is_some()));
+        assert!(vm.projects[3].color.is_none());
+        let collapsed: Vec<&str> = vm
+            .projects
+            .iter()
+            .filter(|p| p.collapsed)
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(collapsed, ["web-shop"]);
+        assert_eq!(vm.projects[0].tabs, 5);
+        assert_eq!(vm.projects[2].tabs, 3);
+        assert!(vm.projects[0].active);
+        let mut children = vm.sessions.iter().filter(|s| s.depth == 1);
+        assert_eq!(children.clone().count(), 2);
+        assert!(children.all(|s| s.parent == Some(SessionId(1))));
+        let coloured = vm.panes.iter().filter(|p| p.project.is_some()).count();
+        assert_eq!(coloured, 4);
+    }
+
+    #[test]
+    fn grid_scene_has_the_tab_bar_of_the_shown_project() {
+        let vm = grid_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
+        let bar = vm.tab_bar.expect("tab bar");
+        assert_eq!(bar.project, "acl-financiero");
+        assert_eq!((bar.preset, bar.custom), (Preset::Grid, false));
+        assert_eq!(bar.tabs.len(), 5);
+        assert_eq!(bar.tabs.iter().filter(|t| t.hidden).count(), 1);
+        assert_eq!(bar.tabs.iter().filter(|t| t.depth > 0).count(), 2);
+        assert_eq!(bar.tabs.iter().filter(|t| t.focused).count(), 1);
+        for t in bar.tabs.iter().filter(|t| !t.hidden) {
+            assert!(vm.panes.iter().any(|p| p.session == t.id));
+        }
+    }
+
+    #[test]
     fn scenes_carry_status_agents_history_and_overhead() {
         let vm = grid_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
         let row = |name: &str| vm.sessions.iter().find(|s| s.name == name).unwrap();
-        assert_eq!(row("api").status, "Working");
-        assert_eq!(row("build").status, "Exited 1");
-        assert_eq!(row("api").agent.as_deref(), Some("claude"));
+        assert_eq!(row("main").status, "Working");
+        assert_eq!(row("sub-tests").status, "Exited 1");
+        assert_eq!(row("main").agent.as_deref(), Some("claude"));
         assert_eq!(row("deploy").agent.as_deref(), Some("codex"));
         assert!(row("notes").agent.is_none());
         for s in vm.sessions.iter().filter(|s| s.cpu_pct.is_some()) {
             assert_eq!(s.cpu_history.len(), CPU_HISTORY, "{}", s.name);
             assert_eq!(s.cpu_history.last().copied(), s.cpu_pct);
         }
-        let api = &row("api").cpu_history;
+        let api = &row("main").cpu_history;
         assert!(api.iter().any(|v| (*v - api[0]).abs() > 0.1), "varied");
         for p in &vm.panes {
             let r = vm.sessions.iter().find(|s| s.id == p.session).unwrap();
@@ -511,7 +811,7 @@ mod tests {
         let c = cfg(1.5);
         let (w, h) = (WIDTH * 1.5, HEIGHT * 1.5);
         let vm = grid_scene(&c, w, h, &Theme::menel());
-        let rects = pane_rects(w, h, LayoutMode::Grid, 4, true, &c);
+        let rects = pane_rects(w, h, vm.layout.as_ref(), true, &c);
         for (p, r) in vm.panes.iter().zip(rects) {
             let g = p.grid.as_ref().unwrap();
             assert_eq!(f32::from(g.cols), (r.w / c.cell.0).floor());

@@ -4,15 +4,17 @@
 use menel_render::{Icon, Rect, Rgba};
 
 use super::{
-    ButtonKind, badge, button, card, kbd, list_row, lockup, meter, section_heading, sparkline,
-    status_chip, status_mark,
+    ButtonKind, badge, button, card, direction_picker, drop_preview, error_block, git_chip,
+    icon_button, kbd, list_row, lockup, meter, monogram, section_heading, segmented, sparkline,
+    status_chip, status_mark, tab,
 };
 use crate::view::canvas::{Canvas, Style, rect};
 use crate::view::theme::{
-    self, CYAN, DIM, DONE, FAILED, IDLE, NEBULA, NEBULA_2, OBSIDIAN, SCRIM, SILVER, STAR, VOID,
-    WAITING, WORKING, radius, size, space, text,
+    self, CYAN, DIM, DONE, FAILED, IDLE, NEBULA, NEBULA_2, OBSIDIAN, PROJECT_LILAC, PROJECT_LIME,
+    PROJECT_ORCHID, PROJECT_PERIWINKLE, PROJECT_VIOLET, SCRIM, SILVER, STAR, VOID, WAITING,
+    WORKING, radius, size, space, text,
 };
-use crate::view::vm::Dot;
+use crate::view::vm::{Dot, GitChip};
 
 const ROW: f32 = 28.0;
 const SWATCH_W: f32 = 84.0;
@@ -31,7 +33,7 @@ const DOTS: [Dot; 8] = [
     Dot::Ended,
 ];
 
-const COLOURS: [(&str, Rgba); 14] = [
+const COLOURS: [(&str, Rgba); 19] = [
     ("VOID", VOID),
     ("OBSIDIAN", OBSIDIAN),
     ("NEBULA", NEBULA),
@@ -46,6 +48,11 @@ const COLOURS: [(&str, Rgba); 14] = [
     ("FAILED", FAILED),
     ("IDLE", IDLE),
     ("SCRIM", SCRIM),
+    ("PERIWINKLE", PROJECT_PERIWINKLE),
+    ("LILAC", PROJECT_LILAC),
+    ("VIOLET", PROJECT_VIOLET),
+    ("ORCHID", PROJECT_ORCHID),
+    ("LIME", PROJECT_LIME),
 ];
 
 fn dot_name(dot: Dot) -> &'static str {
@@ -91,11 +98,14 @@ pub(crate) fn catalogue(c: &mut Canvas<'_>, area: Rect) {
 
     ly = colours(c, lx, ly, col_w) + gap;
     ly = statuses(c, lx, ly, col_w) + gap;
-    meters(c, lx, ly, col_w);
+    ly = meters(c, lx, ly, col_w) + gap;
+    docking(c, lx, ly, col_w);
 
     ry = text_roles(c, rx, ry, col_w) + gap;
     ry = controls(c, rx, ry, col_w) + gap;
-    rows_and_brand(c, rx, ry, col_w);
+    ry = tabs(c, rx, ry, col_w) + gap;
+    ry = rows_and_brand(c, rx, ry, col_w) + gap;
+    errors(c, rx, ry, col_w);
 }
 
 fn colours(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
@@ -161,6 +171,25 @@ fn meters(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
     r.y + r.h
 }
 
+/// Two mock panes: the drop preview on the left half of one, the split picker over the other. Both
+/// are drawn in the popup layer, over the card.
+fn docking(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let (r, body) = framed(c, x, y, w, 5.5, "Docking");
+    let gap = c.px(space::XL);
+    let pane_w = ((body.w - gap) / 2.0).max(0.0);
+    let pane_h = c.px(ROW * 5.0);
+    let left = rect(body.x, body.y, pane_w, pane_h);
+    let right = rect(body.x + pane_w + gap, body.y, pane_w, pane_h);
+    for pane in [left, right] {
+        c.fill_bordered(pane, VOID, radius::CARD, NEBULA);
+    }
+    c.set_popup(true);
+    drop_preview(c, rect(left.x, left.y, left.w / 2.0, left.h));
+    direction_picker(c, right);
+    c.set_popup(false);
+    r.y + r.h
+}
+
 fn text_roles(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
     let roles: [(&str, Style); 7] = [
         ("BRAND", text::BRAND),
@@ -188,7 +217,7 @@ fn text_roles(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
 }
 
 fn controls(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
-    let (r, body) = framed(c, x, y, w, 3.0, "Controls");
+    let (r, body) = framed(c, x, y, w, 5.0, "Controls");
     let h = c.px(size::CONTROL_H);
     let right = body.x + body.w;
     let top = row_cy(c, body, 0) - h / 2.0;
@@ -208,11 +237,67 @@ fn controls(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
 
     let cy = row_cy(c, body, 2);
     kbd(c, body.x, cy, "Ctrl+Shift+P");
+
+    let gap = c.px(space::XL);
+    let chip = |label: &str, changed, ahead, behind| GitChip {
+        label: label.into(),
+        changed,
+        ahead,
+        behind,
+    };
+    let cy = row_cy(c, body, 3);
+    let first = git_chip(c, body.x, cy, &chip("develop", 3, 1, 0));
+    git_chip(
+        c,
+        first.x + first.w + gap,
+        cy,
+        &chip("feature/api", 0, 0, 2),
+    );
+    let cy = row_cy(c, body, 4);
+    let first = git_chip(c, body.x, cy, &chip("a1b2c3d", 0, 0, 0));
+    git_chip(
+        c,
+        first.x + first.w + gap,
+        cy,
+        &chip("feature/a-very-long-branch-name-that-is-cut", 12, 0, 0),
+    );
+    r.y + r.h
+}
+
+fn tabs(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let (r, body) = framed(c, x, y, w, 3.0, "Tabs");
+    let gap = c.px(space::XS);
+    let samples = [
+        ("main", Dot::Working, 0, false, true),
+        ("notes", Dot::Shell, 0, false, false),
+        ("sub-api", Dot::Waiting, 1, false, false),
+        ("release", Dot::Done, 0, true, false),
+    ];
+    let cy = row_cy(c, body, 0);
+    let mut tx = body.x;
+    for (label, dot, depth, hidden, focused) in &samples[..2] {
+        let r = tab(c, tx, cy, label, *dot, *depth, *hidden, *focused);
+        tx = r.x + r.w + gap;
+    }
+    let cy = row_cy(c, body, 1);
+    let mut tx = body.x;
+    for (label, dot, depth, hidden, focused) in &samples[2..] {
+        let r = tab(c, tx, cy, label, *dot, *depth, *hidden, *focused);
+        tx = r.x + r.w + gap;
+    }
+    let cy = row_cy(c, body, 2);
+    segmented(
+        c,
+        body.x + body.w,
+        cy,
+        &["Focus", "Main + stack", "Columns", "Grid"],
+        Some(3),
+    );
     r.y + r.h
 }
 
 fn rows_and_brand(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
-    let (r, body) = framed(c, x, y, w, 4.5, "Rows and brand");
+    let (r, body) = framed(c, x, y, w, 5.5, "Rows and brand");
     let h = c.px(ROW);
     let pad = c.px(space::L);
     for (i, selected) in [true, false].into_iter().enumerate() {
@@ -234,11 +319,45 @@ fn rows_and_brand(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
     let cy = row_cy(c, body, 2);
     lockup(c, body.x, cy);
     let cy = row_cy(c, body, 3);
+    let mut mx = body.x;
+    for (letters, color) in [
+        ("AF", Some(PROJECT_PERIWINKLE)),
+        ("ME", Some(PROJECT_LIME)),
+        ("SE", None),
+    ] {
+        mx += monogram(c, mx, cy, size::SYMBOL, letters, color).w + c.px(space::M);
+    }
+    monogram(c, mx, cy, size::BADGE, "AF", Some(PROJECT_PERIWINKLE));
+    icon_button(c, body.x + body.w, cy, "+");
+    let cy = row_cy(c, body, 4);
     let mut sx = body.x + body.w / 2.0;
     for side in [SYMBOL_SMALL, SYMBOL_LARGE] {
         let s = c.px(side);
         c.icon(rect(sx, cy - s / 2.0, s, s), Icon::Symbol, CYAN);
         sx += s + c.px(space::XL);
     }
+    r.y + r.h
+}
+
+/// The refusal of a branch switch: the error block, and the action it offers as a selected row.
+fn errors(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let (r, body) = framed(c, x, y, w, 3.0, "Error block");
+    let block = error_block(
+        c,
+        body.x,
+        body.y,
+        body.w,
+        "3 uncommitted changes in this folder. MENEL does not stash them.",
+    );
+    let h = c.px(ROW);
+    let row = rect(body.x, block.y + block.h + c.px(space::M), body.w, h);
+    list_row(c, row, true);
+    c.text(
+        row.x + c.px(space::L),
+        row.y + h / 2.0,
+        "Open feature/api as worktree tab",
+        text::BODY,
+        Some((row.w - 2.0 * c.px(space::L)).max(0.0)),
+    );
     r.y + r.h
 }

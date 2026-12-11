@@ -125,6 +125,8 @@ fn spawn_ls_send_dump_kill() {
     assert_eq!(o.code, 0, "{}", o.err);
     let t = o.text();
     assert!(t.starts_with("ID"), "{t}");
+    let header: Vec<&str> = t.lines().next().unwrap().split_whitespace().collect();
+    assert_eq!(&header[..4], ["ID", "PROJECT", "NAME", "PARENT"], "{t}");
     assert!(t.contains("native") && t.contains("running"), "{t}");
     let o = host.cli(&["ls", "--json"]);
     assert_eq!(o.code, 0);
@@ -133,6 +135,8 @@ fn spawn_ls_send_dump_kill() {
     assert_eq!(row["id"].to_string(), id);
     assert_eq!(row["kind"], "native");
     assert!(row["agents"].as_array().unwrap().is_empty());
+    assert!(row["group"].is_null() && row["parent"].is_null() && row["color"].is_null());
+    assert_eq!(row["declared"], false);
 
     // send, then a snapshot dump contains the echoed text.
     let o = host.cli(&["send", &id, "echo cli-\\x41\\x42-ok\\r"]);
@@ -199,6 +203,7 @@ fn unknown_session_is_an_error() {
         vec!["forget", "99"],
         vec!["rename", "99", "x"],
         vec!["dump", "99"],
+        vec!["git", "99"],
     ] {
         let o = host.cli(&args);
         assert_eq!(o.code, 1, "{args:?}: {}", o.err);
@@ -326,6 +331,9 @@ fn usage_errors_exit_2() {
         vec!["kill"],
         vec!["rename", "1"],
         vec!["rename", "x", "y"],
+        vec!["git"],
+        vec!["git", "x"],
+        vec!["git", "1", "--nope"],
         vec!["ack", "zz"],
         vec!["setup"],
         vec!["setup", "path"],
@@ -358,6 +366,7 @@ fn help_and_version() {
         "kill",
         "forget",
         "rename",
+        "git",
         "shutdown",
         "agents",
         "attention",
@@ -425,6 +434,53 @@ fn start_host_starts_then_reports_running() {
     }
 }
 
+fn shell() -> &'static str {
+    if std::env::consts::OS == "windows" {
+        "cmd.exe"
+    } else {
+        "sh"
+    }
+}
+
+fn ls_rows(host: &Host) -> Vec<serde_json::Value> {
+    let o = host.cli(&["ls", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    serde_json::from_slice::<serde_json::Value>(&o.out)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn spawn_group_and_parent() {
+    let host = Host::start("tabs");
+    let o = host.cli(&["spawn", "--name", "lead", "--group", "web", "--", shell()]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let parent = o.text().trim().to_string();
+    let rows = ls_rows(&host);
+    assert_eq!(rows[0]["group"], "web");
+    assert_eq!(rows[0]["name"], "lead");
+
+    let o = host.cli(&["spawn", "--name", "sub", "--parent", &parent, "--", shell()]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let child = o.text().trim().to_string();
+    let rows = ls_rows(&host);
+    let row = rows
+        .iter()
+        .find(|r| r["id"] == child.parse::<u64>().unwrap())
+        .unwrap();
+    assert_eq!(row["parent"].to_string(), parent);
+    assert_eq!(row["group"], "web");
+
+    let o = host.cli(&["ls"]);
+    assert!(o.text().contains("web"), "{}", o.text());
+
+    let o = host.cli(&["spawn", "--parent", "999999", "--", shell()]);
+    assert_eq!(o.code, 1);
+    assert!(o.err.contains("no session 999999"), "{}", o.err);
+}
+
 /// Writes a `menel.toml` with two long-running sessions and returns its directory.
 fn workspace_dir(tag: &str, ws: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(unique(tag));
@@ -455,7 +511,10 @@ fn workspace_up_status_down() {
     let t = o.text();
     assert!(t.starts_with("SESSION"), "{t}");
     assert_eq!(t.matches("started").count(), 2, "{t}");
-    assert!(t.contains("wsx/one") && t.contains("wsx/two"), "{t}");
+    assert!(
+        t.contains("one") && t.contains("two") && !t.contains("wsx/"),
+        "{t}"
+    );
 
     let o = host.cli(&["up", d, "--json"]);
     assert_eq!(o.code, 0, "{}", o.err);
@@ -495,6 +554,35 @@ fn workspace_up_status_down() {
     let v: serde_json::Value = serde_json::from_slice(&o.out).unwrap();
     assert!(v.as_array().unwrap().is_empty(), "{v}");
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn up_spawns_declared_sessions_in_the_project() {
+    let host = Host::start("wsgrp");
+    let dir = workspace_dir("wsgdir", "wsg");
+    let file = dir.join("menel.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        text.replace("name = \"wsg\"", "name = \"wsg\"\ncolor = \"violet\""),
+    )
+    .unwrap();
+    let d = dir.to_str().unwrap();
+    assert_eq!(host.cli(&["up", d]).code, 0);
+    let rows = ls_rows(&host);
+    assert_eq!(rows.len(), 2);
+    let mut names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["one", "two"]);
+    for r in &rows {
+        assert_eq!(r["group"], "wsg");
+        assert_eq!(r["declared"], true);
+        assert_eq!(r["color"], "violet");
+    }
+    let o = host.cli(&["down", d, "--forget"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(ls_rows(&host).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

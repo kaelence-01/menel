@@ -1,5 +1,7 @@
 //! Command palette overlay: dims the window and draws a centred card over it.
 
+use menel_render::Rect;
+
 use super::canvas::{Canvas, rect};
 use super::theme::{CYAN, NEBULA, NEBULA_2, OBSIDIAN, SCRIM, SILVER, radius, size, space, text};
 use super::ui;
@@ -8,6 +10,9 @@ use super::vm::{Hit, PaletteView};
 const MAX_ROWS: usize = 12;
 
 pub(super) fn draw(c: &mut Canvas<'_>, p: &PaletteView, width: f32, height: f32) {
+    if let Some(sw) = &p.switcher {
+        return super::switcher::draw(c, sw, width, height);
+    }
     c.fill(rect(0.0, 0.0, width, height), SCRIM, 0.0);
 
     let (input_h, row_h) = (c.px(size::ROW_H), c.px(size::SECTION_H));
@@ -34,40 +39,13 @@ pub(super) fn draw(c: &mut Canvas<'_>, p: &PaletteView, width: f32, height: f32)
     };
     let area = rect(x, y, box_w, input_h + list_h);
 
-    // The app picks the last registered hit under the pointer, so the dismiss regions are four
-    // strips around the card and not the whole window: a click inside the card but between items
-    // must not close the palette.
-    let (right, bottom) = (area.x + area.w, area.y + area.h);
-    let strips = [
-        rect(0.0, 0.0, width, area.y),
-        rect(0.0, bottom, width, height - bottom),
-        rect(0.0, area.y, area.x, area.h),
-        rect(right, area.y, width - right, area.h),
-    ];
-    for s in strips {
-        if s.w > 0.0 && s.h > 0.0 {
-            c.hit(s, Hit::PaletteDismiss);
-        }
-    }
+    dismiss_outside(c, area, width, height);
 
     c.fill_bordered(area, OBSIDIAN, radius::CARD, NEBULA_2);
 
     let pad = c.px(space::XL);
-    let cy = y + input_h / 2.0;
     let inner = (box_w - 2.0 * pad).max(0.0);
-    let mut tx = x + pad;
-    let prompt = p.prompt.to_uppercase();
-    tx += c.text(tx, cy, &prompt, text::SECTION.color(CYAN), Some(inner)) + c.px(space::L);
-    let room = (x + box_w - pad - tx).max(0.0);
-    let caret_x = if p.query.is_empty() {
-        c.text(tx, cy, &p.placeholder, text::META, Some(room));
-        tx
-    } else {
-        tx + c.text(tx, cy, &p.query, text::DATA, Some(room))
-    };
-    let (cw, ch) = (c.px(size::FOCUS_RING), c.px(space::XL));
-    let caret_x = caret_x.min(x + box_w - pad);
-    c.fill(rect(caret_x, cy - ch / 2.0, cw, ch), CYAN, 0.0);
+    input_line(c, x, y, box_w, input_h, &p.prompt, &p.query, &p.placeholder);
 
     if p.items.is_empty() {
         if !p.query.is_empty() {
@@ -110,4 +88,56 @@ pub(super) fn draw(c: &mut Canvas<'_>, p: &PaletteView, width: f32, height: f32)
         c.text(x + pad, rcy, &item.label, text::BODY, Some(label_room));
         c.hit(row, Hit::PaletteItem(i));
     }
+}
+
+/// Registers the four strips around `area` that close the palette when clicked. The app picks the
+/// last registered hit under the pointer, so the dismiss regions are strips around the card and
+/// not the whole window: a click inside the card but between items must not close it.
+pub(super) fn dismiss_outside(c: &mut Canvas<'_>, area: Rect, width: f32, height: f32) {
+    let (right, bottom) = (area.x + area.w, area.y + area.h);
+    let strips = [
+        rect(0.0, 0.0, width, area.y),
+        rect(0.0, bottom, width, height - bottom),
+        rect(0.0, area.y, area.x, area.h),
+        rect(right, area.y, width - right, area.h),
+    ];
+    for s in strips {
+        if s.w > 0.0 && s.h > 0.0 {
+            c.hit(s, Hit::PaletteDismiss);
+        }
+    }
+}
+
+/// The input band of a card at `(x, y)`, `w` by `h`: the prompt in CYAN capitals, then the query
+/// or the placeholder, and the caret.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the position, the size and the three texts of one band"
+)]
+pub(super) fn input_line(
+    c: &mut Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    prompt: &str,
+    query: &str,
+    placeholder: &str,
+) {
+    let pad = c.px(space::XL);
+    let cy = y + h / 2.0;
+    let inner = (w - 2.0 * pad).max(0.0);
+    let mut tx = x + pad;
+    let prompt = prompt.to_uppercase();
+    tx += c.text(tx, cy, &prompt, text::SECTION.color(CYAN), Some(inner)) + c.px(space::L);
+    let room = (x + w - pad - tx).max(0.0);
+    let caret_x = if query.is_empty() {
+        c.text(tx, cy, placeholder, text::META, Some(room));
+        tx
+    } else {
+        tx + c.text(tx, cy, query, text::DATA, Some(room))
+    };
+    let (cw, ch) = (c.px(size::FOCUS_RING), c.px(space::XL));
+    let caret_x = caret_x.min(x + w - pad);
+    c.fill(rect(caret_x, cy - ch / 2.0, cw, ch), CYAN, 0.0);
 }
