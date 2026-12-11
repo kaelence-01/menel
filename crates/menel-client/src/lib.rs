@@ -10,7 +10,6 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::io;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -18,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use menel_ipc::PROTOCOL_VERSION;
-use menel_ipc::codec::{read_frame, write_frame};
+use menel_ipc::codec::{Frame, read_message, write_frame};
 use menel_ipc::msg::{ClientMsg, ErrorCode, HostMsg, SessionInfo};
 use menel_ipc::transport::Connection;
 
@@ -73,14 +72,15 @@ pub struct Client {
     pub rx: Receiver<Stamped>,
     /// Process id of the host.
     pub host_pid: u32,
+    features: Vec<String>,
 }
 
 type Notify = Box<dyn Fn() + Send + 'static>;
 
 fn reader_loop(mut reader: Connection, tx: Sender<Stamped>, notify: Option<Notify>) {
     loop {
-        match read_frame::<_, HostMsg>(&mut reader) {
-            Ok(Some(m)) => {
+        match read_message::<_, HostMsg>(&mut reader) {
+            Ok(Some(Frame::Msg(m))) => {
                 if tx.send((Instant::now(), m)).is_err() {
                     break;
                 }
@@ -88,11 +88,8 @@ fn reader_loop(mut reader: Connection, tx: Sender<Stamped>, notify: Option<Notif
                     n();
                 }
             }
-            // An undecodable payload (a variant from a newer host) leaves the stream
-            // aligned on the next frame: skip it.
-            Err(e)
-                if e.kind() == io::ErrorKind::InvalidData
-                    && e.to_string().starts_with("decode") => {}
+            // A message from a newer host: skip it, the stream is aligned on the next frame.
+            Ok(Some(Frame::Unknown)) => {}
             _ => break,
         }
     }
@@ -129,6 +126,7 @@ impl Client {
             conn,
             rx,
             host_pid: 0,
+            features: Vec::new(),
         };
         c.send(ClientMsg::Hello {
             version: PROTOCOL_VERSION,
@@ -136,13 +134,21 @@ impl Client {
         })?;
         loop {
             match c.recv(Duration::from_secs(10)) {
-                Recv::Msg((_, HostMsg::Hello { version, host_pid })) => {
+                Recv::Msg((
+                    _,
+                    HostMsg::Hello {
+                        version,
+                        host_pid,
+                        features,
+                    },
+                )) => {
                     if version != PROTOCOL_VERSION {
                         return Err(ClientError::Protocol(format!(
                             "host speaks protocol {version}, this client {PROTOCOL_VERSION}"
                         )));
                     }
                     c.host_pid = host_pid;
+                    c.features = features;
                     return Ok(c);
                 }
                 Recv::Msg((_, HostMsg::Error { code, message })) => {
@@ -155,6 +161,11 @@ impl Client {
                 Recv::Closed => return Err(ClientError::Io("host closed the connection".into())),
             }
         }
+    }
+
+    /// Optional abilities the host announced in its `Hello`.
+    pub fn features(&self) -> &[String] {
+        &self.features
     }
 
     /// Sends one message.

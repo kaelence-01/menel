@@ -2,21 +2,24 @@
 //! test client speaks the real `ClientMsg`/`HostMsg` frames.
 
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use menel_core::{AlacrittyEngine, TerminalEngine};
-use menel_host::backend::{Backend, BackendEvent, SessionHandle};
+use menel_host::backend::{Backend, BackendEvent, ExecRequest, SessionHandle};
+use menel_host::guest::{GuestBackend, GuestConfig, GuestLauncher};
 use menel_host::state::{self, StateFile};
 use menel_host::{HostConfig, Limits, run};
 use menel_ipc::SeqTracker;
 use menel_ipc::codec::{read_frame, write_frame};
+use menel_ipc::msg::git::{GitErrorKind, GitInfo};
 use menel_ipc::msg::{
-    ClientMsg, ErrorCode, HostMsg, PROTOCOL_VERSION, SeqCheck, SessionId, SessionInfo, SessionKind,
-    SessionSpec, SessionState, Size,
+    ClientMsg, ErrorCode, FEATURE_GIT, HostMsg, PROTOCOL_VERSION, SeqCheck, SessionId, SessionInfo,
+    SessionKind, SessionSpec, SessionState, Size,
 };
 use menel_ipc::transport::Connection;
 
@@ -296,8 +299,13 @@ fn hello_and_version_mismatch() {
         client: "t".into(),
     });
     match c.recv() {
-        HostMsg::Hello { version, host_pid } => {
+        HostMsg::Hello {
+            version,
+            host_pid,
+            features,
+        } => {
             assert_eq!(version, PROTOCOL_VERSION);
+            assert_eq!(features, [FEATURE_GIT]);
             assert_eq!(host_pid, std::process::id());
         }
         m => panic!("unexpected {m:?}"),
@@ -326,6 +334,343 @@ fn hello_and_version_mismatch() {
             ..
         }
     ));
+}
+
+#[test]
+fn unknown_request_is_answered_and_the_connection_survives() {
+    use std::io::Write;
+    let host = Host::start("unknown");
+    let mut c = host.client("test");
+    // A well-framed payload with a variant index no `ClientMsg` has.
+    c.conn.write_all(&[2, 0, 0, 0, 100, 0]).unwrap();
+    c.expect(|m| match m {
+        HostMsg::Error {
+            code: ErrorCode::BadRequest,
+            message,
+        } if message == "unknown request" => Some(()),
+        _ => None,
+    });
+    c.send(ClientMsg::List);
+    c.expect(|m| matches!(m, HostMsg::Sessions(_)).then_some(()));
+}
+
+/// A throwaway repository: `<tmp>/<unique>/repo` with one commit on `main` and a branch `dev`.
+/// Dropping it removes the whole folder, worktrees included.
+struct Repo {
+    base: PathBuf,
+    root: PathBuf,
+}
+
+fn git_cmd(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+impl Repo {
+    /// `None` (after printing why) when `git` is not installed.
+    fn new() -> Option<Repo> {
+        if !Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            println!("SKIP: git is not installed");
+            return None;
+        }
+        let base = std::env::temp_dir().join(unique("repo"));
+        let root = base.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_cmd(&root, &["init", "-q"]);
+        git_cmd(&root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git_cmd(&root, &["add", "a.txt"]);
+        git_cmd(&root, &["commit", "-q", "-m", "first"]);
+        git_cmd(&root, &["branch", "dev"]);
+        Some(Repo { base, root })
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        git_cmd(&self.root, args)
+    }
+
+    fn path(&self) -> String {
+        self.root.display().to_string()
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+
+fn same_path(a: &str, b: &Path) -> bool {
+    match (Path::new(a).canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+impl Client {
+    fn spawn_in(&mut self, kind: SessionKind, cwd: Option<String>) -> SessionId {
+        let mut spec = shell_spec("git");
+        spec.kind = kind;
+        spec.cwd = cwd;
+        self.try_spawn(spec).expect("spawn").id
+    }
+
+    /// Asks for the status and returns the next `GitStatus` of `s` the host sends.
+    fn git_status(&mut self, s: SessionId) -> Option<GitInfo> {
+        self.send(ClientMsg::GitStatus { session: s });
+        self.next_git_status(s, |_| true)
+    }
+
+    fn next_git_status(
+        &self,
+        s: SessionId,
+        mut want: impl FnMut(&Option<GitInfo>) -> bool,
+    ) -> Option<GitInfo> {
+        self.expect(|m| match m {
+            HostMsg::GitStatus { session, info } if *session == s && want(info) => {
+                Some(info.clone())
+            }
+            _ => None,
+        })
+    }
+
+    fn git_done(&self, s: SessionId) -> Result<String, menel_ipc::msg::git::GitError> {
+        self.expect(|m| match m {
+            HostMsg::GitDone { session, result } if *session == s => Some(result.clone()),
+            _ => None,
+        })
+    }
+}
+
+/// The status cache answers for a second; a test that changes the folder waits it out.
+fn let_cache_expire() {
+    thread::sleep(Duration::from_millis(1100));
+}
+
+#[test]
+fn git_on_a_native_session_end_to_end() {
+    let Some(repo) = Repo::new() else { return };
+    let host = Host::start("git-native");
+    let mut c = host.client("test");
+    let s = c.spawn_in(SessionKind::Native, Some(repo.path()));
+
+    // The spawn folder serves until the session reports one.
+    let info = c.git_status(s).expect("inside a repository");
+    assert!(same_path(&info.root, &repo.root), "{}", info.root);
+    assert_eq!(info.branch.as_deref(), Some("main"));
+    assert_eq!(info.changed, 0);
+    assert!(!info.linked);
+
+    std::fs::write(repo.root.join("new.txt"), "x").unwrap();
+    let_cache_expire();
+    assert_eq!(c.git_status(s).unwrap().changed, 1);
+
+    c.send(ClientMsg::GitBranches { session: s });
+    let (local, remote) = c.expect(|m| match m {
+        HostMsg::GitBranches {
+            session,
+            local,
+            remote,
+            ..
+        } if *session == s => Some((local.clone(), remote.clone())),
+        _ => None,
+    });
+    let names: Vec<_> = local.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["dev", "main"]);
+    assert!(local.iter().any(|b| b.name == "main" && b.current));
+    assert!(remote.is_empty());
+
+    // A modified tracked file refuses the switch.
+    std::fs::remove_file(repo.root.join("new.txt")).unwrap();
+    std::fs::write(repo.root.join("a.txt"), "two\n").unwrap();
+    c.send(ClientMsg::GitSwitch {
+        session: s,
+        branch: "dev".into(),
+    });
+    let e = c.git_done(s).unwrap_err();
+    assert_eq!(e.kind, GitErrorKind::Uncommitted { changed: 1 });
+
+    repo.git(&["checkout", "--", "."]);
+    c.send(ClientMsg::GitSwitch {
+        session: s,
+        branch: "dev".into(),
+    });
+    assert_eq!(c.git_done(s).unwrap(), "Switched to dev");
+    let info = c
+        .next_git_status(s, |i| {
+            i.as_ref()
+                .is_some_and(|i| i.branch.as_deref() == Some("dev"))
+        })
+        .unwrap();
+    assert_eq!(info.changed, 0);
+
+    // `main` is free now: it gets a worktree next to the repository.
+    c.send(ClientMsg::GitWorktree {
+        session: s,
+        branch: "main".into(),
+    });
+    let path = c.git_done(s).unwrap();
+    let expected = repo.base.join("repo.worktrees").join("main");
+    assert!(expected.is_dir());
+    assert!(same_path(&path, &expected), "{path}");
+
+    // Asking again finds it, and switching to it is refused with its path.
+    c.send(ClientMsg::GitWorktree {
+        session: s,
+        branch: "main".into(),
+    });
+    assert_eq!(c.git_done(s).unwrap(), path);
+    c.send(ClientMsg::GitSwitch {
+        session: s,
+        branch: "main".into(),
+    });
+    match c.git_done(s).unwrap_err().kind {
+        GitErrorKind::CheckedOutElsewhere { path } => assert!(same_path(&path, &expected)),
+        k => panic!("unexpected {k:?}"),
+    }
+
+    // A bad name never reaches git's switch.
+    c.send(ClientMsg::GitSwitch {
+        session: s,
+        branch: "--detach".into(),
+    });
+    assert_eq!(c.git_done(s).unwrap_err().kind, GitErrorKind::Failed);
+    c.send(ClientMsg::GitSwitch {
+        session: s,
+        branch: "nope".into(),
+    });
+    assert_eq!(c.git_done(s).unwrap_err().kind, GitErrorKind::NotFound);
+    kill_and_forget(&mut c, s);
+}
+
+#[test]
+fn git_outside_a_repository_and_without_a_folder() {
+    let plain = std::env::temp_dir().join(unique("plain"));
+    std::fs::create_dir_all(&plain).unwrap();
+    let host = Host::start("git-plain");
+    let mut c = host.client("test");
+    let inside = c.spawn_in(SessionKind::Native, Some(plain.display().to_string()));
+    assert_eq!(c.git_status(inside), None);
+
+    let none = c.spawn_in(SessionKind::Native, None);
+    assert_eq!(c.git_status(none), None);
+    c.send(ClientMsg::GitBranches { session: none });
+    c.expect(|m| match m {
+        HostMsg::GitBranches {
+            session,
+            local,
+            remote,
+            worktrees,
+        } if *session == none => {
+            assert!(local.is_empty() && remote.is_empty() && worktrees.is_empty());
+            Some(())
+        }
+        _ => None,
+    });
+    for req in [
+        ClientMsg::GitSwitch {
+            session: none,
+            branch: "dev".into(),
+        },
+        ClientMsg::GitWorktree {
+            session: none,
+            branch: "dev".into(),
+        },
+    ] {
+        c.send(req);
+        let e = c.git_done(none).unwrap_err();
+        assert_eq!(e.kind, GitErrorKind::Failed);
+        assert_eq!(e.message, "this session has not reported its folder");
+    }
+
+    c.send(ClientMsg::GitStatus {
+        session: SessionId(999),
+    });
+    c.expect(|m| match m {
+        HostMsg::Error {
+            code: ErrorCode::UnknownSession,
+            ..
+        } => Some(()),
+        _ => None,
+    });
+    kill_and_forget(&mut c, inside);
+    kill_and_forget(&mut c, none);
+    let _ = std::fs::remove_dir_all(&plain);
+}
+
+#[test]
+fn git_status_is_broadcast_to_every_client() {
+    let Some(repo) = Repo::new() else { return };
+    let host = Host::start("git-broadcast");
+    let mut a = host.client("a");
+    let b = host.client("b");
+    let s = a.spawn_in(SessionKind::Native, Some(repo.path()));
+    let info = a.git_status(s).unwrap();
+    let seen = b.next_git_status(s, |_| true).unwrap();
+    assert_eq!(seen, info);
+    kill_and_forget(&mut a, s);
+}
+
+/// The same status through `menel-guest`, started directly (Linux, `cargo build -p
+/// menel-guest` first); skipped without the binary.
+#[test]
+fn git_status_through_the_guest() {
+    if std::env::consts::OS != "linux" {
+        println!("SKIP: menel-guest runs on Linux only");
+        return;
+    }
+    let guest = std::env::var_os("MENEL_GUEST_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/menel-guest")
+        });
+    if !guest.is_file() {
+        println!(
+            "SKIP: {} not found (cargo build -p menel-guest)",
+            guest.display()
+        );
+        return;
+    }
+    let Some(repo) = Repo::new() else { return };
+    let dir = std::env::temp_dir().join(unique("git-guest"));
+    let mut cfg = HostConfig::new(unique("git-guest"), dir);
+    cfg.guest = Some(Box::new(GuestBackend::new(GuestConfig {
+        launcher: GuestLauncher::Direct {
+            guest_path: guest.display().to_string(),
+        },
+    })));
+    let host = Host::start_config(cfg);
+    let mut c = host.client("test");
+    let s = c.spawn_in(
+        SessionKind::Wsl {
+            distro: String::new(),
+        },
+        Some(repo.path()),
+    );
+    let info = c.git_status(s).expect("inside a repository");
+    assert_eq!(info.branch.as_deref(), Some("main"));
+    assert!(same_path(&info.root, &repo.root), "{}", info.root);
+    c.send(ClientMsg::GitSwitch {
+        session: s,
+        branch: "dev".into(),
+    });
+    assert_eq!(c.git_done(s).unwrap(), "Switched to dev");
+    kill_and_forget(&mut c, s);
 }
 
 #[test]
@@ -1102,6 +1447,9 @@ impl SessionHandle for IdleHandle {
     }
     fn pid(&self) -> Option<u32> {
         None
+    }
+    fn exec(&self, _: &ExecRequest) -> std::io::Result<menel_proc::ExecOutput> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 

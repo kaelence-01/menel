@@ -9,15 +9,16 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use menel_ipc::codec::{read_frame, write_frame};
+use menel_ipc::codec::{Frame, read_frame, read_message, write_frame};
 use menel_ipc::msg::PROTOCOL_VERSION;
 use menel_ipc::msg::guest::{GuestEvent, GuestRequest, ProcEntry};
-use menel_proc::{descendants, sample, snapshot};
+use menel_proc::{descendants, git_command, run_limited, sample, snapshot};
 use menel_pty::backend::spawn_native;
 use menel_pty::{Pty, PtyCommand, PtySize};
 
@@ -71,7 +72,8 @@ pub fn serve<R: Read, W: Write + Send + 'static>(mut input: R, output: W) -> io:
 
     let drained = shutdown(&sessions);
     drop(events);
-    if drained {
+    // A running exec holds a sender; waiting for the writer would wait for that git call.
+    if drained && EXECS_RUNNING.load(Ordering::SeqCst) == 0 {
         // Flush the final events (Exited of every session).
         let _ = writer.join();
     }
@@ -129,7 +131,16 @@ fn handshake<R: Read>(input: &mut R, events: &Events) -> io::Result<()> {
 }
 
 fn control_loop<R: Read>(input: &mut R, events: &Events, sessions: &Sessions) -> io::Result<()> {
-    while let Some(request) = read_frame::<_, GuestRequest>(input)? {
+    while let Some(frame) = read_message::<_, GuestRequest>(input)? {
+        let request = match frame {
+            Frame::Msg(request) => request,
+            Frame::Unknown => {
+                let _ = events.send(GuestEvent::Error {
+                    message: "unknown request".into(),
+                });
+                continue;
+            }
+        };
         match request {
             GuestRequest::Hello { .. } => report(events, "unexpected second Hello".into()),
             GuestRequest::Spawn {
@@ -164,10 +175,68 @@ fn control_loop<R: Read>(input: &mut R, events: &Events, sessions: &Sessions) ->
                     let _ = pty.kill();
                 }
             }
+            GuestRequest::Exec {
+                id,
+                argv,
+                cwd,
+                timeout_ms,
+                max_output,
+            } => exec(id, argv, cwd, timeout_ms, max_output, events),
             GuestRequest::Shutdown => break,
         }
     }
     Ok(())
+}
+
+/// `Exec` threads still running; `serve` does not wait for the writer while any is.
+static EXECS_RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// Largest per-stream output an `Exec` may ask for.
+const EXEC_MAX_OUTPUT: u32 = 1 << 20;
+
+/// Runs `git` on its own thread so the control loop keeps serving while it works.
+fn exec(
+    id: u64,
+    argv: Vec<String>,
+    cwd: Option<String>,
+    timeout_ms: u32,
+    max_output: u32,
+    events: &Events,
+) {
+    let done = move |code, stdout, stderr: &[u8], timed_out| GuestEvent::ExecDone {
+        id,
+        code,
+        stdout,
+        stderr: stderr.to_vec(),
+        timed_out,
+    };
+    if argv.first().map(String::as_str) != Some("git") {
+        let _ = events.send(done(None, vec![], b"menel-guest only runs git", false));
+        return;
+    }
+    EXECS_RUNNING.fetch_add(1, Ordering::SeqCst);
+    let spawned = thread::Builder::new().name("guest-exec".into()).spawn({
+        let events = events.clone();
+        move || {
+            let mut cmd = git_command("git");
+            cmd.args(&argv[1..]);
+            if let Some(c) = cwd {
+                cmd.current_dir(expand_home(&c, std::env::var("HOME").ok().as_deref()));
+            }
+            let cap = max_output.min(EXEC_MAX_OUTPUT) as usize;
+            let timeout = Duration::from_millis(u64::from(timeout_ms));
+            let ev = match run_limited(&mut cmd, timeout, cap) {
+                Ok(o) => done(o.code, o.stdout, &o.stderr, o.timed_out),
+                Err(e) => done(None, vec![], e.to_string().as_bytes(), false),
+            };
+            let _ = events.send(ev);
+            EXECS_RUNNING.fetch_sub(1, Ordering::SeqCst);
+        }
+    });
+    if let Err(e) = spawned {
+        EXECS_RUNNING.fetch_sub(1, Ordering::SeqCst);
+        let _ = events.send(done(None, vec![], e.to_string().as_bytes(), false));
+    }
 }
 
 fn report(events: &Events, message: String) {

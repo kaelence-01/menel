@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use menel_client::{HostLaunch, ensure_host};
 use menel_ipc::SeqTracker;
 use menel_ipc::msg::{
-    AgentId, AgentInfo, AttentionId, AttentionItem, ClientMsg, HostMsg, Metrics, MetricsScope,
-    SeqCheck, SessionId, SessionKind, SessionSpec, SessionState, Size,
+    AgentId, AgentInfo, AttentionId, AttentionItem, ClientMsg, FEATURE_GIT, HostMsg, Metrics,
+    MetricsScope, SeqCheck, SessionId, SessionKind, SessionSpec, SessionState, Size,
 };
 use menel_ipc::transport::Connection;
 use serde_json::{Value, json};
@@ -44,6 +44,7 @@ Commands:
   kill ID                          kill a session
   forget ID                        remove a finished session from the host
   rename ID NAME                   give a session a new name
+  git ID [--json]                  show the Git state of a session's folder
   shutdown                         ask the host to exit
   start-host [--json]              start the host in the background if it is not running
   agents [--json]                  list detected agents
@@ -100,6 +101,9 @@ Gives a session (running or finished) a new name of 1 to 64 characters. Refused 
 is empty, has control characters or `/`, is already used by another session, or when the
 session is a declared one (started by `menel-cli up`, named by menel.toml).
 "
+        }
+        "git" => {
+            "Usage: menel-cli git ID [--json]\n\nPrints the Git state of the folder of session ID, as the host sees it: branch (or\n`detached at <head>`), head, upstream, ahead, behind, changed, root and whether the worktree\nis linked or the main one. A debugging aid; switching branches is done in the MENEL window.\nExit 1 when the folder is not in a repository, the session has not reported its folder yet,\nor the host is too old for Git (--json prints `null` for the first two and exits 0).\n"
         }
         "shutdown" => {
             "Usage: menel-cli shutdown\n\nAsks the host to exit and waits until it closes the connection.\n"
@@ -360,6 +364,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
             // A rename to the current name is silent, so the `List` barrier ends the wait.
             c.list().map(|_| ()).map_err(CliError::from)
         }
+        "git" => cmd_git(&host, rest, io),
         "shutdown" => cmd_shutdown(&host, rest),
         "start-host" => cmd_start_host(&host, rest, io),
         "agents" => match rest.first().map(String::as_str) {
@@ -884,6 +889,44 @@ fn cmd_agents(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> 
     )
 }
 
+/// How long to wait for the host's `GitStatus` answer; the host's own git timeout is shorter.
+const GIT_WAIT: Duration = Duration::from_secs(7);
+
+fn cmd_git(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
+    let p = parse("git", args, &["json"], &[])?;
+    p.exact("git", 1)?;
+    let session = session_id(&p.pos[0])?;
+    let mut c = Client::connect(host, "menel-cli")?;
+    if !c.features().iter().any(|f| f == FEATURE_GIT) {
+        return Err(CliError::error(
+            "this host does not support git (update MENEL)",
+        ));
+    }
+    c.send(ClientMsg::GitStatus { session })?;
+    let deadline = Instant::now() + GIT_WAIT;
+    let info = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match c.recv(left) {
+            Recv::Msg((_, HostMsg::GitStatus { session: s, info })) if s == session => break info,
+            Recv::Msg((_, HostMsg::Error { code, message })) => {
+                return Err(host_error(code, &message));
+            }
+            Recv::Msg(_) => {}
+            Recv::Timeout => return Err(CliError::error("the host did not answer in time")),
+            Recv::Closed => return Err(CliError::error("the host closed the connection")),
+        }
+    };
+    if p.flag("json") {
+        return put(io.out, &format::git_json(info.as_ref()));
+    }
+    match info {
+        Some(g) => put(io.out, &format::git_text(&g)),
+        None => Err(CliError::error(
+            "not a git repository (or the session has not reported its folder)",
+        )),
+    }
+}
+
 fn cmd_attention(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
     let p = parse("attention", args, &["json"], &[])?;
     p.exact("attention", 0)?;
@@ -1134,6 +1177,15 @@ mod tests {
         assert_eq!(p.rest, s(&["sh", "-c", "x"]));
         assert!(parse("ls", &s(&["--nope"]), &[], &[]).is_err());
         assert!(parse("dump", &s(&["--seconds"]), &[], &["seconds"]).is_err());
+    }
+
+    #[test]
+    fn git_arguments() {
+        assert!(parse("git", &s(&["7", "--json"]), &["json"], &[]).is_ok());
+        let p = parse("git", &s(&[]), &["json"], &[]).unwrap();
+        assert!(p.exact("git", 1).is_err());
+        assert!(session_id("x").is_err());
+        assert!(parse("git", &s(&["7", "--nope"]), &["json"], &[]).is_err());
     }
 
     #[test]

@@ -4,8 +4,9 @@
 use menel_render::{Icon, Rect, Rgba};
 
 use super::{
-    ButtonKind, badge, button, card, direction_picker, drop_preview, icon_button, kbd, list_row,
-    lockup, meter, monogram, section_heading, segmented, sparkline, status_chip, status_mark, tab,
+    ButtonKind, badge, button, card, direction_picker, drop_preview, error_block, git_chip,
+    icon_button, kbd, list_row, lockup, meter, monogram, section_heading, segmented, sparkline,
+    status_chip, status_mark, tab,
 };
 use crate::view::canvas::{Canvas, Style, rect};
 use crate::view::theme::{
@@ -13,7 +14,7 @@ use crate::view::theme::{
     PROJECT_ORCHID, PROJECT_PERIWINKLE, PROJECT_VIOLET, SCRIM, SILVER, STAR, VOID, WAITING,
     WORKING, radius, size, space, text,
 };
-use crate::view::vm::Dot;
+use crate::view::vm::{Dot, GitChip};
 
 const ROW: f32 = 28.0;
 const SWATCH_W: f32 = 84.0;
@@ -103,7 +104,8 @@ pub(crate) fn catalogue(c: &mut Canvas<'_>, area: Rect) {
     ry = text_roles(c, rx, ry, col_w) + gap;
     ry = controls(c, rx, ry, col_w) + gap;
     ry = tabs(c, rx, ry, col_w) + gap;
-    rows_and_brand(c, rx, ry, col_w);
+    ry = rows_and_brand(c, rx, ry, col_w) + gap;
+    errors(c, rx, ry, col_w);
 }
 
 fn colours(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
@@ -215,7 +217,7 @@ fn text_roles(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
 }
 
 fn controls(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
-    let (r, body) = framed(c, x, y, w, 3.0, "Controls");
+    let (r, body) = framed(c, x, y, w, 5.0, "Controls");
     let h = c.px(size::CONTROL_H);
     let right = body.x + body.w;
     let top = row_cy(c, body, 0) - h / 2.0;
@@ -235,6 +237,30 @@ fn controls(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
 
     let cy = row_cy(c, body, 2);
     kbd(c, body.x, cy, "Ctrl+Shift+P");
+
+    let gap = c.px(space::XL);
+    let chip = |label: &str, changed, ahead, behind| GitChip {
+        label: label.into(),
+        changed,
+        ahead,
+        behind,
+    };
+    let cy = row_cy(c, body, 3);
+    let first = git_chip(c, body.x, cy, &chip("develop", 3, 1, 0));
+    git_chip(
+        c,
+        first.x + first.w + gap,
+        cy,
+        &chip("feature/api", 0, 0, 2),
+    );
+    let cy = row_cy(c, body, 4);
+    let first = git_chip(c, body.x, cy, &chip("a1b2c3d", 0, 0, 0));
+    git_chip(
+        c,
+        first.x + first.w + gap,
+        cy,
+        &chip("feature/a-very-long-branch-name-that-is-cut", 12, 0, 0),
+    );
     r.y + r.h
 }
 
@@ -310,5 +336,28 @@ fn rows_and_brand(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
         c.icon(rect(sx, cy - s / 2.0, s, s), Icon::Symbol, CYAN);
         sx += s + c.px(space::XL);
     }
+    r.y + r.h
+}
+
+/// The refusal of a branch switch: the error block, and the action it offers as a selected row.
+fn errors(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let (r, body) = framed(c, x, y, w, 3.0, "Error block");
+    let block = error_block(
+        c,
+        body.x,
+        body.y,
+        body.w,
+        "3 uncommitted changes in this folder. MENEL does not stash them.",
+    );
+    let h = c.px(ROW);
+    let row = rect(body.x, block.y + block.h + c.px(space::M), body.w, h);
+    list_row(c, row, true);
+    c.text(
+        row.x + c.px(space::L),
+        row.y + h / 2.0,
+        "Open feature/api as worktree tab",
+        text::BODY,
+        Some((row.w - 2.0 * c.px(space::L)).max(0.0)),
+    );
     r.y + r.h
 }

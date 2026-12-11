@@ -6,7 +6,9 @@ use crate::config::Profile;
 use crate::input::{Key, Mods};
 use crate::keys::{self, Shortcut};
 use crate::state::Here;
+use crate::switcher::{Branches, Seed, Switcher};
 use crate::view::vm::{PaletteItem, PaletteView};
+use menel_ipc::msg::{GitError, SessionId};
 
 /// What the app must do once an item is chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +34,21 @@ pub enum Action {
     Rename { name: String },
     /// Paste `text` into the focused session; the user already confirmed it.
     Paste { text: String },
+    /// Open the branch switcher of the focused session.
+    OpenSwitcher,
+    /// Switch `session`'s folder to `branch` (`remote/name` for a remote one). Unless `forced`,
+    /// the app first asks for confirmation when an agent works in that folder.
+    GitSwitch {
+        session: SessionId,
+        branch: String,
+        forced: bool,
+    },
+    /// Ask for the worktree of `branch`, which the host creates when it has none.
+    GitWorktree { session: SessionId, branch: String },
+    /// A new tab in `session`'s project and shell, in the worktree folder `path`.
+    OpenWorktreeTab { session: SessionId, path: String },
+    /// Show `text` in the banner.
+    Notify(String),
 }
 
 /// Result of a key press or click while the palette is open.
@@ -43,6 +60,8 @@ pub enum Outcome {
     Close,
     /// Close it and run this.
     Run(Action),
+    /// Run this and keep the palette open: it waits for the answer.
+    Request(Action),
 }
 
 /// One command in the list.
@@ -79,12 +98,13 @@ fn shortcut_entry(label: &str, hint: &str, shortcut: Shortcut) -> Entry {
 
 /// The command list for this machine. `default_shell` is the resolved default `shell` value;
 /// `os` is `std::env::consts::OS`. `here` is the focused session's shell, folder and project and
-/// adds "New tab here".
+/// adds "New tab here". `git` says the focused session has Git info and adds "Switch branch…".
 pub fn entries(
     default_shell: &str,
     profiles: &[Profile],
     os: &str,
     here: Option<Here>,
+    git: bool,
 ) -> Vec<Entry> {
     let mut list = vec![entry(
         "New session",
@@ -107,6 +127,13 @@ pub fn entries(
             "New tab here",
             "Ctrl+Shift+T",
             EntryKind::Run(action),
+        ));
+    }
+    if git {
+        list.push(entry(
+            "Switch branch…",
+            "",
+            EntryKind::Run(Action::OpenSwitcher),
         ));
     }
     if os == "windows" {
@@ -188,6 +215,7 @@ enum Mode {
     Folder { shell: String },
     Rename,
     ConfirmPaste { text: String, lines: usize },
+    Switcher(Box<Switcher>),
 }
 
 /// Open palette state.
@@ -223,6 +251,54 @@ impl Palette {
         }
     }
 
+    /// The palette opened on the branch switcher of `seed`'s session, loading until
+    /// [`Palette::set_branches`].
+    pub fn switcher(seed: Seed) -> Self {
+        Self {
+            entries: Vec::new(),
+            query: String::new(),
+            selected: 0,
+            mode: Mode::Switcher(Box::new(Switcher::new(seed))),
+        }
+    }
+
+    /// Gives the open switcher of `session` the host's list of branches.
+    pub fn set_branches(&mut self, session: SessionId, branches: Branches) {
+        if let Mode::Switcher(sw) = &mut self.mode
+            && sw.session() == session
+        {
+            sw.set_branches(branches);
+        }
+    }
+
+    /// Holds the switch the switcher just asked for until the user confirms; `text` names the
+    /// agents working in the folder.
+    pub fn confirm_switch(&mut self, text: String) {
+        if let Mode::Switcher(sw) = &mut self.mode {
+            sw.confirm(text);
+        }
+    }
+
+    /// Hands the host's `GitDone` to the switcher that waits for it. `None` when none does.
+    pub fn git_done(
+        &mut self,
+        session: SessionId,
+        result: &Result<String, GitError>,
+    ) -> Option<Outcome> {
+        match &mut self.mode {
+            Mode::Switcher(sw) => sw.done(session, result),
+            _ => None,
+        }
+    }
+
+    /// A click on the "Open as tab" button of switcher row `index`.
+    pub fn click_action(&mut self, index: usize) -> Outcome {
+        match &mut self.mode {
+            Mode::Switcher(sw) => sw.click_tab(index),
+            _ => Outcome::Stay,
+        }
+    }
+
     pub fn new(entries: Vec<Entry>) -> Self {
         Self {
             entries,
@@ -237,13 +313,18 @@ impl Palette {
         if keys::shortcut(key, mods) == Some(Shortcut::Palette) {
             return Outcome::Close;
         }
+        if let Mode::Switcher(sw) = &mut self.mode {
+            return sw.key(key, mods);
+        }
         match key {
             Key::Escape => match self.mode {
                 Mode::Folder { .. } => {
                     self.back_to_commands();
                     Outcome::Stay
                 }
-                Mode::Commands | Mode::Rename | Mode::ConfirmPaste { .. } => Outcome::Close,
+                Mode::Commands | Mode::Rename | Mode::ConfirmPaste { .. } | Mode::Switcher(_) => {
+                    Outcome::Close
+                }
             },
             Key::Enter => match &self.mode {
                 Mode::Commands => self.choose(self.selected_index()),
@@ -257,6 +338,7 @@ impl Palette {
                     })
                 }
                 Mode::ConfirmPaste { .. } => self.choose_paste(self.selected),
+                Mode::Switcher(_) => Outcome::Stay,
                 Mode::Folder { shell } => {
                     let cwd = self.query.trim();
                     if cwd.is_empty() {
@@ -291,8 +373,10 @@ impl Palette {
 
     /// Appends committed text (IME, paste) to the query.
     pub fn insert_text(&mut self, text: &str) {
-        if matches!(self.mode, Mode::ConfirmPaste { .. }) {
-            return;
+        match &mut self.mode {
+            Mode::ConfirmPaste { .. } => return,
+            Mode::Switcher(sw) => return sw.insert_text(text),
+            _ => {}
         }
         self.query.extend(text.chars().filter(|c| !c.is_control()));
         self.selected = 0;
@@ -300,15 +384,24 @@ impl Palette {
 
     /// A click on item `index` of the last [`Palette::view`].
     pub fn click(&mut self, index: usize) -> Outcome {
-        match self.mode {
+        match &mut self.mode {
             Mode::Commands => self.choose(Some(index)),
             Mode::ConfirmPaste { .. } => self.choose_paste(index),
+            Mode::Switcher(sw) => sw.click(index),
             Mode::Folder { .. } | Mode::Rename => Outcome::Stay,
         }
     }
 
     pub fn view(&self) -> PaletteView {
-        match self.mode {
+        match &self.mode {
+            Mode::Switcher(sw) => PaletteView {
+                prompt: String::new(),
+                query: String::new(),
+                placeholder: String::new(),
+                items: Vec::new(),
+                selected: None,
+                switcher: Some(sw.view()),
+            },
             Mode::Commands => {
                 let items: Vec<PaletteItem> = self
                     .matching()
@@ -325,6 +418,7 @@ impl Palette {
                     placeholder: "Type to filter".to_owned(),
                     items,
                     selected,
+                    switcher: None,
                 }
             }
             Mode::Rename => PaletteView {
@@ -333,6 +427,7 @@ impl Palette {
                 placeholder: "Type a new name · Enter renames · Esc cancels".to_owned(),
                 items: Vec::new(),
                 selected: None,
+                switcher: None,
             },
             Mode::ConfirmPaste { lines, .. } => PaletteView {
                 prompt: "Paste".to_owned(),
@@ -340,7 +435,7 @@ impl Palette {
                 placeholder: "The shell runs each line · Enter pastes · Esc cancels".to_owned(),
                 items: vec![
                     PaletteItem {
-                        label: if lines == 1 {
+                        label: if *lines == 1 {
                             "Paste 1 line".to_owned()
                         } else {
                             format!("Paste {lines} lines")
@@ -353,6 +448,7 @@ impl Palette {
                     },
                 ],
                 selected: Some(self.selected.min(1)),
+                switcher: None,
             },
             Mode::Folder { .. } => PaletteView {
                 prompt: "Folder".to_owned(),
@@ -362,6 +458,7 @@ impl Palette {
                         .to_owned(),
                 items: Vec::new(),
                 selected: None,
+                switcher: None,
             },
         }
     }
@@ -454,13 +551,13 @@ mod tests {
     }
 
     fn palette() -> Palette {
-        Palette::new(entries("wsl", &[], "windows", None))
+        Palette::new(entries("wsl", &[], "windows", None, false))
     }
 
     #[test]
     fn windows_and_linux_lists() {
-        let win = entries("wsl", &[], "windows", None);
-        let lin = entries("bash", &[], "linux", None);
+        let win = entries("wsl", &[], "windows", None, false);
+        let lin = entries("bash", &[], "linux", None, false);
         assert_eq!(win.len(), 23);
         assert_eq!(lin.len(), 19);
         assert_eq!(win[0].label, "New session");
@@ -484,6 +581,122 @@ mod tests {
     }
 
     #[test]
+    fn switch_branch_is_listed_only_with_git_info() {
+        let with = entries("bash", &[], "linux", None, true);
+        let without = entries("bash", &[], "linux", None, false);
+        let entry = with.iter().find(|e| e.label == "Switch branch…").unwrap();
+        assert_eq!(entry.what, EntryKind::Run(Action::OpenSwitcher));
+        assert!(without.iter().all(|e| e.label != "Switch branch…"));
+        assert_eq!(without.len() + 1, with.len());
+    }
+
+    fn seed() -> Seed {
+        Seed {
+            session: SessionId(4),
+            root: "/src/api".into(),
+            chip: crate::view::vm::GitChip {
+                label: "main".into(),
+                changed: 0,
+                ahead: 0,
+                behind: 0,
+            },
+            kind: menel_ipc::msg::SessionKind::Native,
+            home: None,
+        }
+    }
+
+    fn branches() -> Branches {
+        Branches {
+            local: vec![
+                menel_ipc::msg::GitBranch {
+                    name: "main".into(),
+                    current: true,
+                    worktree: None,
+                },
+                menel_ipc::msg::GitBranch {
+                    name: "fix".into(),
+                    current: false,
+                    worktree: None,
+                },
+            ],
+            remote: Vec::new(),
+            worktrees: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_switcher_is_a_palette_mode_that_loads_then_lists() {
+        let mut p = Palette::switcher(seed());
+        let v = p.view();
+        assert_eq!(v.items.len(), 0);
+        let sw = v.switcher.expect("switcher view");
+        assert_eq!(
+            (sw.repo.as_str(), sw.body),
+            ("api", crate::view::vm::SwitcherBody::Loading)
+        );
+        p.set_branches(SessionId(9), branches());
+        assert_eq!(
+            p.view().switcher.unwrap().body,
+            crate::view::vm::SwitcherBody::Loading,
+            "an answer for another session is ignored"
+        );
+        p.set_branches(SessionId(4), branches());
+        assert!(matches!(
+            p.view().switcher.unwrap().body,
+            crate::view::vm::SwitcherBody::List { .. }
+        ));
+    }
+
+    #[test]
+    fn switcher_keys_reach_the_switcher() {
+        let mut p = Palette::switcher(seed());
+        p.set_branches(SessionId(4), branches());
+        p.insert_text("fi");
+        assert_eq!(p.view().switcher.unwrap().query, "fi");
+        assert_eq!(
+            p.key(&Key::Enter, NONE),
+            Outcome::Request(Action::GitSwitch {
+                session: SessionId(4),
+                branch: "fix".into(),
+                forced: false
+            })
+        );
+        assert_eq!(p.key(&Key::Escape, NONE), Outcome::Close);
+        let mut p = Palette::switcher(seed());
+        let shortcut = Mods {
+            ctrl: true,
+            shift: true,
+            alt: false,
+        };
+        assert_eq!(p.key(&Key::Char("p".into()), shortcut), Outcome::Close);
+    }
+
+    #[test]
+    fn git_done_only_reaches_a_switcher_that_waits() {
+        let ok = Ok("done".to_owned());
+        assert_eq!(palette().git_done(SessionId(4), &ok), None);
+        let mut p = Palette::switcher(seed());
+        p.set_branches(SessionId(4), branches());
+        assert_eq!(p.git_done(SessionId(4), &ok), None);
+        p.key(&Key::Enter, NONE);
+        assert_eq!(
+            p.git_done(SessionId(4), &ok),
+            Some(Outcome::Run(Action::Notify("done".into())))
+        );
+    }
+
+    #[test]
+    fn the_open_as_tab_button_reaches_the_switcher() {
+        let mut p = Palette::switcher(seed());
+        p.set_branches(SessionId(4), branches());
+        assert!(matches!(
+            p.click_action(2),
+            Outcome::Request(Action::GitWorktree { .. })
+        ));
+        assert_eq!(palette().click_action(0), Outcome::Stay);
+    }
+
+    #[test]
     fn new_tab_here_follows_the_focused_tab() {
         let here = Here {
             shell: "wsl:Ubuntu".to_owned(),
@@ -491,7 +704,7 @@ mod tests {
             shown: Some("~/src".to_owned()),
             group: Some("api".to_owned()),
         };
-        let list = entries("bash", &[], "linux", Some(here));
+        let list = entries("bash", &[], "linux", Some(here), false);
         assert_eq!(list[0].label, "New session");
         assert_eq!(list[1].label, "New tab here");
         assert_eq!(list[1].hint, "Ctrl+Shift+T");
@@ -505,7 +718,7 @@ mod tests {
                 group: Some("api".into())
             })
         );
-        let without = entries("bash", &[], "linux", None);
+        let without = entries("bash", &[], "linux", None, false);
         assert!(without.iter().all(|e| e.label != "New tab here"));
         assert_eq!(without.len() + 1, list.len());
     }
@@ -524,7 +737,7 @@ mod tests {
                 cwd: None,
             },
         ];
-        let list = entries("bash", &profiles, "linux", None);
+        let list = entries("bash", &profiles, "linux", None, false);
         assert_eq!(list[1].label, "Profile: api");
         assert_eq!(list[1].hint, "~/api");
         assert_eq!(

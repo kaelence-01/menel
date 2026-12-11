@@ -94,6 +94,7 @@ becomes `/home/x`).
 | `menel-cli up [dir]` | Starts the host if needed and the declared sessions that are not running |
 | `menel-cli status [dir]` | Shows declared and undeclared sessions and their states |
 | `menel-cli down [dir] [--forget]` | Kills the workspace's sessions; `--forget` also removes them from the host |
+| `menel-cli git <id> [--json]` | Shows the Git state (branch, upstream, ahead/behind, changes) of a session's folder |
 
 ## Keys
 

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use menel_ipc::msg::{AttentionId, AttentionKind, ProjectColor, SessionId};
+use menel_ipc::msg::{AttentionId, AttentionKind, GitInfo, ProjectColor, SessionId};
 use menel_render::{GridSnapshot, Rect};
 
 use crate::layout;
@@ -98,6 +98,33 @@ pub struct ProjectView {
     pub summary: Vec<(Dot, usize)>,
     /// The block holds the focused session.
     pub active: bool,
+    /// Git chip of the project's first top-level tab; `None` for the ungrouped block, outside a
+    /// repository and before the first answer.
+    pub branch: Option<GitChip>,
+    /// The session `branch` belongs to, where a click on the chip opens the switcher.
+    pub branch_session: Option<SessionId>,
+}
+
+/// What the Git chip of a pane header or project block shows (ADR-0014 §5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitChip {
+    /// The branch, or the short commit hash when HEAD is detached.
+    pub label: String,
+    /// Changed plus untracked files.
+    pub changed: u32,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+impl From<&GitInfo> for GitChip {
+    fn from(info: &GitInfo) -> Self {
+        Self {
+            label: info.branch.clone().unwrap_or_else(|| info.head.clone()),
+            changed: info.changed,
+            ahead: info.ahead,
+            behind: info.behind,
+        }
+    }
 }
 
 /// The project's tab bar above the panes (ADR-0013 §5).
@@ -188,6 +215,9 @@ pub struct PaneView {
     pub focused: bool,
     /// Draw the bell flash: the program rang the bell less than [`BELL_FLASH`] ago.
     pub flash: bool,
+    /// The session's branch; `None` outside a repository, before the first answer and when the
+    /// host lacks the `"git"` feature.
+    pub git: Option<GitChip>,
 }
 
 /// A session's display name: `group › name`, or just `name` outside a group.
@@ -323,6 +353,58 @@ pub struct PaletteView {
     pub items: Vec<PaletteItem>,
     /// Highlighted item; `None` when `items` is empty.
     pub selected: Option<usize>,
+    /// The branch switcher; when set it is drawn instead of the prompt, query and `items`.
+    pub switcher: Option<SwitcherView>,
+}
+
+/// The branch and worktree switcher (ADR-0014 §5), a mode of the palette.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitcherView {
+    /// Last component of the repository folder.
+    pub repo: String,
+    /// The session's current branch, drawn as a Git chip next to `repo`.
+    pub chip: GitChip,
+    pub query: String,
+    pub body: SwitcherBody,
+}
+
+/// What fills the switcher under its title.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SwitcherBody {
+    /// The host has not answered `GitBranches` yet.
+    Loading,
+    /// Sections and branches. `selected` indexes `rows`, never a heading; `None` when nothing is
+    /// listed.
+    List {
+        rows: Vec<SwitcherRow>,
+        selected: Option<usize>,
+    },
+    /// A request is in flight.
+    Working { text: String },
+    /// A confirmation (`error` false) or a refusal (`error` true) with what can be done next.
+    /// `Hit::PaletteItem` indexes `items`.
+    Notice {
+        text: String,
+        error: bool,
+        items: Vec<PaletteItem>,
+        selected: usize,
+    },
+}
+
+/// One line of the switcher's list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitcherRow {
+    /// A section title: Local, Remote or Worktrees.
+    Heading(String),
+    Branch {
+        label: String,
+        /// Greyed after the label: the worktree path that holds the branch, or a short hash.
+        detail: String,
+        /// The branch (or worktree) the session is on: drawn with a CYAN dot.
+        marked: bool,
+        /// Show the "Open as tab" button when the row is selected (`Hit::PaletteAction`).
+        open_tab: bool,
+    },
 }
 
 /// One line of the palette.
@@ -364,8 +446,12 @@ pub enum Hit {
     PaletteItem(usize),
     /// The command line at the bottom of the window: open the palette.
     OpenPalette,
+    /// The "Open as tab" button of the switcher row at this index of `SwitcherBody::List::rows`.
+    PaletteAction(usize),
     /// A click outside the palette box: close the palette.
     PaletteDismiss,
+    /// A Git chip: open the branch switcher of this session.
+    GitChip(SessionId),
     /// Click on the version mark: open the update dialog.
     UpdateOpen,
     /// The dialog's Update or Retry button.

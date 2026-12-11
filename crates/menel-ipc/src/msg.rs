@@ -6,13 +6,21 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod git;
 pub mod guest;
+
+pub use git::{GitBranch, GitError, GitErrorKind, GitInfo, GitWorktree};
 
 /// Version of the client/host protocol announced in the `Hello` messages.
 /// Version 2 added `SessionInfo::cwd`, which changes the wire encoding of `SessionInfo`.
 /// Version 3 added `group`, `parent`, `declared` and `color` to `SessionSpec` and `SessionInfo`
 /// (ADR-0012).
-pub const PROTOCOL_VERSION: u16 = 3;
+/// Version 4 made decoding tolerant and added `HostMsg::Hello::features` (ADR-0014).
+pub const PROTOCOL_VERSION: u16 = 4;
+
+/// Host feature: it answers the Git requests of ADR-0014 (`GitStatus`, `GitBranches`,
+/// `GitSwitch`, `GitWorktree`). A client sends them only when `Hello::features` lists it.
+pub const FEATURE_GIT: &str = "git";
 
 /// Identifier of a terminal session, unique within a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -296,6 +304,9 @@ pub struct AttentionItem {
 }
 
 /// Message from a client to the host.
+///
+/// Wire format rule (ADR-0014): variant order is part of the format. New variants go at the end;
+/// the version bumps only when an existing message changes shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
     /// First message on a connection.
@@ -365,6 +376,18 @@ pub enum ClientMsg {
     /// `BadRequest` for declared sessions and for a name another session of the same group
     /// already has. Answered by a broadcast `SessionRenamed`.
     Rename { session: SessionId, name: String },
+    /// Ask for the Git state of the session's folder. Answered by `HostMsg::GitStatus`.
+    /// Feature [`FEATURE_GIT`].
+    GitStatus { session: SessionId },
+    /// Ask for the branches and worktrees of the session's repository. Answered by
+    /// `HostMsg::GitBranches`. Feature [`FEATURE_GIT`].
+    GitBranches { session: SessionId },
+    /// Switch the session's folder to `branch` (a local name, or `<remote>/<branch>` to track a
+    /// remote one). Answered by `HostMsg::GitDone`. Feature [`FEATURE_GIT`].
+    GitSwitch { session: SessionId, branch: String },
+    /// Create, or find, the worktree of `branch`. Answered by `HostMsg::GitDone` with its path.
+    /// Feature [`FEATURE_GIT`].
+    GitWorktree { session: SessionId, branch: String },
 }
 
 /// Error category in [`HostMsg::Error`].
@@ -383,6 +406,9 @@ pub enum ErrorCode {
 }
 
 /// Message from the host to a client.
+///
+/// Wire format rule (ADR-0014): variant order is part of the format. New variants go at the end;
+/// the version bumps only when an existing message changes shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostMsg {
     /// Answer to the client's `Hello`.
@@ -391,6 +417,8 @@ pub enum HostMsg {
         version: u16,
         /// Process id of the host.
         host_pid: u32,
+        /// Optional abilities of this host, such as [`FEATURE_GIT`].
+        features: Vec<String>,
     },
     /// Answer to `List`.
     Sessions(Vec<SessionInfo>),
@@ -471,6 +499,26 @@ pub enum HostMsg {
     /// A session's working directory changed (see [`SessionInfo::cwd`]). Sent only on a change,
     /// not on every prompt. Appended last to keep the wire encoding of the earlier variants.
     SessionCwd { session: SessionId, cwd: String },
+    /// Answer to `ClientMsg::GitStatus`; `None` when the folder is not in a repository or the
+    /// session has not reported its folder yet. Feature [`FEATURE_GIT`].
+    GitStatus {
+        session: SessionId,
+        info: Option<GitInfo>,
+    },
+    /// Answer to `ClientMsg::GitBranches`. `remote` holds names such as `origin/main`.
+    /// Feature [`FEATURE_GIT`].
+    GitBranches {
+        session: SessionId,
+        local: Vec<GitBranch>,
+        remote: Vec<String>,
+        worktrees: Vec<GitWorktree>,
+    },
+    /// Answer to `GitSwitch` and `GitWorktree`: git's message, or for a worktree its path.
+    /// Feature [`FEATURE_GIT`].
+    GitDone {
+        session: SessionId,
+        result: Result<String, GitError>,
+    },
 }
 
 /// Shortest time between two [`HostMsg::Bell`] of the same session, in milliseconds.
@@ -762,5 +810,143 @@ mod tests {
         assert_eq!(idx(&m), idx(&bell) + 1);
         let bytes = postcard::to_stdvec(&m).unwrap();
         assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+    }
+
+    #[test]
+    fn git_messages_round_trip_and_are_appended() {
+        let session = SessionId(2);
+        let client = vec![
+            ClientMsg::GitStatus { session },
+            ClientMsg::GitBranches { session },
+            ClientMsg::GitSwitch {
+                session,
+                branch: "main".into(),
+            },
+            ClientMsg::GitWorktree {
+                session,
+                branch: "feature/x".into(),
+            },
+        ];
+        let first = postcard::to_stdvec(&ClientMsg::Rename {
+            session,
+            name: "x".into(),
+        })
+        .unwrap()[0];
+        for (i, m) in client.into_iter().enumerate() {
+            let bytes = postcard::to_stdvec(&m).unwrap();
+            assert_eq!(bytes[0], first + 1 + i as u8);
+            assert_eq!(postcard::from_bytes::<ClientMsg>(&bytes).unwrap(), m);
+        }
+        let info = GitInfo {
+            root: "/src/menel".into(),
+            branch: None,
+            head: "abc1234".into(),
+            upstream: Some("origin/main".into()),
+            ahead: 1,
+            behind: 2,
+            changed: 3,
+            linked: true,
+        };
+        let host = [
+            HostMsg::GitStatus {
+                session,
+                info: Some(info),
+            },
+            HostMsg::GitStatus {
+                session,
+                info: None,
+            },
+            HostMsg::GitBranches {
+                session,
+                local: vec![GitBranch {
+                    name: "main".into(),
+                    current: true,
+                    worktree: Some("/src/menel".into()),
+                }],
+                remote: vec!["origin/main".into()],
+                worktrees: vec![GitWorktree {
+                    path: "/src/menel".into(),
+                    branch: Some("main".into()),
+                    head: "abc1234".into(),
+                    main: true,
+                }],
+            },
+            HostMsg::GitDone {
+                session,
+                result: Ok("Switched".into()),
+            },
+            HostMsg::GitDone {
+                session,
+                result: Err(GitError {
+                    kind: GitErrorKind::Uncommitted { changed: 4 },
+                    message: "4 changes".into(),
+                }),
+            },
+            HostMsg::GitDone {
+                session,
+                result: Err(GitError {
+                    kind: GitErrorKind::CheckedOutElsewhere { path: "/w".into() },
+                    message: "elsewhere".into(),
+                }),
+            },
+        ];
+        let cwd = postcard::to_stdvec(&HostMsg::SessionCwd {
+            session,
+            cwd: "/".into(),
+        })
+        .unwrap()[0];
+        for (i, m) in host.iter().enumerate() {
+            let bytes = postcard::to_stdvec(m).unwrap();
+            let expected = match i {
+                0 | 1 => cwd + 1,
+                2 => cwd + 2,
+                _ => cwd + 3,
+            };
+            assert_eq!(bytes[0], expected);
+            assert_eq!(&postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+        }
+        for kind in [
+            GitErrorKind::NotFound,
+            GitErrorKind::Timeout,
+            GitErrorKind::Failed,
+        ] {
+            let e = GitError {
+                kind,
+                message: String::new(),
+            };
+            let bytes = postcard::to_stdvec(&e).unwrap();
+            assert_eq!(postcard::from_bytes::<GitError>(&bytes).unwrap(), e);
+        }
+    }
+
+    #[test]
+    fn hello_features_round_trip() {
+        let m = HostMsg::Hello {
+            version: PROTOCOL_VERSION,
+            host_pid: 7,
+            features: vec![FEATURE_GIT.into()],
+        };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+    }
+
+    #[test]
+    fn host_variant_indexes_are_pinned() {
+        let idx = |m: &HostMsg| postcard::to_stdvec(m).unwrap()[0];
+        assert_eq!(
+            idx(&HostMsg::Hello {
+                version: 4,
+                host_pid: 1,
+                features: vec![]
+            }),
+            0
+        );
+        assert_eq!(
+            idx(&HostMsg::SessionCwd {
+                session: SessionId(1),
+                cwd: String::new()
+            }),
+            17
+        );
     }
 }

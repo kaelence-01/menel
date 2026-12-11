@@ -76,6 +76,7 @@ fn pane(id: u64, focused: bool) -> PaneView {
         note: "Attaching…".into(),
         focused,
         flash: false,
+        git: None,
     }
 }
 
@@ -723,6 +724,7 @@ fn palette(n: usize, query: &str, selected: Option<usize>) -> PaletteView {
             })
             .collect(),
         selected,
+        switcher: None,
     }
 }
 
@@ -1423,4 +1425,241 @@ fn pane_outers_and_the_header_height_match_the_pane_geometry() {
         assert!(inside(r, o));
         assert!(r.y >= o.y + super::pane_header_h(&c));
     }
+}
+
+fn branch_row(label: &str, open_tab: bool) -> SwitcherRow {
+    SwitcherRow::Branch {
+        label: label.into(),
+        detail: String::new(),
+        marked: false,
+        open_tab,
+    }
+}
+
+fn switcher(body: SwitcherBody) -> ViewModel {
+    let mut vm = sample();
+    vm.palette = Some(PaletteView {
+        prompt: String::new(),
+        query: String::new(),
+        placeholder: String::new(),
+        items: Vec::new(),
+        selected: None,
+        switcher: Some(SwitcherView {
+            repo: "api".into(),
+            chip: GitChip {
+                label: "develop".into(),
+                changed: 0,
+                ahead: 0,
+                behind: 0,
+            },
+            query: String::new(),
+            body,
+        }),
+    });
+    vm
+}
+
+fn popup_texts(vm: &ViewModel) -> Vec<String> {
+    let (frame, _) = build(vm, W, H, &cfg(1.0), &mut measure);
+    frame.popup.texts.iter().map(|t| t.text.clone()).collect()
+}
+
+#[test]
+fn switcher_title_has_the_repository_and_the_branch() {
+    let vm = switcher(SwitcherBody::Loading);
+    let texts = popup_texts(&vm);
+    assert!(texts.iter().any(|t| t == "api"));
+    assert!(texts.iter().any(|t| t == "develop"));
+    assert!(texts.iter().any(|t| t == "Loading branches…"));
+}
+
+#[test]
+fn switcher_rows_are_hits_and_only_the_selected_row_has_the_tab_button() {
+    let rows = vec![
+        SwitcherRow::Heading("Local".into()),
+        branch_row("main", false),
+        branch_row("fix/login", true),
+        SwitcherRow::Heading("Remote".into()),
+        branch_row("origin/release", true),
+    ];
+    let vm = switcher(SwitcherBody::List {
+        rows,
+        selected: Some(2),
+    });
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let items: Vec<usize> = hits
+        .iter()
+        .filter_map(|h| match h.hit {
+            Hit::PaletteItem(i) => Some(i),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(items, [1, 2, 4], "headings are not hit regions");
+    let button = hits
+        .iter()
+        .position(|h| h.hit == Hit::PaletteAction(2))
+        .expect("the selected row has its button");
+    let row = hits
+        .iter()
+        .position(|h| h.hit == Hit::PaletteItem(2))
+        .unwrap();
+    assert!(
+        button > row,
+        "the button is registered after its row, so it wins"
+    );
+    assert!(inside(&hits[button].rect, &hits[row].rect));
+    assert_eq!(
+        hits.iter()
+            .filter(|h| matches!(h.hit, Hit::PaletteAction(_)))
+            .count(),
+        1
+    );
+    let texts: Vec<&str> = frame.popup.texts.iter().map(|t| t.text.as_str()).collect();
+    assert!(texts.contains(&"LOCAL") && texts.contains(&"REMOTE"));
+    assert!(texts.contains(&"Open as tab"));
+    assert_eq!(
+        hits.iter().filter(|h| h.hit == Hit::PaletteDismiss).count(),
+        4
+    );
+}
+
+#[test]
+fn a_selected_row_that_cannot_open_a_tab_has_no_button() {
+    let vm = switcher(SwitcherBody::List {
+        rows: vec![
+            SwitcherRow::Heading("Local".into()),
+            branch_row("main", false),
+        ],
+        selected: Some(1),
+    });
+    let (_, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert!(!hits.iter().any(|h| matches!(h.hit, Hit::PaletteAction(_))));
+}
+
+#[test]
+fn switcher_list_scrolls_to_keep_the_selection_visible() {
+    let rows: Vec<SwitcherRow> = (0..40)
+        .map(|i| branch_row(&format!("b{i}"), true))
+        .collect();
+    let vm = switcher(SwitcherBody::List {
+        rows,
+        selected: Some(35),
+    });
+    let (_, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let shown: Vec<usize> = hits
+        .iter()
+        .filter_map(|h| match h.hit {
+            Hit::PaletteItem(i) => Some(i),
+            _ => None,
+        })
+        .collect();
+    assert!(shown.len() <= 12 && shown.contains(&35) && !shown.contains(&0));
+}
+
+#[test]
+fn an_empty_switcher_list_says_so() {
+    let mut vm = switcher(SwitcherBody::List {
+        rows: Vec::new(),
+        selected: None,
+    });
+    assert!(popup_texts(&vm).iter().any(|t| t == "No branches"));
+    if let Some(sw) = vm.palette.as_mut().and_then(|p| p.switcher.as_mut()) {
+        sw.query = "zz".into();
+    }
+    assert!(popup_texts(&vm).iter().any(|t| t == "No matching branch"));
+}
+
+#[test]
+fn a_switch_in_flight_shows_its_text_and_no_rows() {
+    let vm = switcher(SwitcherBody::Working {
+        text: "Switching to fix/login…".into(),
+    });
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert!(
+        frame
+            .popup
+            .texts
+            .iter()
+            .any(|t| t.text == "Switching to fix/login…")
+    );
+    assert!(!hits.iter().any(|h| matches!(h.hit, Hit::PaletteItem(_))));
+}
+
+#[test]
+fn a_refusal_is_an_error_block_with_its_actions_as_hits() {
+    let vm = switcher(SwitcherBody::Notice {
+        text: "3 uncommitted changes in this folder. MENEL does not stash them.".into(),
+        error: true,
+        items: vec![PaletteItem {
+            label: "Open fix/login as worktree tab".into(),
+            hint: "Enter".into(),
+        }],
+        selected: 0,
+    });
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let block = frame
+        .popup
+        .rects
+        .iter()
+        .find(|r| r.border.is_some_and(|b| b.color == theme::FAILED))
+        .expect("error block");
+    assert_eq!(block.color, theme::VOID);
+    let text = frame
+        .popup
+        .texts
+        .iter()
+        .find(|t| t.text.contains("MENEL does not stash"))
+        .expect("message");
+    assert_eq!(text.color, theme::FAILED);
+    assert!(text.y >= block.rect.y && text.y <= block.rect.y + block.rect.h);
+    let item = hits
+        .iter()
+        .find(|h| h.hit == Hit::PaletteItem(0))
+        .expect("the action");
+    assert!(
+        item.rect.y >= block.rect.y + block.rect.h,
+        "below the block"
+    );
+}
+
+#[test]
+fn a_confirmation_wraps_into_the_card_and_offers_its_two_buttons() {
+    let vm = switcher(SwitcherBody::Notice {
+        text: "claude is working in this folder (api › main). Switching branches changes the files under it.".into(),
+        error: false,
+        items: vec![
+            PaletteItem {
+                label: "Switch anyway".into(),
+                hint: "Enter".into(),
+            },
+            PaletteItem {
+                label: "Cancel".into(),
+                hint: "Esc".into(),
+            },
+        ],
+        selected: 0,
+    });
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let lines = frame
+        .popup
+        .texts
+        .iter()
+        .filter(|t| t.text.contains("claude") || t.text.contains("under it"))
+        .count();
+    assert!(lines >= 2, "the message wraps");
+    assert!(
+        !frame
+            .popup
+            .rects
+            .iter()
+            .any(|r| r.border.is_some_and(|b| b.color == theme::FAILED))
+    );
+    let items: Vec<usize> = hits
+        .iter()
+        .filter_map(|h| match h.hit {
+            Hit::PaletteItem(i) => Some(i),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(items, [0, 1]);
 }

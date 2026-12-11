@@ -12,10 +12,11 @@ use menel_ipc::msg::{AttentionId, AttentionKind, ProjectColor, SessionId};
 use menel_render::{GridSnapshot, OffscreenRenderer, RenderError, icons};
 
 use crate::layout::{self, Node, Preset};
+use crate::palette::Palette;
 use crate::view::vm::{
-    AttentionRow, CPU_HISTORY, Dot, HostStatus, PaletteItem, PaletteView, PaneView, ProjectView,
-    ResourceRow, SessionRow, TabBarView, TabView, UpdateState, UpdateView, ViewConfig, ViewModel,
-    monogram, session_label,
+    AttentionRow, CPU_HISTORY, Dot, GitChip, HostStatus, PaletteItem, PaletteView, PaneView,
+    ProjectView, ResourceRow, SessionRow, TabBarView, TabView, UpdateState, UpdateView, ViewConfig,
+    ViewModel, monogram, session_label,
 };
 use crate::view::{self, pane_rects};
 
@@ -36,6 +37,8 @@ enum Screen {
 enum SceneKind {
     Grid,
     FocusPalette,
+    Switcher,
+    SwitcherError,
     Empty,
     Catalogue,
     Update,
@@ -59,6 +62,8 @@ fn render_all(dir: &Path) -> Result<(), String> {
     for (name, scale, kind) in [
         ("window-grid.png", 1.0, SceneKind::Grid),
         ("window-focus-palette.png", 1.0, SceneKind::FocusPalette),
+        ("window-switcher.png", 1.0, SceneKind::Switcher),
+        ("window-switcher-error.png", 1.0, SceneKind::SwitcherError),
         ("window-empty.png", 1.0, SceneKind::Empty),
         ("catalogue.png", 1.0, SceneKind::Catalogue),
         ("window-grid@1.5.png", 1.5, SceneKind::Grid),
@@ -84,6 +89,8 @@ fn render_all(dir: &Path) -> Result<(), String> {
         let vm = match kind {
             SceneKind::Grid => Some(grid_scene(&cfg, w, h, &theme)),
             SceneKind::FocusPalette => Some(focus_palette_scene(&cfg, w, h, &theme)),
+            SceneKind::Switcher => Some(switcher_scene(&cfg, w, h, &theme, false)),
+            SceneKind::SwitcherError => Some(switcher_scene(&cfg, w, h, &theme, true)),
             SceneKind::Empty => Some(empty_scene()),
             SceneKind::Update => Some(update_scene(&cfg, w, h, &theme)),
             SceneKind::Catalogue => None,
@@ -393,6 +400,11 @@ fn projects(rows: &[SessionRow]) -> Vec<ProjectView> {
                 tabs: tabs.len(),
                 summary,
                 active: tabs.iter().any(|s| s.focused),
+                branch: tabs
+                    .first()
+                    .filter(|_| !name.is_empty())
+                    .and_then(|s| gallery_git(s.id.0)),
+                branch_session: tabs.first().map(|s| s.id),
             }
         })
         .collect()
@@ -430,9 +442,27 @@ fn gallery_program_title(id: u64) -> Option<String> {
 /// Folders for the sample sessions; the others show the kind label.
 fn gallery_folder(id: u64) -> Option<String> {
     match id {
-        1 => Some("~/kaelence/menel".into()),
-        2 => Some("~/src/shop-api".into()),
+        1 => Some("~/menel".into()),
+        2 => Some("~/api".into()),
         3 => Some(r"…\shop\web\dist".into()),
+        10 => Some("~/menel/docs".into()),
+        _ => None,
+    }
+}
+
+/// Git state of the sample sessions: a dirty branch ahead of its upstream, a clean feature
+/// branch, a detached HEAD, and one folder outside any repository (no chip).
+fn gallery_git(id: u64) -> Option<GitChip> {
+    let chip = |label: &str, changed, ahead| GitChip {
+        label: label.into(),
+        changed,
+        ahead,
+        behind: 0,
+    };
+    match id {
+        1 => Some(chip("develop", 3, 1)),
+        2 => Some(chip("feature/api", 0, 0)),
+        10 => Some(chip("a1b2c3d", 0, 0)),
         _ => None,
     }
 }
@@ -458,6 +488,7 @@ fn pane(row: &SessionRow, grid: Arc<GridSnapshot>, focused: bool) -> PaneView {
         note: String::new(),
         focused,
         flash: false,
+        git: gallery_git(row.id.0),
     }
 }
 
@@ -567,7 +598,99 @@ fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme)
                 item("New WSL session", "Ctrl+Shift+W"),
             ],
             selected: Some(0),
+            switcher: None,
         }),
+        ..base_vm()
+    }
+}
+
+/// The branch switcher of the first session, built by the switcher's own logic: the list of a
+/// repository with a worktree and a remote branch, or, with `refused`, the refusal of a switch
+/// over uncommitted changes.
+fn switcher_scene(
+    cfg: &ViewConfig,
+    width: f32,
+    height: f32,
+    theme: &Theme,
+    refused: bool,
+) -> ViewModel {
+    use crate::input::{Key, Mods};
+    use crate::switcher::{Branches, Seed};
+    use menel_ipc::msg::{GitBranch, GitError, GitErrorKind, GitWorktree, SessionKind};
+
+    let mut sessions = sessions();
+    sessions[0].visible = true;
+    let row = sessions[0].clone();
+    let tree = Node::Leaf(row.id);
+    let size = pane_sizes(cfg, (width, height), &tree, false)[0];
+    let branch = |name: &str, current, worktree: Option<&str>| GitBranch {
+        name: name.into(),
+        current,
+        worktree: worktree.map(str::to_owned),
+    };
+    let worktree = |path: &str, branch: &str, main| GitWorktree {
+        path: path.into(),
+        branch: Some(branch.into()),
+        head: "a1b2c3d".into(),
+        main,
+    };
+    let seed = Seed {
+        session: row.id,
+        root: "/home/dev/src/web-shop".into(),
+        chip: GitChip {
+            label: "develop".into(),
+            changed: 3,
+            ahead: 1,
+            behind: 0,
+        },
+        kind: SessionKind::Native,
+        home: Some("/home/dev".into()),
+    };
+    let mut palette = Palette::switcher(seed);
+    palette.set_branches(
+        row.id,
+        Branches {
+            local: vec![
+                branch("develop", true, Some("/home/dev/src/web-shop")),
+                branch(
+                    "feature/api",
+                    false,
+                    Some("/home/dev/src/web-shop.worktrees/feature-api"),
+                ),
+                branch("fix/login", false, None),
+            ],
+            remote: vec!["origin/develop".into(), "origin/release".into()],
+            worktrees: vec![
+                worktree("/home/dev/src/web-shop", "develop", true),
+                worktree(
+                    "/home/dev/src/web-shop.worktrees/feature-api",
+                    "feature/api",
+                    false,
+                ),
+            ],
+        },
+    );
+    if refused {
+        let none = Mods::default();
+        palette.key(&Key::Down, none);
+        palette.key(&Key::Enter, none);
+        palette.git_done(
+            row.id,
+            &Err(GitError {
+                kind: GitErrorKind::Uncommitted { changed: 3 },
+                message: String::new(),
+            }),
+        );
+    }
+    ViewModel {
+        overhead: Some(resource("MENEL", 0.6, 71)),
+        title: "web-shop".into(),
+        layout: Some(tree),
+        projects: projects(&sessions),
+        sessions,
+        panes: vec![pane(&row, pane_grid(Screen::CargoTest, size, theme), true)],
+        show_right_panel: false,
+        palette: Some(palette.view()),
         ..base_vm()
     }
 }

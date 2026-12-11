@@ -132,6 +132,7 @@ mod tests {
                 &HostMsg::Hello {
                     version: PROTOCOL_VERSION,
                     host_pid: 1,
+                    features: Vec::new(),
                 },
             )
             .unwrap();
