@@ -3,7 +3,8 @@
 //! Responsibility: parse and validate the M4 subset of `menel.toml` (ADR-005 section 8), turn the
 //! declared sessions into [`SessionSpec`]s (shell, working directory and WSL path resolution)
 //! and compare them with the sessions a host reports ([`plan`]). No I/O besides reading the file
-//! in [`Workspace::load`]; the CLI drives the host.
+//! in [`Workspace::load`] and the editing layer ([`Document`], ADR-0015), which rewrites the file
+//! keeping the user's comments and formatting; the CLI drives the host.
 //!
 //! Declared sessions keep their plain name and join the project named after the workspace through
 //! `SessionSpec::group` (ADR-0012).
@@ -11,6 +12,10 @@
 //! OS-specific code: NOT allowed (ADR-006); the operating system is passed in as a string
 //! (`std::env::consts::OS`), which keeps every function pure and testable.
 #![forbid(unsafe_code)]
+
+mod edit;
+
+pub use edit::{Document, Draft, DraftSession, Run, Saved, suggest_name};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -170,6 +175,12 @@ pub struct PlanItem {
     pub action: Action,
 }
 
+/// Absolute folder of the file at `path`: what `workspace.root` is joined to.
+fn parent_dir(path: &Path) -> PathBuf {
+    let base = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    base.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
 /// True when `s` matches `[a-z0-9][a-z0-9._-]{0,31}`.
 fn valid_name(s: &str) -> bool {
     let b = s.as_bytes();
@@ -204,9 +215,7 @@ impl Workspace {
             path: path.to_path_buf(),
             msg: e.to_string(),
         })?;
-        let base = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let dir = base.parent().map(Path::to_path_buf).unwrap_or_default();
-        Self::parse(&text, path, &dir)
+        Self::parse(&text, path, &parent_dir(path))
     }
 
     fn parse(
@@ -490,5 +499,7 @@ pub fn of_workspace<'a>(workspace: &str, all: &'a [SessionInfo]) -> Vec<&'a Sess
     v
 }
 
+#[cfg(test)]
+mod edit_tests;
 #[cfg(test)]
 mod tests;

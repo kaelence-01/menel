@@ -14,15 +14,16 @@ use menel_render::{GridSnapshot, OffscreenRenderer, RenderError, icons};
 use crate::layout::{self, Node, Preset};
 use crate::palette::Palette;
 use crate::view::vm::{
-    AttentionRow, CPU_HISTORY, Dot, GitChip, HostStatus, PaletteItem, PaletteView, PaneView,
-    ProjectView, ResourceRow, SessionRow, TabBarView, TabView, UpdateState, UpdateView, ViewConfig,
-    ViewModel, monogram, session_label,
+    AttentionRow, CPU_HISTORY, ChoiceView, Dot, EditorField, EditorView, GitChip, HostStatus,
+    PaletteItem, PaletteView, PaneView, ProjectForm, ProjectView, ResourceRow, SessionForm,
+    SessionItem, SessionRow, StatusKind, StatusLine, TabBarView, TabView, UpdateState, UpdateView,
+    ViewConfig, ViewModel, monogram, session_label,
 };
 use crate::view::{self, pane_rects};
 
 const WIDTH: f32 = 1440.0;
 const HEIGHT: f32 = 900.0;
-const CATALOGUE_HEIGHT: f32 = 1100.0;
+const CATALOGUE_HEIGHT: f32 = 1420.0;
 const FONT_PX: f32 = crate::config::DEFAULT_FONT_SIZE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,8 @@ enum SceneKind {
     Empty,
     Catalogue,
     Update,
+    Workspace,
+    WorkspaceError,
 }
 
 /// Renders every scene into `dir` and returns the exit code.
@@ -68,6 +71,8 @@ fn render_all(dir: &Path) -> Result<(), String> {
         ("catalogue.png", 1.0, SceneKind::Catalogue),
         ("window-grid@1.5.png", 1.5, SceneKind::Grid),
         ("window-update.png", 1.0, SceneKind::Update),
+        ("window-workspace.png", 1.0, SceneKind::Workspace),
+        ("window-workspace-error.png", 1.0, SceneKind::WorkspaceError),
     ] {
         let height = if kind == SceneKind::Catalogue {
             CATALOGUE_HEIGHT
@@ -93,6 +98,8 @@ fn render_all(dir: &Path) -> Result<(), String> {
             SceneKind::SwitcherError => Some(switcher_scene(&cfg, w, h, &theme, true)),
             SceneKind::Empty => Some(empty_scene()),
             SceneKind::Update => Some(update_scene(&cfg, w, h, &theme)),
+            SceneKind::Workspace => Some(workspace_scene(&cfg, w, h, &theme, false)),
+            SceneKind::WorkspaceError => Some(workspace_scene(&cfg, w, h, &theme, true)),
             SceneKind::Catalogue => None,
         };
         let mut measure = |t: &str, s, role, wt, tr| r.measure(t, s, role, wt, tr);
@@ -276,6 +283,7 @@ fn base_vm() -> ViewModel {
         drop_preview: None,
         tab_insert: None,
         picker: None,
+        editor: None,
     }
 }
 
@@ -405,6 +413,7 @@ fn projects(rows: &[SessionRow]) -> Vec<ProjectView> {
                     .filter(|_| !name.is_empty())
                     .and_then(|s| gallery_git(s.id.0)),
                 branch_session: tabs.first().map(|s| s.id),
+                declared: name == "acl-financiero",
             }
         })
         .collect()
@@ -564,6 +573,89 @@ fn update_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> Vie
             },
             dialog: true,
         },
+        ..grid_scene(cfg, width, height, theme)
+    }
+}
+
+fn choice(label: &str) -> ChoiceView {
+    ChoiceView {
+        label: label.into(),
+        other: None,
+        error: false,
+    }
+}
+
+/// The workspace editor over the grid. `error`: the selected session took the name of another,
+/// as the editor's check reports it.
+fn workspace_scene(
+    cfg: &ViewConfig,
+    width: f32,
+    height: f32,
+    theme: &Theme,
+    error: bool,
+) -> ViewModel {
+    let item = |name: &str, running: bool| SessionItem {
+        name: name.into(),
+        running,
+        error: false,
+    };
+    let mut sessions = vec![item("agent", true), item("api", true), item("pwsh", false)];
+    let mut detail = SessionForm {
+        name: "api".into(),
+        name_error: false,
+        shell: choice("Default"),
+        folder: "services/api".into(),
+        runs: "Command".into(),
+        agent: None,
+        command: Some("cargo watch -x test".into()),
+        command_error: false,
+        env: vec![("RUST_LOG".into(), "info".into())],
+        can_move_up: true,
+        can_move_down: true,
+    };
+    let (focus, caret, status, note) = if error {
+        detail.name = "agent".into();
+        detail.name_error = true;
+        sessions[0].error = true;
+        sessions[1].error = true;
+        sessions[1].name = "agent".into();
+        let status = StatusLine {
+            text: "duplicate session name `agent`".into(),
+            kind: StatusKind::Error,
+        };
+        (EditorField::SessionName, 5, status, String::new())
+    } else {
+        let status = StatusLine {
+            text: "Not saved".into(),
+            kind: StatusKind::Unsaved,
+        };
+        let note = "1 running session keeps its old settings until restarted.".into();
+        (EditorField::SessionCommand, 19, status, note)
+    };
+    ViewModel {
+        editor: Some(EditorView {
+            loading: None,
+            name: "acl-financiero".into(),
+            path: "C:\\work\\acl-financiero\\menel.toml".into(),
+            kept: "Kept, not editable here: worktree, budget".into(),
+            focus,
+            caret,
+            project: ProjectForm {
+                name: "acl-financiero".into(),
+                name_error: false,
+                colour: Some(ProjectColor::Violet),
+                root: String::new(),
+                shell: choice("wsl:Ubuntu"),
+            },
+            sessions,
+            selected: Some(1),
+            detail: Some(detail),
+            status,
+            note,
+            conflict: false,
+            confirm_discard: false,
+            saving: false,
+        }),
         ..grid_scene(cfg, width, height, theme)
     }
 }
@@ -817,6 +909,24 @@ mod tests {
             assert_eq!(f32::from(g.cols), (r.w / c.cell.0).floor());
             assert_eq!(f32::from(g.rows), (r.h / c.cell.1).floor());
         }
+    }
+
+    #[test]
+    fn workspace_scenes_show_the_editor_and_its_error() {
+        let ok = workspace_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel(), false);
+        let e = ok.editor.expect("the sheet is open");
+        assert_eq!(e.name, "acl-financiero");
+        assert_eq!(e.project.colour, Some(ProjectColor::Violet));
+        assert_eq!(e.project.shell.label, "wsl:Ubuntu");
+        let names: Vec<_> = e.sessions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["agent", "api", "pwsh"]);
+        assert!(e.sessions[0].running && !e.sessions[2].running);
+        assert!(e.kept.starts_with("Kept, not editable here"));
+        assert!(!ok.panes.is_empty(), "the terminals stay under the sheet");
+        let bad = workspace_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel(), true);
+        let e = bad.editor.expect("the sheet is open");
+        assert_eq!(e.status.kind, StatusKind::Error);
+        assert!(e.detail.is_some_and(|d| d.name_error));
     }
 
     #[test]

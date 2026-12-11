@@ -96,6 +96,25 @@ becomes `/home/x`).
 | `menel-cli down [dir] [--forget]` | Kills the workspace's sessions; `--forget` also removes them from the host |
 | `menel-cli git <id> [--json]` | Shows the Git state (branch, upstream, ahead/behind, changes) of a session's folder |
 
+### Edit a workspace from the window
+
+**Edit workspace…** in the palette (`Ctrl+Shift+P`), or the `⋯` on a project's header in the
+sidebar, opens a form over the panes with the project (name, colour, root, default shell) and
+its sessions (name, shell, folder, shell/agent/command, environment). **New workspace in
+folder…** opens the folder's `menel.toml`, or starts a new one there. The form checks the file as
+you type and shows the first error at the bottom.
+
+- `Ctrl+S` saves. Comments, order and the M5 keys of the file are kept. If the file changed on
+  disk meanwhile, choose **Reload** or **Overwrite**.
+- `Ctrl+Enter` (**Save and start**) saves and starts the declared sessions that are not running,
+  like `--workspace`. Running sessions keep their old settings until you restart them; the form
+  says how many.
+- `Esc` closes, asking first when there are unsaved changes. The terminals keep running under
+  the form, but get no keys or clicks while it is open.
+
+MENEL remembers the files it opened (`--workspace` included) in `ui-state.toml`, up to 20, and
+forgets those that are gone.
+
 ## Keys
 
 | Keys | Action |
@@ -229,6 +248,8 @@ Besides the shortcuts above it has:
   there. Windows paths work in WSL sessions too (`C:\src` becomes `/mnt/c/src`). `~` is your
   home on either side, and a relative path is taken from your home.
 - **Reload config**: reads the config file again (font, size, default shell, profiles).
+- **Edit workspace…** and **New workspace in folder…**: see
+  [Edit a workspace from the window](#edit-a-workspace-from-the-window).
 
 ## Config file
 

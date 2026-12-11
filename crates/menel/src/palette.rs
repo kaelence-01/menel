@@ -2,6 +2,8 @@
 //! memorised shortcut. Pure state and key handling; `view::palette` draws it and the app runs the
 //! chosen [`Action`].
 
+use std::path::PathBuf;
+
 use crate::config::Profile;
 use crate::input::{Key, Mods};
 use crate::keys::{self, Shortcut};
@@ -49,6 +51,14 @@ pub enum Action {
     OpenWorktreeTab { session: SessionId, path: String },
     /// Show `text` in the banner.
     Notify(String),
+    /// Open the workspace editor on the focused tab's `menel.toml`, or pick one from the known
+    /// workspaces.
+    EditWorkspace,
+    /// Open the editor on this known `menel.toml`.
+    OpenWorkspaceFile { path: PathBuf },
+    /// Open the editor on `<dir>/menel.toml`, or on a new one when the folder has none. `dir` is
+    /// as typed (`~` allowed).
+    OpenWorkspaceDir { dir: String },
 }
 
 /// Result of a key press or click while the palette is open.
@@ -82,6 +92,15 @@ pub enum EntryKind {
     AskFolder {
         shell: String,
     },
+    /// Switch to a folder prompt; Enter then runs `Action::OpenWorkspaceDir`.
+    AskWorkspaceFolder,
+}
+
+/// A known workspace in the list of "Edit workspace…".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownItem {
+    pub name: String,
+    pub path: PathBuf,
 }
 
 fn entry(label: &str, hint: &str, what: EntryKind) -> Entry {
@@ -175,6 +194,16 @@ pub fn entries(
             shell: default_shell.to_owned(),
         },
     ));
+    list.push(entry(
+        "Edit workspace…",
+        "",
+        EntryKind::Run(Action::EditWorkspace),
+    ));
+    list.push(entry(
+        "New workspace in folder…",
+        "",
+        EntryKind::AskWorkspaceFolder,
+    ));
     list.extend([
         shortcut_entry("Next session", "Ctrl+Tab", Shortcut::NextSession),
         shortcut_entry("Previous session", "Ctrl+Shift+Tab", Shortcut::PrevSession),
@@ -209,12 +238,25 @@ pub fn entries(
     list
 }
 
+/// What a folder prompt is for.
+#[derive(Debug, Clone)]
+enum FolderFor {
+    Session { shell: String },
+    Workspace,
+}
+
 #[derive(Debug, Clone)]
 enum Mode {
     Commands,
-    Folder { shell: String },
+    Folder(FolderFor),
+    /// The known workspaces, `None` until the app has read them. A last row opens a folder
+    /// prompt for a workspace that is not listed.
+    Workspaces(Option<Vec<KnownItem>>),
     Rename,
-    ConfirmPaste { text: String, lines: usize },
+    ConfirmPaste {
+        text: String,
+        lines: usize,
+    },
     Switcher(Box<Switcher>),
 }
 
@@ -259,6 +301,30 @@ impl Palette {
             query: String::new(),
             selected: 0,
             mode: Mode::Switcher(Box::new(Switcher::new(seed))),
+        }
+    }
+
+    /// The palette opened on the list of known workspaces, loading until
+    /// [`Palette::set_workspaces`].
+    pub fn workspaces() -> Self {
+        Self {
+            entries: Vec::new(),
+            query: String::new(),
+            selected: 0,
+            mode: Mode::Workspaces(None),
+        }
+    }
+
+    /// True while the palette shows the list of workspaces and waits for it.
+    pub fn waits_for_workspaces(&self) -> bool {
+        matches!(self.mode, Mode::Workspaces(None))
+    }
+
+    /// Gives the waiting list of workspaces its items.
+    pub fn set_workspaces(&mut self, items: Vec<KnownItem>) {
+        if let Mode::Workspaces(slot @ None) = &mut self.mode {
+            *slot = Some(items);
+            self.selected = 0;
         }
     }
 
@@ -318,13 +384,15 @@ impl Palette {
         }
         match key {
             Key::Escape => match self.mode {
-                Mode::Folder { .. } => {
+                Mode::Folder(_) => {
                     self.back_to_commands();
                     Outcome::Stay
                 }
-                Mode::Commands | Mode::Rename | Mode::ConfirmPaste { .. } | Mode::Switcher(_) => {
-                    Outcome::Close
-                }
+                Mode::Commands
+                | Mode::Rename
+                | Mode::ConfirmPaste { .. }
+                | Mode::Switcher(_)
+                | Mode::Workspaces(_) => Outcome::Close,
             },
             Key::Enter => match &self.mode {
                 Mode::Commands => self.choose(self.selected_index()),
@@ -339,22 +407,30 @@ impl Palette {
                 }
                 Mode::ConfirmPaste { .. } => self.choose_paste(self.selected),
                 Mode::Switcher(_) => Outcome::Stay,
-                Mode::Folder { shell } => {
-                    let cwd = self.query.trim();
-                    if cwd.is_empty() {
+                Mode::Workspaces(_) => self.choose_workspace(self.selected),
+                Mode::Folder(purpose) => {
+                    let dir = self.query.trim();
+                    if dir.is_empty() {
                         return Outcome::Stay;
                     }
-                    Outcome::Run(Action::NewSession {
-                        shell: shell.clone(),
-                        cwd: Some(cwd.to_owned()),
-                        name: None,
-                        group: None,
+                    Outcome::Run(match purpose {
+                        FolderFor::Session { shell } => Action::NewSession {
+                            shell: shell.clone(),
+                            cwd: Some(dir.to_owned()),
+                            name: None,
+                            group: None,
+                        },
+                        FolderFor::Workspace => Action::OpenWorkspaceDir {
+                            dir: dir.to_owned(),
+                        },
                     })
                 }
             },
             Key::Up => self.step(false),
             Key::Down => self.step(true),
-            Key::Backspace | Key::Char(_) if matches!(self.mode, Mode::ConfirmPaste { .. }) => {
+            Key::Backspace | Key::Char(_)
+                if matches!(self.mode, Mode::ConfirmPaste { .. } | Mode::Workspaces(_)) =>
+            {
                 Outcome::Stay
             }
             Key::Backspace => {
@@ -374,7 +450,7 @@ impl Palette {
     /// Appends committed text (IME, paste) to the query.
     pub fn insert_text(&mut self, text: &str) {
         match &mut self.mode {
-            Mode::ConfirmPaste { .. } => return,
+            Mode::ConfirmPaste { .. } | Mode::Workspaces(_) => return,
             Mode::Switcher(sw) => return sw.insert_text(text),
             _ => {}
         }
@@ -388,7 +464,8 @@ impl Palette {
             Mode::Commands => self.choose(Some(index)),
             Mode::ConfirmPaste { .. } => self.choose_paste(index),
             Mode::Switcher(sw) => sw.click(index),
-            Mode::Folder { .. } | Mode::Rename => Outcome::Stay,
+            Mode::Workspaces(_) => self.choose_workspace(index),
+            Mode::Folder(_) | Mode::Rename => Outcome::Stay,
         }
     }
 
@@ -450,16 +527,52 @@ impl Palette {
                 selected: Some(self.selected.min(1)),
                 switcher: None,
             },
-            Mode::Folder { .. } => PaletteView {
+            Mode::Folder(purpose) => PaletteView {
                 prompt: "Folder".to_owned(),
                 query: self.query.clone(),
-                placeholder:
-                    "Type a folder (C:\\src or ~/src) · Enter opens a session there · Esc goes back"
-                        .to_owned(),
+                placeholder: match purpose {
+                    FolderFor::Session { .. } => {
+                        "Type a folder (C:\\src or ~/src) · Enter opens a session there · Esc goes back"
+                    }
+                    FolderFor::Workspace => {
+                        "Type a folder (C:\\src or ~/src) · Enter opens its menel.toml or starts one · Esc goes back"
+                    }
+                }
+                .to_owned(),
                 items: Vec::new(),
                 selected: None,
                 switcher: None,
             },
+            Mode::Workspaces(known) => {
+                let items: Vec<PaletteItem> = match known {
+                    None => vec![PaletteItem {
+                        label: "Loading…".to_owned(),
+                        hint: String::new(),
+                    }],
+                    Some(known) => known
+                        .iter()
+                        .map(|k| PaletteItem {
+                            label: k.name.clone(),
+                            hint: k.path.display().to_string(),
+                        })
+                        .chain(std::iter::once(PaletteItem {
+                            label: "Open workspace in folder…".to_owned(),
+                            hint: String::new(),
+                        }))
+                        .collect(),
+                };
+                let selected = known
+                    .is_some()
+                    .then(|| self.selected.min(items.len().saturating_sub(1)));
+                PaletteView {
+                    prompt: "Workspaces".to_owned(),
+                    query: String::new(),
+                    placeholder: "Enter opens the menel.toml · Esc closes".to_owned(),
+                    items,
+                    selected,
+                    switcher: None,
+                }
+            }
         }
     }
 
@@ -492,6 +605,16 @@ impl Palette {
             self.selected = 1 - self.selected.min(1);
             return Outcome::Stay;
         }
+        if let Mode::Workspaces(Some(known)) = &self.mode {
+            let len = known.len() + 1;
+            let current = self.selected.min(len - 1);
+            self.selected = if down {
+                (current + 1) % len
+            } else {
+                (current + len - 1) % len
+            };
+            return Outcome::Stay;
+        }
         if let (Mode::Commands, Some(current)) = (&self.mode, self.selected_index()) {
             let len = self.matching().len();
             self.selected = if down {
@@ -513,6 +636,22 @@ impl Palette {
         }
     }
 
+    /// Row `index` of the workspace list: a known workspace opens, the last row asks for a folder.
+    fn choose_workspace(&mut self, index: usize) -> Outcome {
+        let Mode::Workspaces(Some(known)) = &self.mode else {
+            return Outcome::Stay;
+        };
+        if let Some(item) = known.get(index) {
+            return Outcome::Run(Action::OpenWorkspaceFile {
+                path: item.path.clone(),
+            });
+        }
+        self.mode = Mode::Folder(FolderFor::Workspace);
+        self.query.clear();
+        self.selected = 0;
+        Outcome::Stay
+    }
+
     /// Chooses the item at `position` of the current matches.
     fn choose(&mut self, position: Option<usize>) -> Outcome {
         let Some(index) = position.and_then(|p| self.matching().get(p).copied()) else {
@@ -521,7 +660,13 @@ impl Palette {
         match self.entries[index].what.clone() {
             EntryKind::Run(action) => Outcome::Run(action),
             EntryKind::AskFolder { shell } => {
-                self.mode = Mode::Folder { shell };
+                self.mode = Mode::Folder(FolderFor::Session { shell });
+                self.query.clear();
+                self.selected = 0;
+                Outcome::Stay
+            }
+            EntryKind::AskWorkspaceFolder => {
+                self.mode = Mode::Folder(FolderFor::Workspace);
                 self.query.clear();
                 self.selected = 0;
                 Outcome::Stay
@@ -558,8 +703,8 @@ mod tests {
     fn windows_and_linux_lists() {
         let win = entries("wsl", &[], "windows", None, false);
         let lin = entries("bash", &[], "linux", None, false);
-        assert_eq!(win.len(), 23);
-        assert_eq!(lin.len(), 19);
+        assert_eq!(win.len(), 25);
+        assert_eq!(lin.len(), 21);
         assert_eq!(win[0].label, "New session");
         assert_eq!(win[0].hint, "");
         assert_eq!(win[1].label, "New session: WSL");
@@ -776,7 +921,7 @@ mod tests {
     #[test]
     fn filters_by_words_ignoring_case() {
         let mut p = palette();
-        assert_eq!(p.view().items.len(), 23);
+        assert_eq!(p.view().items.len(), 25);
         type_text(&mut p, "ZOOM");
         assert_eq!(labels(&p), ["Zoom in", "Zoom out", "Reset zoom"]);
         type_text(&mut p, " rE");
@@ -797,7 +942,7 @@ mod tests {
         let mut p = palette();
         assert_eq!(p.view().selected, Some(0));
         assert_eq!(p.key(&Key::Up, NONE), Outcome::Stay);
-        assert_eq!(p.view().selected, Some(22));
+        assert_eq!(p.view().selected, Some(24));
         p.key(&Key::Down, NONE);
         assert_eq!(p.view().selected, Some(0));
         p.key(&Key::Down, NONE);
@@ -1050,5 +1195,117 @@ mod tests {
         p.insert_text("zo\r\n\tom\u{1b}");
         assert_eq!(p.view().query, "zoom");
         assert_eq!(p.view().selected, Some(0));
+    }
+    #[test]
+    fn workspace_entries_are_listed() {
+        let list = entries("bash", &[], "linux", None, false);
+        let edit = list.iter().find(|e| e.label == "Edit workspace…").unwrap();
+        assert_eq!(edit.what, EntryKind::Run(Action::EditWorkspace));
+        let new = list
+            .iter()
+            .find(|e| e.label == "New workspace in folder…")
+            .unwrap();
+        assert_eq!(new.what, EntryKind::AskWorkspaceFolder);
+    }
+
+    #[test]
+    fn new_workspace_asks_for_a_folder_and_opens_it() {
+        let mut p = palette();
+        type_text(&mut p, "new workspace");
+        assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
+        let v = p.view();
+        assert_eq!(v.prompt, "Folder");
+        assert!(v.placeholder.contains("menel.toml"));
+        p.insert_text(" ~/src/api ");
+        assert_eq!(
+            p.key(&Key::Enter, NONE),
+            Outcome::Run(Action::OpenWorkspaceDir {
+                dir: "~/src/api".into()
+            })
+        );
+        assert_eq!(p.key(&Key::Escape, NONE), Outcome::Stay);
+        assert_eq!(p.view().prompt, "Commands");
+    }
+
+    fn known() -> Vec<KnownItem> {
+        ["acl", "shop"]
+            .into_iter()
+            .map(|n| KnownItem {
+                name: n.into(),
+                path: PathBuf::from(format!("/w/{n}/menel.toml")),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_workspace_list_loads_then_lists_known_files_and_a_folder_row() {
+        let mut p = Palette::workspaces();
+        assert!(p.waits_for_workspaces());
+        let v = p.view();
+        assert_eq!(v.items[0].label, "Loading…");
+        assert_eq!(v.selected, None);
+        assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
+        p.set_workspaces(known());
+        assert!(!p.waits_for_workspaces());
+        let v = p.view();
+        assert_eq!(v.prompt, "Workspaces");
+        let labels: Vec<_> = v.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["acl", "shop", "Open workspace in folder…"]);
+        assert_eq!(
+            v.items[0].hint,
+            PathBuf::from("/w/acl/menel.toml").display().to_string()
+        );
+        assert_eq!(v.selected, Some(0));
+    }
+
+    #[test]
+    fn choosing_a_known_workspace_opens_its_file() {
+        let mut p = Palette::workspaces();
+        p.set_workspaces(known());
+        p.key(&Key::Down, NONE);
+        assert_eq!(
+            p.key(&Key::Enter, NONE),
+            Outcome::Run(Action::OpenWorkspaceFile {
+                path: PathBuf::from("/w/shop/menel.toml")
+            })
+        );
+        assert_eq!(
+            p.click(0),
+            Outcome::Run(Action::OpenWorkspaceFile {
+                path: PathBuf::from("/w/acl/menel.toml")
+            })
+        );
+    }
+
+    #[test]
+    fn the_last_workspace_row_asks_for_a_folder() {
+        let mut p = Palette::workspaces();
+        p.set_workspaces(known());
+        p.key(&Key::Up, NONE);
+        assert_eq!(p.view().selected, Some(2));
+        assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
+        assert_eq!(p.view().prompt, "Folder");
+        p.insert_text("/w/new");
+        assert_eq!(
+            p.key(&Key::Enter, NONE),
+            Outcome::Run(Action::OpenWorkspaceDir {
+                dir: "/w/new".into()
+            })
+        );
+    }
+
+    #[test]
+    fn an_empty_workspace_list_still_offers_the_folder() {
+        let mut p = Palette::workspaces();
+        p.set_workspaces(Vec::new());
+        assert_eq!(labels(&p), ["Open workspace in folder…"]);
+        assert_eq!(p.key(&Key::Escape, NONE), Outcome::Close);
+        let mut late = palette();
+        late.set_workspaces(known());
+        assert_eq!(
+            late.view().prompt,
+            "Commands",
+            "only a waiting list takes items"
+        );
     }
 }

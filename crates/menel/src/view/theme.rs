@@ -112,6 +112,16 @@ pub mod size {
     /// Narrower than this, the search bar is not drawn.
     pub const SEARCH_MIN_W: f32 = 120.0;
     pub const PALETTE_TOP: f32 = 120.0;
+    /// A text field, select or key/value row of a form.
+    pub const FIELD_H: f32 = 28.0;
+    /// A project colour swatch (and the height of the "Auto" one).
+    pub const SWATCH: f32 = 18.0;
+    /// Height of a line of form text: a label or one line of a hint.
+    pub const FORM_LINE_H: f32 = 16.0;
+    /// The session list of the workspace editor.
+    pub const EDITOR_LIST_W: f32 = 200.0;
+    /// A sheet at least this wide lays the project fields out in one row.
+    pub const EDITOR_WIDE_W: f32 = 700.0;
 }
 
 /// Text roles. Pick one and change only its colour (`Style::color`) when a state needs it.

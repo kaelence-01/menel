@@ -47,14 +47,26 @@ pub fn prepare(
 ) -> Result<Launch, String> {
     let file = Workspace::find(path).map_err(|e| format!("menel.toml: {e}"))?;
     let (ws, warnings) = Workspace::load(&file).map_err(|e| format!("menel.toml: {e}"))?;
+    Ok(launch_of(&ws, warnings, existing, os, env_shell))
+}
+
+/// The launch of an already loaded workspace: what [`prepare`] does after reading the file. The
+/// editor loads the file on a worker thread and calls this on the UI thread.
+pub fn launch_of(
+    ws: &Workspace,
+    warnings: Vec<String>,
+    existing: &[SessionInfo],
+    os: &str,
+    env_shell: Option<&str>,
+) -> Launch {
     let shell = menel_workspace::default_shell_for(os, env_shell);
     let first = ws.sessions(os, &shell).first().map(|d| d.name.clone());
-    Ok(Launch {
+    Launch {
         name: ws.name.clone(),
         first,
-        specs: spawns_for(&ws, existing, os, &shell),
+        specs: spawns_for(ws, existing, os, &shell),
         warnings,
-    })
+    }
 }
 
 #[cfg(test)]

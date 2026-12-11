@@ -136,6 +136,7 @@ fn sample() -> ViewModel {
         drop_preview: None,
         tab_insert: None,
         picker: None,
+        editor: None,
     }
 }
 

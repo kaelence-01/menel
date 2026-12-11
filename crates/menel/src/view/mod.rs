@@ -4,6 +4,7 @@
 //! multiplied by [`vm::ViewConfig::scale`]; the output is in physical pixels.
 
 mod canvas;
+mod editor;
 mod geometry;
 mod palette;
 mod panes;
@@ -176,6 +177,10 @@ pub fn build(
     if let Some(r) = vm.drop_preview {
         c.set_popup(true);
         ui::drop_preview(&mut c, r);
+    }
+    if let Some(e) = &vm.editor {
+        c.set_popup(true);
+        editor::draw(&mut c, e, reg.centre);
     }
     // The palette and the search bar sit on top of terminal grids, which the chrome layer is
     // drawn under.

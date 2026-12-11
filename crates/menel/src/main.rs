@@ -13,6 +13,8 @@
 
 mod app;
 mod config;
+mod editor;
+mod editor_io;
 mod gallery;
 mod input;
 mod keys;

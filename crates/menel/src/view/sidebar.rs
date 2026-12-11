@@ -47,6 +47,7 @@ fn blocks(vm: &ViewModel) -> Vec<Block<'_>> {
                 active: rows.iter().any(|s| s.focused),
                 branch: None,
                 branch_session: None,
+                declared: false,
             }),
         };
         out.push(Block {
@@ -292,7 +293,8 @@ fn block(c: &mut Canvas<'_>, b: &Block<'_>, rows: &[SessionRow], r: Rect, m: Met
     }
 }
 
-/// Chevron, monogram, name with its tab count (or the tab marks when collapsed) and the `+`.
+/// Chevron, monogram, name with its tab count (or the tab marks when collapsed), the `⋯` of a
+/// declared project and the `+`.
 fn block_header(c: &mut Canvas<'_>, b: &Block<'_>, band: Rect) {
     let p = &b.project;
     let grouped = !p.name.is_empty();
@@ -302,7 +304,9 @@ fn block_header(c: &mut Canvas<'_>, b: &Block<'_>, band: Rect) {
     let right = band.x + band.w - c.px(space::S);
 
     let plus = grouped.then(|| ui::icon_button(c, right, cy, "+"));
-    let edge = plus.map_or(right, |r| r.x - gap);
+    let more = (grouped && p.declared)
+        .then(|| ui::icon_button(c, plus.map_or(right, |r| r.x - gap), cy, "⋯"));
+    let edge = more.or(plus).map_or(right, |r| r.x - gap);
 
     let chevron = if p.collapsed { "▸" } else { "▾" };
     c.text(x, cy, chevron, text::META, None);
@@ -340,13 +344,16 @@ fn block_header(c: &mut Canvas<'_>, b: &Block<'_>, band: Rect) {
         c.text(tx, cy, &tabs_label(b.rows.len()), text::META, None);
     }
 
-    let toggle_right = plus.map_or(band.x + band.w, |r| r.x);
+    let toggle_right = more.or(plus).map_or(band.x + band.w, |r| r.x);
     c.hit(
         rect(band.x, band.y, toggle_right - band.x, band.h),
         Hit::ToggleProject(p.name.clone()),
     );
     if let Some(r) = plus {
         c.hit(r, Hit::NewTabIn(p.name.clone()));
+    }
+    if let Some(r) = more {
+        c.hit(r, Hit::EditWorkspace(p.name.clone()));
     }
 }
 
@@ -555,6 +562,7 @@ mod tests {
             active: false,
             branch: None,
             branch_session: None,
+            declared: false,
         }
     }
 
@@ -587,6 +595,7 @@ mod tests {
             drop_preview: None,
             tab_insert: None,
             picker: None,
+            editor: None,
         }
     }
 
@@ -837,6 +846,21 @@ mod tests {
         assert!(d.hits.contains(&Hit::ToggleProject("api".into())));
         assert!(d.texts.iter().any(|t| t == "2 working"));
         assert!(d.texts.iter().any(|t| t == "3 tabs"));
+    }
+
+    #[test]
+    fn only_a_declared_project_has_the_edit_button() {
+        let d = drawn(&blocks_model(false));
+        assert!(!d.hits.contains(&Hit::EditWorkspace("api".into())));
+        let mut vm = blocks_model(false);
+        vm.projects[0].declared = true;
+        // The ungrouped block never gets it, even marked.
+        vm.projects[1].declared = true;
+        let d = drawn(&vm);
+        assert!(d.hits.contains(&Hit::EditWorkspace("api".into())));
+        assert!(d.hits.contains(&Hit::NewTabIn("api".into())));
+        assert!(!d.hits.contains(&Hit::EditWorkspace(String::new())));
+        assert!(d.texts.iter().any(|t| t == "⋯"));
     }
 
     #[test]
