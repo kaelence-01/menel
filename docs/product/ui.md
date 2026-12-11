@@ -23,7 +23,7 @@ de diseño*.
 | --- | --- | --- |
 | Tokens | `crates/menel/src/view/theme.rs` | colours, `space`, `radius`, `size`, `text` roles, `status_color`, `status_icon` |
 | Primitives | `crates/menel/src/view/canvas.rs` | `fill`, `fill_bordered`, `ring`, `icon`, `text`, `text_right`, `text_centred`, `set_popup`, hit regions |
-| Components | `crates/menel/src/view/ui/` | `card`, `section_heading`, `status_mark`, `status_chip`, `button`, `badge`, `kbd`, `meter`, `sparkline`, `list_row`, `lockup` |
+| Components | `crates/menel/src/view/ui/` | `card`, `section_heading`, `status_mark`, `status_chip`, `button`, `icon_button`, `badge`, `kbd`, `monogram`, `meter`, `sparkline`, `list_row`, `lockup` |
 | Screens | `crates/menel/src/view/*.rs` | sidebar (with the brand band and the version mark), panes, right panel, palette, search, update dialog, command line |
 | Renderer | `crates/menel-render` | bundled fonts (`assets/fonts/`), weights and tracking, borders, vector icons (`icons.rs`) |
 
@@ -35,7 +35,14 @@ de diseño*.
   - DIM for inactive marks;
   - CYAN as the accent;
   - WORKING, WAITING, DONE, FAILED and IDLE for status;
-  - SCRIM behind dialogs.
+  - SCRIM behind dialogs;
+  - the project palette (below).
+- **Project palette** ([ADR-0012](../adr/0012-projects-and-tabs.md)): `PROJECT_PERIWINKLE`,
+  `PROJECT_LILAC`, `PROJECT_VIOLET`, `PROJECT_ORCHID` and `PROJECT_LIME` identify a project by its
+  monogram, the left edge of its sidebar block and the top edge of its pane headers. Each is at
+  least 35° of hue away from CYAN and every status colour and has 4.5:1 contrast on OBSIDIAN (a
+  test in `theme.rs` checks both). A project colour never replaces a status colour or shape, and
+  focus stays CYAN. Fills and guide lines use it at low alpha (`project_tint`).
 - **Spacing** (`space`): 4, 6, 8, 10, 16, 24.
 - **Radius** (`radius`): CONTROL 4, CARD 6.
 - **Text roles** (`text`): BRAND, TITLE, BODY, LABEL, META, SECTION and DATA. Change only the
@@ -61,12 +68,24 @@ get the height.
   workspace name. The name is dropped when the version mark leaves no room for it.
 - The **command line** at the bottom holds *Run a command* on the left, banners in the middle,
   and on the right the host status, MENEL's own usage and the Grid/Focus and Panel buttons.
-- Shortcuts are listed in the palette, not on screen.
-- A **pane header** names its session the way the sidebar does: `group › name` in TITLE. The
-  window title a program sets (Claude Code puts a summary of its conversation there) follows in
-  META and never replaces the name. Then come the folder, the status chip, the agent and the
-  metrics. A narrow pane drops the metrics first, then the agent, the program title and the
-  folder; the name and the chip stay.
+- Shortcuts are listed in the palette, not on screen. `Ctrl+Shift+T` opens **New tab here**: a
+  new shell in the project and folder of the focused tab.
+- The sidebar is headed **Projects** (with `+ New` for an ungrouped session) and holds one
+  **block** per project: a rounded card on a slightly lighter fill, with a NEBULA_2 border when
+  it holds the focused tab and a left edge in the project colour. The block header has a chevron
+  (`▾` open, `▸` collapsed), the monogram tile, the name with `N tabs` in META, and a `+` that
+  opens a new tab in that project. An open block shows a summary line (`2 working`, `1 waiting`,
+  each with its status mark) and its tabs as rows, with sub-agents indented under their parent
+  and a thin guide line in the project colour. A collapsed block shows one status mark per tab
+  (eight at most, then `+N`) and no rows. Sessions without a project form the last block,
+  **Sessions**, without colour, monogram or `+`. `▲ N more` and `▼ N more` count only rows of
+  open blocks.
+- A **pane header** names its session from the fields: `group › name` in TITLE. A tab of a
+  project also has a top edge in the project colour (under the focus ring, which stays CYAN) and
+  a small monogram before the name. The window title a program sets (Claude Code puts a summary
+  of its conversation there) follows in META and never replaces the name. Then come the folder,
+  the status chip, the agent and the metrics. A narrow pane drops the metrics first, then the
+  agent, the program title and the folder; the monogram, the name and the chip stay.
 
 ## The version mark and the update dialog
 

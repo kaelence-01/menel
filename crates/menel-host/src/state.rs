@@ -33,6 +33,21 @@ pub struct StateFile {
     pub sessions: Vec<SessionInfo>,
 }
 
+impl StateFile {
+    /// Protocol v2 named workspace sessions `<workspace>/<session>`; v3 keeps the group apart.
+    fn migrate_names(&mut self) {
+        for s in &mut self.sessions {
+            if s.group.is_none()
+                && let Some((group, name)) = s.name.split_once('/')
+            {
+                s.group = Some(group.to_owned());
+                s.name = name.to_owned();
+                s.declared = true;
+            }
+        }
+    }
+}
+
 fn first_id() -> u64 {
     1
 }
@@ -101,7 +116,10 @@ pub fn load(dir: &Path) -> io::Result<StateFile> {
         Err(e) => return Err(e),
     };
     match serde_json::from_str::<StateFile>(&text) {
-        Ok(s) if s.version == STATE_VERSION => Ok(s),
+        Ok(mut s) if s.version == STATE_VERSION => {
+            s.migrate_names();
+            Ok(s)
+        }
         _ => {
             hlog!("unreadable {}; moved to {STATE_FILE}.corrupt", p.display());
             let _ = fs::rename(&p, dir.join(format!("{STATE_FILE}.corrupt")));
@@ -136,6 +154,10 @@ mod tests {
             pid: None,
             last_seq: 0,
             cwd: cwd.map(Into::into),
+            group: None,
+            parent: None,
+            declared: false,
+            color: None,
         }
     }
 
@@ -158,6 +180,54 @@ mod tests {
         let loaded = load(&dir).unwrap();
         assert_eq!(loaded.sessions.len(), 1);
         assert_eq!(loaded.sessions[0].cwd, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_workspace_names_migrate_to_groups() {
+        let dir = temp_dir("v2");
+        let mut web = info(None);
+        web.name = "web/api".into();
+        let mut scratch = info(None);
+        scratch.id = SessionId(2);
+        scratch.name = "scratch".into();
+        let mut value = serde_json::to_value(StateFile {
+            sessions: vec![web, scratch],
+            ..StateFile::default()
+        })
+        .unwrap();
+        for s in value["sessions"].as_array_mut().unwrap() {
+            let o = s.as_object_mut().unwrap();
+            for k in ["group", "parent", "declared", "color"] {
+                o.remove(k);
+            }
+        }
+        fs::write(path(&dir), value.to_string()).unwrap();
+        let loaded = load(&dir).unwrap();
+        let (a, b) = (&loaded.sessions[0], &loaded.sessions[1]);
+        assert_eq!(a.group.as_deref(), Some("web"));
+        assert_eq!(a.name, "api");
+        assert!(a.declared);
+        assert_eq!(b.group, None);
+        assert_eq!(b.name, "scratch");
+        assert!(!b.declared);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_fields_round_trip() {
+        let dir = temp_dir("grp");
+        let mut s = info(None);
+        s.group = Some("web".into());
+        s.parent = Some(SessionId(9));
+        s.declared = true;
+        s.color = Some(menel_ipc::msg::ProjectColor::Orchid);
+        let state = StateFile {
+            sessions: vec![s],
+            ..StateFile::default()
+        };
+        save(&dir, &state).unwrap();
+        assert_eq!(load(&dir).unwrap(), state);
         let _ = fs::remove_dir_all(&dir);
     }
 

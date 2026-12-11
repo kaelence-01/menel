@@ -5,6 +5,7 @@
 use crate::config::Profile;
 use crate::input::{Key, Mods};
 use crate::keys::{self, Shortcut};
+use crate::state::Here;
 use crate::view::vm::{PaletteItem, PaletteView};
 
 /// What the app must do once an item is chosen.
@@ -12,12 +13,14 @@ use crate::view::vm::{PaletteItem, PaletteView};
 pub enum Action {
     /// The same as pressing the shortcut.
     Shortcut(Shortcut),
-    /// Open a session with `shell` (a `menel.toml` shell value) in `cwd`. `name` is the wanted
-    /// session name (a profile's); `None` lets the app pick `shell-N`.
+    /// Open a session with `shell` (a `menel.toml` shell value) in `cwd`, as a tab of project
+    /// `group` when given. `name` is the wanted session name (a profile's); `None` lets the app
+    /// pick `shell-N`.
     NewSession {
         shell: String,
         cwd: Option<String>,
         name: Option<String>,
+        group: Option<String>,
     },
     /// Read `config.toml` again and apply it.
     ReloadConfig,
@@ -75,26 +78,36 @@ fn shortcut_entry(label: &str, hint: &str, shortcut: Shortcut) -> Entry {
 }
 
 /// The command list for this machine. `default_shell` is the resolved default `shell` value;
-/// `os` is `std::env::consts::OS`. `here` is the focused session's `(shell, cwd, display folder)`
-/// and adds "New session here".
+/// `os` is `std::env::consts::OS`. `here` is the focused session's shell, folder and project and
+/// adds "New tab here".
 pub fn entries(
     default_shell: &str,
     profiles: &[Profile],
     os: &str,
-    here: Option<(String, String, String)>,
+    here: Option<Here>,
 ) -> Vec<Entry> {
-    let mut list = vec![shortcut_entry(
+    let mut list = vec![entry(
         "New session",
-        "Ctrl+Shift+T",
-        Shortcut::NewSession,
-    )];
-    if let Some((shell, cwd, shown)) = here {
-        let action = Action::NewSession {
-            shell,
-            cwd: Some(cwd),
+        "",
+        EntryKind::Run(Action::NewSession {
+            shell: default_shell.to_owned(),
+            cwd: None,
             name: None,
+            group: None,
+        }),
+    )];
+    if let Some(here) = here {
+        let action = Action::NewSession {
+            shell: here.shell,
+            cwd: here.cwd,
+            name: None,
+            group: here.group,
         };
-        list.push(entry("New session here", &shown, EntryKind::Run(action)));
+        list.push(entry(
+            "New tab here",
+            "Ctrl+Shift+T",
+            EntryKind::Run(action),
+        ));
     }
     if os == "windows" {
         for (label, shell) in [
@@ -107,6 +120,7 @@ pub fn entries(
                 shell: shell.to_owned(),
                 cwd: None,
                 name: None,
+                group: None,
             };
             list.push(entry(label, "", EntryKind::Run(action)));
         }
@@ -119,6 +133,7 @@ pub fn entries(
                 .unwrap_or_else(|| default_shell.to_owned()),
             cwd: profile.cwd.clone(),
             name: Some(profile.name.clone()),
+            group: None,
         };
         list.push(entry(
             &format!("Profile: {}", profile.name),
@@ -254,6 +269,7 @@ impl Palette {
                         shell: shell.clone(),
                         cwd: Some(cwd.to_owned()),
                         name: None,
+                        group: None,
                     })
                 }
             },
@@ -451,7 +467,7 @@ mod tests {
         assert_eq!(win.len(), 22);
         assert_eq!(lin.len(), 18);
         assert_eq!(win[0].label, "New session");
-        assert_eq!(win[0].hint, "Ctrl+Shift+T");
+        assert_eq!(win[0].hint, "");
         assert_eq!(win[1].label, "New session: WSL");
         assert_eq!(win[4].label, "New session: Command Prompt");
         assert_eq!(win[5].label, "New session in folder…");
@@ -464,32 +480,36 @@ mod tests {
             EntryKind::Run(Action::NewSession {
                 shell: "powershell".into(),
                 cwd: None,
-                name: None
+                name: None,
+                group: None
             })
         );
     }
 
     #[test]
-    fn new_session_here_follows_the_focused_folder() {
-        let here = (
-            "wsl:Ubuntu".to_owned(),
-            "/home/u/src".to_owned(),
-            "~/src".to_owned(),
-        );
+    fn new_tab_here_follows_the_focused_tab() {
+        let here = Here {
+            shell: "wsl:Ubuntu".to_owned(),
+            cwd: Some("/home/u/src".to_owned()),
+            shown: Some("~/src".to_owned()),
+            group: Some("api".to_owned()),
+        };
         let list = entries("bash", &[], "linux", Some(here));
         assert_eq!(list[0].label, "New session");
-        assert_eq!(list[1].label, "New session here");
-        assert_eq!(list[1].hint, "~/src");
+        assert_eq!(list[1].label, "New tab here");
+        assert_eq!(list[1].hint, "Ctrl+Shift+T");
+        assert_eq!(list[0].hint, "");
         assert_eq!(
             list[1].what,
             EntryKind::Run(Action::NewSession {
                 shell: "wsl:Ubuntu".into(),
                 cwd: Some("/home/u/src".into()),
-                name: None
+                name: None,
+                group: Some("api".into())
             })
         );
         let without = entries("bash", &[], "linux", None);
-        assert!(without.iter().all(|e| e.label != "New session here"));
+        assert!(without.iter().all(|e| e.label != "New tab here"));
         assert_eq!(without.len() + 1, list.len());
     }
 
@@ -515,7 +535,8 @@ mod tests {
             EntryKind::Run(Action::NewSession {
                 shell: "bash".into(),
                 cwd: Some("~/api".into()),
-                name: Some("api".into())
+                name: Some("api".into()),
+                group: None
             })
         );
         assert_eq!(list[2].hint, "");
@@ -524,7 +545,8 @@ mod tests {
             EntryKind::Run(Action::NewSession {
                 shell: "pwsh".into(),
                 cwd: None,
-                name: Some("ops".into())
+                name: Some("ops".into()),
+                group: None
             })
         );
     }
@@ -571,7 +593,12 @@ mod tests {
         let mut p = palette();
         assert_eq!(
             p.key(&Key::Enter, NONE),
-            Outcome::Run(Action::Shortcut(Shortcut::NewSession))
+            Outcome::Run(Action::NewSession {
+                shell: "wsl".into(),
+                cwd: None,
+                name: None,
+                group: None
+            })
         );
         type_text(&mut p, "nothing matches");
         assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
@@ -594,7 +621,8 @@ mod tests {
             Outcome::Run(Action::NewSession {
                 shell: "wsl".into(),
                 cwd: Some("~/src".into()),
-                name: None
+                name: None,
+                group: None
             })
         );
         assert_eq!(p.key(&Key::Escape, NONE), Outcome::Stay);

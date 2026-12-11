@@ -2,7 +2,7 @@
 //! text style the view draws comes from here; components in `super::ui` combine them. Sizes are
 //! logical pixels (the canvas scales them).
 
-use menel_ipc::msg::AttentionKind;
+use menel_ipc::msg::{AttentionKind, ProjectColor};
 use menel_render::{FontRole, FontWeight, Icon, Rgba};
 
 use super::canvas::Style;
@@ -29,8 +29,19 @@ pub const WAITING: Rgba = Rgba::hex(0xE3B55B);
 pub const DONE: Rgba = Rgba::hex(0x6CC28E);
 pub const FAILED: Rgba = Rgba::hex(0xE0767A);
 pub const IDLE: Rgba = Rgba::hex(0x929DAC);
+/// Project palette (ADR-0012 §5): identifies a project's monogram and pane edge. Each entry keeps
+/// 35° of hue from CYAN and the status colours and 4.5:1 contrast on OBSIDIAN; a test checks it.
+pub const PROJECT_PERIWINKLE: Rgba = Rgba::hex(0x8A9CF0);
+pub const PROJECT_LILAC: Rgba = Rgba::hex(0xA99BD6);
+pub const PROJECT_VIOLET: Rgba = Rgba::hex(0xC08AE8);
+pub const PROJECT_ORCHID: Rgba = Rgba::hex(0xE58AC8);
+pub const PROJECT_LIME: Rgba = Rgba::hex(0xA9C46A);
+/// Alpha of a project colour used as a tint: the monogram's fill and the tree guides.
+pub const PROJECT_TINT_ALPHA: u8 = 56;
 /// Behind the palette: VOID at 55 %.
 pub const SCRIM: Rgba = VOID.with_alpha(140);
+/// A sidebar project block: NEBULA at 35 %, a little lighter than the card under it.
+pub const BLOCK_FILL: Rgba = NEBULA.with_alpha(90);
 
 pub mod space {
     pub const XS: f32 = 4.0;
@@ -66,6 +77,8 @@ pub mod size {
     pub const CONTROL_H: f32 = 26.0;
     pub const CHIP_H: f32 = 18.0;
     pub const BADGE: f32 = 16.0;
+    /// The status summary line of an expanded project block.
+    pub const SUMMARY_H: f32 = 20.0;
     pub const BORDER: f32 = 1.0;
     /// The focused pane's outline.
     pub const FOCUS_RING: f32 = 2.0;
@@ -122,6 +135,21 @@ pub fn status_color(dot: Dot) -> Rgba {
     }
 }
 
+pub fn project_color(c: ProjectColor) -> Rgba {
+    match c {
+        ProjectColor::Periwinkle => PROJECT_PERIWINKLE,
+        ProjectColor::Lilac => PROJECT_LILAC,
+        ProjectColor::Violet => PROJECT_VIOLET,
+        ProjectColor::Orchid => PROJECT_ORCHID,
+        ProjectColor::Lime => PROJECT_LIME,
+    }
+}
+
+/// `color` at [`PROJECT_TINT_ALPHA`]: a project colour as a quiet fill or line.
+pub fn project_tint(color: Rgba) -> Rgba {
+    color.with_alpha(PROJECT_TINT_ALPHA)
+}
+
 /// The shape that tells a status apart without its colour (brand rule: it must read in black and
 /// white). The shell dot is drawn smaller by the status mark.
 pub fn status_icon(dot: Dot) -> Icon {
@@ -162,4 +190,63 @@ pub fn format_mem(bytes: u64) -> String {
 /// CPU as `"12.3%"`.
 pub fn format_cpu(pct: f32) -> String {
     format!("{pct:.1}%")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hue(c: Rgba) -> f32 {
+        let (r, g, b) = (f32::from(c.r), f32::from(c.g), f32::from(c.b));
+        let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+        let d = max - min;
+        if d == 0.0 {
+            return 0.0;
+        }
+        let h = if max == r {
+            ((g - b) / d).rem_euclid(6.0)
+        } else if max == g {
+            (b - r) / d + 2.0
+        } else {
+            (r - g) / d + 4.0
+        };
+        h * 60.0
+    }
+
+    fn luminance(c: Rgba) -> f32 {
+        let lin = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn project_palette_keeps_clear_of_reserved_colours() {
+        for pc in ProjectColor::ALL {
+            let c = project_color(pc);
+            for (name, reserved) in [
+                ("CYAN", CYAN),
+                ("WORKING", WORKING),
+                ("WAITING", WAITING),
+                ("DONE", DONE),
+                ("FAILED", FAILED),
+            ] {
+                let diff = (hue(c) - hue(reserved)).abs();
+                let diff = diff.min(360.0 - diff);
+                assert!(diff >= 35.0, "{pc:?} is {diff:.0} deg from {name}");
+            }
+            let ratio = contrast(c, OBSIDIAN);
+            assert!(ratio >= 4.5, "{pc:?} has contrast {ratio:.2} on OBSIDIAN");
+        }
+    }
 }

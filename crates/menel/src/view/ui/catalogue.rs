@@ -4,13 +4,14 @@
 use menel_render::{Icon, Rect, Rgba};
 
 use super::{
-    ButtonKind, badge, button, card, kbd, list_row, lockup, meter, section_heading, sparkline,
-    status_chip, status_mark,
+    ButtonKind, badge, button, card, icon_button, kbd, list_row, lockup, meter, monogram,
+    section_heading, sparkline, status_chip, status_mark,
 };
 use crate::view::canvas::{Canvas, Style, rect};
 use crate::view::theme::{
-    self, CYAN, DIM, DONE, FAILED, IDLE, NEBULA, NEBULA_2, OBSIDIAN, SCRIM, SILVER, STAR, VOID,
-    WAITING, WORKING, radius, size, space, text,
+    self, CYAN, DIM, DONE, FAILED, IDLE, NEBULA, NEBULA_2, OBSIDIAN, PROJECT_LILAC, PROJECT_LIME,
+    PROJECT_ORCHID, PROJECT_PERIWINKLE, PROJECT_VIOLET, SCRIM, SILVER, STAR, VOID, WAITING,
+    WORKING, radius, size, space, text,
 };
 use crate::view::vm::Dot;
 
@@ -31,7 +32,7 @@ const DOTS: [Dot; 8] = [
     Dot::Ended,
 ];
 
-const COLOURS: [(&str, Rgba); 14] = [
+const COLOURS: [(&str, Rgba); 19] = [
     ("VOID", VOID),
     ("OBSIDIAN", OBSIDIAN),
     ("NEBULA", NEBULA),
@@ -46,6 +47,11 @@ const COLOURS: [(&str, Rgba); 14] = [
     ("FAILED", FAILED),
     ("IDLE", IDLE),
     ("SCRIM", SCRIM),
+    ("PERIWINKLE", PROJECT_PERIWINKLE),
+    ("LILAC", PROJECT_LILAC),
+    ("VIOLET", PROJECT_VIOLET),
+    ("ORCHID", PROJECT_ORCHID),
+    ("LIME", PROJECT_LIME),
 ];
 
 fn dot_name(dot: Dot) -> &'static str {
@@ -212,7 +218,7 @@ fn controls(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
 }
 
 fn rows_and_brand(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
-    let (r, body) = framed(c, x, y, w, 4.5, "Rows and brand");
+    let (r, body) = framed(c, x, y, w, 5.5, "Rows and brand");
     let h = c.px(ROW);
     let pad = c.px(space::L);
     for (i, selected) in [true, false].into_iter().enumerate() {
@@ -234,6 +240,17 @@ fn rows_and_brand(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
     let cy = row_cy(c, body, 2);
     lockup(c, body.x, cy);
     let cy = row_cy(c, body, 3);
+    let mut mx = body.x;
+    for (letters, color) in [
+        ("AF", Some(PROJECT_PERIWINKLE)),
+        ("ME", Some(PROJECT_LIME)),
+        ("SE", None),
+    ] {
+        mx += monogram(c, mx, cy, size::SYMBOL, letters, color).w + c.px(space::M);
+    }
+    monogram(c, mx, cy, size::BADGE, "AF", Some(PROJECT_PERIWINKLE));
+    icon_button(c, body.x + body.w, cy, "+");
+    let cy = row_cy(c, body, 4);
     let mut sx = body.x + body.w / 2.0;
     for side in [SYMBOL_SMALL, SYMBOL_LARGE] {
         let s = c.px(side);

@@ -276,6 +276,7 @@ mod tests {
             host: HostStatus::Connected,
             layout: LayoutMode::Focus,
             sessions: Vec::new(),
+            projects: Vec::new(),
             panes: Vec::new(),
             attention: vec![
                 item(10, AttentionKind::WaitingForInput),

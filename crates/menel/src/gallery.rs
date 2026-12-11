@@ -8,12 +8,13 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use menel_core::{AlacrittyEngine, TerminalEngine, Theme};
-use menel_ipc::msg::{AttentionId, AttentionKind, SessionId};
+use menel_ipc::msg::{AttentionId, AttentionKind, ProjectColor, SessionId};
 use menel_render::{GridSnapshot, OffscreenRenderer, RenderError, icons};
 
 use crate::view::vm::{
     AttentionRow, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaletteItem, PaletteView, PaneView,
-    ResourceRow, SessionRow, UpdateState, UpdateView, ViewConfig, ViewModel, session_label,
+    ProjectView, ResourceRow, SessionRow, UpdateState, UpdateView, ViewConfig, ViewModel, monogram,
+    session_label,
 };
 use crate::view::{self, pane_rects};
 
@@ -179,6 +180,8 @@ fn session(id: u64, group: &str, name: &str, kind: &str, dot: Dot, status: &str)
         cpu_history: Vec::new(),
         id: SessionId(id),
         group: group.into(),
+        depth: 0,
+        parent: None,
         name: name.into(),
         kind_label: kind.into(),
         dot,
@@ -247,6 +250,7 @@ fn base_vm() -> ViewModel {
         host: HostStatus::Connected,
         layout: LayoutMode::Grid,
         sessions: Vec::new(),
+        projects: Vec::new(),
         panes: Vec::new(),
         attention: Vec::new(),
         resources: Vec::new(),
@@ -264,48 +268,128 @@ fn base_vm() -> ViewModel {
     }
 }
 
+/// Sample projects and their colours, in sidebar order; `web-shop` is shown collapsed.
+const PROJECTS: [(&str, ProjectColor, bool); 3] = [
+    ("acl-financiero", ProjectColor::Periwinkle, false),
+    ("menel", ProjectColor::Lime, false),
+    ("web-shop", ProjectColor::Orchid, true),
+];
+
+/// Sessions in sidebar order: projects by name, the ungrouped one last, sub-agents under their
+/// parent tab.
 fn sessions() -> Vec<SessionRow> {
+    let child = |mut s: SessionRow, parent: u64| {
+        s.depth = 1;
+        s.parent = Some(SessionId(parent));
+        s
+    };
     let mut s = vec![
         with_usage(
             with_agent(
-                session(1, "web", "api", "native", Dot::Working, "Working"),
+                session(
+                    1,
+                    "acl-financiero",
+                    "main",
+                    "native",
+                    Dot::Working,
+                    "Working",
+                ),
                 "claude",
             ),
             38.5,
             612,
         ),
-        with_usage(
-            with_agent(
-                session(2, "web", "frontend", "wsl:Ubuntu", Dot::Waiting, "Waiting"),
-                "claude",
+        child(
+            with_usage(
+                with_agent(
+                    session(
+                        2,
+                        "acl-financiero",
+                        "sub-api",
+                        "wsl:Ubuntu",
+                        Dot::Waiting,
+                        "Waiting",
+                    ),
+                    "claude",
+                ),
+                4.2,
+                340,
             ),
-            4.2,
-            340,
+            1,
+        ),
+        child(
+            with_usage(
+                session(
+                    3,
+                    "acl-financiero",
+                    "sub-tests",
+                    "native",
+                    Dot::Failed,
+                    "Exited 1",
+                ),
+                0.0,
+                48,
+            ),
+            1,
         ),
         with_usage(
-            session(3, "", "build", "native", Dot::Failed, "Exited 1"),
-            0.0,
-            48,
-        ),
-        with_usage(
-            session(4, "", "notes", "native", Dot::Shell, "Shell"),
+            session(4, "menel", "notes", "native", Dot::Shell, "Shell"),
             0.3,
             22,
         ),
         with_usage(
             with_agent(
-                session(5, "", "deploy", "wsl:Ubuntu", Dot::Idle, "Idle"),
+                session(5, "menel", "deploy", "wsl:Ubuntu", Dot::Idle, "Idle"),
                 "codex",
             ),
             1.1,
             180,
         ),
-        session(6, "", "old-shell", "native", Dot::Ended, "Exited"),
+        session(6, "web-shop", "storefront", "native", Dot::Done, "Done"),
+        session(7, "web-shop", "checkout", "native", Dot::Working, "Working"),
+        session(8, "web-shop", "cart", "native", Dot::Waiting, "Waiting"),
+        session(9, "", "old-shell", "native", Dot::Ended, "Exited"),
     ];
     s[0].focused = true;
     s[1].attention = 2;
     s[2].bell = true;
     s
+}
+
+/// The sidebar blocks of `rows`, like `State` builds them.
+fn projects(rows: &[SessionRow]) -> Vec<ProjectView> {
+    let mut names: Vec<&str> = rows.iter().map(|s| s.group.as_str()).collect();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|name| {
+            let tabs: Vec<&SessionRow> = rows.iter().filter(|s| s.group == name).collect();
+            let sample = PROJECTS.iter().find(|(n, ..)| *n == name);
+            let summary = [
+                Dot::Working,
+                Dot::Waiting,
+                Dot::Failed,
+                Dot::Done,
+                Dot::Idle,
+                Dot::Starting,
+            ]
+            .into_iter()
+            .filter_map(|d| {
+                let n = tabs.iter().filter(|s| s.dot == d).count();
+                (n > 0).then_some((d, n))
+            })
+            .collect();
+            ProjectView {
+                name: name.into(),
+                monogram: monogram(name),
+                color: sample.map(|(_, c, _)| *c),
+                collapsed: sample.is_some_and(|(_, _, collapsed)| *collapsed),
+                tabs: tabs.len(),
+                summary,
+                active: tabs.iter().any(|s| s.focused),
+            }
+        })
+        .collect()
 }
 
 /// Window title of the first sample session, as Claude Code sets one.
@@ -324,7 +408,12 @@ fn gallery_folder(id: u64) -> Option<String> {
 }
 
 fn pane(row: &SessionRow, grid: Arc<GridSnapshot>, focused: bool) -> PaneView {
+    let project = PROJECTS
+        .iter()
+        .find(|(n, ..)| *n == row.group)
+        .map(|(n, c, _)| ((*n).to_owned(), *c));
     PaneView {
+        project,
         session: row.id,
         title: session_label(&row.group, &row.name),
         program_title: gallery_program_title(row.id.0),
@@ -363,6 +452,7 @@ fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewM
     ViewModel {
         overhead: Some(resource("MENEL", 0.6, 71)),
         title: "web-shop".into(),
+        projects: projects(&sessions),
         sessions,
         panes,
         attention: vec![
@@ -370,7 +460,7 @@ fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewM
                 1,
                 2,
                 wait,
-                "frontend",
+                "sub-api",
                 "Waiting for approval to run a command",
                 "42s",
             ),
@@ -378,14 +468,14 @@ fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewM
                 2,
                 3,
                 AttentionKind::Failed,
-                "build",
+                "sub-tests",
                 "Exited with code 1",
                 "3m",
             ),
         ],
         resources: vec![
-            resource("api", 38.5, 612),
-            resource("frontend", 4.2, 340),
+            resource("main", 38.5, 612),
+            resource("sub-api", 4.2, 340),
             resource("deploy", 1.1, 180),
         ],
         total: resource("Total", 44.1, 1202),
@@ -420,6 +510,7 @@ fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme)
         overhead: Some(resource("MENEL", 0.6, 71)),
         title: "web-shop".into(),
         layout: LayoutMode::Focus,
+        projects: projects(&sessions),
         sessions,
         panes: vec![pane(&row, pane_grid(Screen::CargoTest, size, theme), true)],
         show_right_panel: false,
@@ -429,7 +520,8 @@ fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme)
             query: "new".into(),
             placeholder: "Type a command".into(),
             items: vec![
-                item("New session", "Ctrl+Shift+T"),
+                item("New session", ""),
+                item("New tab here", "Ctrl+Shift+T"),
                 item("New session in folder…", ""),
                 item("New WSL session", "Ctrl+Shift+W"),
             ],
@@ -473,9 +565,9 @@ mod tests {
         let vm = grid_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
         assert_eq!(vm.panes.len(), 4);
         assert!(vm.panes.iter().all(|p| p.grid.is_some()));
-        assert_eq!(vm.sessions.len(), 6);
+        assert_eq!(vm.sessions.len(), 9);
         let grouped = vm.sessions.iter().filter(|s| !s.group.is_empty());
-        assert_eq!(grouped.count(), 2);
+        assert_eq!(grouped.count(), 8);
         assert_eq!(vm.sessions.iter().filter(|s| s.visible).count(), 4);
         assert_eq!(vm.attention.len(), 2);
         assert!(vm.show_right_panel && vm.banner.is_none());
@@ -487,19 +579,42 @@ mod tests {
     }
 
     #[test]
+    fn grid_scene_draws_coloured_projects_a_collapsed_one_and_sub_agents() {
+        let vm = grid_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
+        let names: Vec<&str> = vm.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["acl-financiero", "menel", "web-shop", ""]);
+        assert!(vm.projects[..3].iter().all(|p| p.color.is_some()));
+        assert!(vm.projects[3].color.is_none());
+        let collapsed: Vec<&str> = vm
+            .projects
+            .iter()
+            .filter(|p| p.collapsed)
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(collapsed, ["web-shop"]);
+        assert_eq!(vm.projects[2].tabs, 3);
+        assert!(vm.projects[0].active);
+        let mut children = vm.sessions.iter().filter(|s| s.depth == 1);
+        assert_eq!(children.clone().count(), 2);
+        assert!(children.all(|s| s.parent == Some(SessionId(1))));
+        let coloured = vm.panes.iter().filter(|p| p.project.is_some()).count();
+        assert_eq!(coloured, 4);
+    }
+
+    #[test]
     fn scenes_carry_status_agents_history_and_overhead() {
         let vm = grid_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
         let row = |name: &str| vm.sessions.iter().find(|s| s.name == name).unwrap();
-        assert_eq!(row("api").status, "Working");
-        assert_eq!(row("build").status, "Exited 1");
-        assert_eq!(row("api").agent.as_deref(), Some("claude"));
+        assert_eq!(row("main").status, "Working");
+        assert_eq!(row("sub-tests").status, "Exited 1");
+        assert_eq!(row("main").agent.as_deref(), Some("claude"));
         assert_eq!(row("deploy").agent.as_deref(), Some("codex"));
         assert!(row("notes").agent.is_none());
         for s in vm.sessions.iter().filter(|s| s.cpu_pct.is_some()) {
             assert_eq!(s.cpu_history.len(), CPU_HISTORY, "{}", s.name);
             assert_eq!(s.cpu_history.last().copied(), s.cpu_pct);
         }
-        let api = &row("api").cpu_history;
+        let api = &row("main").cpu_history;
         assert!(api.iter().any(|v| (*v - api[0]).abs() > 0.1), "varied");
         for p in &vm.panes {
             let r = vm.sessions.iter().find(|s| s.id == p.session).unwrap();
