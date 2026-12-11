@@ -9,6 +9,8 @@ use std::sync::Arc;
 use menel_ipc::msg::{AttentionId, AttentionKind, ProjectColor, SessionId};
 use menel_render::{GridSnapshot, Rect};
 
+use crate::layout;
+
 /// Connection to `menel-host`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostStatus {
@@ -39,16 +41,6 @@ pub enum Dot {
     Shell,
     /// The session ended (exited, killed or lost).
     Ended,
-}
-
-/// How the centre area shows sessions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LayoutMode {
-    /// One session fills the centre.
-    #[default]
-    Focus,
-    /// Up to four sessions side by side (1: full; 2: two columns; 3–4: 2x2).
-    Grid,
 }
 
 /// One session in the sidebar.
@@ -106,6 +98,32 @@ pub struct ProjectView {
     pub summary: Vec<(Dot, usize)>,
     /// The block holds the focused session.
     pub active: bool,
+}
+
+/// The project's tab bar above the panes (ADR-0013 §5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabBarView {
+    /// Project name; empty for the ungrouped sessions.
+    pub project: String,
+    pub monogram: String,
+    /// `None` for the ungrouped sessions.
+    pub color: Option<ProjectColor>,
+    /// Every tab of the project in sidebar order.
+    pub tabs: Vec<TabView>,
+    pub preset: layout::Preset,
+    pub custom: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabView {
+    pub id: SessionId,
+    pub name: String,
+    pub dot: Dot,
+    /// 0 for a top-level tab; sub-agents are 1 or more (draw `↳`).
+    pub depth: u8,
+    /// Not in the layout: detached, drawn dimmed.
+    pub hidden: bool,
+    pub focused: bool,
 }
 
 /// Two-letter badge of a project: the initials of its first two words (split on `-`, `_`, `.` and
@@ -207,8 +225,10 @@ pub struct ViewModel {
     pub title: String,
     /// Host connection.
     pub host: HostStatus,
-    /// Centre layout.
-    pub layout: LayoutMode,
+    /// Split tree of the shown project; `None` without a session.
+    pub layout: Option<layout::Node>,
+    /// The shown project's tab bar; `None` without a focused session.
+    pub tab_bar: Option<TabBarView>,
     /// Sidebar rows in tree order (see `State::sidebar_order`), also those of collapsed projects.
     pub sessions: Vec<SessionRow>,
     /// Sidebar blocks in the order of `sessions`: projects by name, the ungrouped block last.
@@ -238,6 +258,13 @@ pub struct ViewModel {
     pub search: Option<SearchView>,
     /// The version mark at the top of the sidebar and the update dialog.
     pub update: UpdateView,
+    /// Where a dragged pane or tab would dock, in physical px: drawn over the panes.
+    pub drop_preview: Option<Rect>,
+    /// x, in physical px, of the insertion mark drawn in the tab bar while a tab is dragged along
+    /// it to reorder.
+    pub tab_insert: Option<f32>,
+    /// The pane over which the split direction picker is open.
+    pub picker: Option<SessionId>,
 }
 
 /// The version mark next to the wordmark and the update dialog (ADR-0010). The app fills it in.
@@ -319,8 +346,14 @@ pub enum Hit {
     ToggleProject(String),
     /// New tab in this group (the `+` of its block); empty for the ungrouped block.
     NewTabIn(String),
-    /// Switch between focus and grid layouts.
-    ToggleLayout,
+    /// Focus this tab of the project tab bar.
+    Tab(SessionId),
+    /// Close this tab of the project tab bar.
+    CloseTab(SessionId),
+    /// Apply this preset to the shown project.
+    Preset(layout::Preset),
+    /// An arrow of the split picker: open the new tab on this side of the focused pane.
+    SplitTo(layout::Side),
     /// Show or hide the right panel.
     ToggleRightPanel,
     /// Open the item: focus its session and acknowledge it.

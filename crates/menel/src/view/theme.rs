@@ -40,6 +40,8 @@ pub const PROJECT_LIME: Rgba = Rgba::hex(0xA9C46A);
 pub const PROJECT_TINT_ALPHA: u8 = 56;
 /// Behind the palette: VOID at 55 %.
 pub const SCRIM: Rgba = VOID.with_alpha(140);
+/// The drop preview's fill: CYAN at about 19 %, so the pane under it still reads.
+pub const DROP_FILL: Rgba = CYAN.with_alpha(48);
 /// A sidebar project block: NEBULA at 35 %, a little lighter than the card under it.
 pub const BLOCK_FILL: Rgba = NEBULA.with_alpha(90);
 
@@ -69,6 +71,12 @@ pub mod size {
     pub const RIGHT_W: f32 = 300.0;
     /// Between cards, and between cards and the window edge.
     pub const GAP: f32 = 8.0;
+    /// The project tab bar above the panes.
+    pub const TAB_BAR_H: f32 = 30.0;
+    /// A tab's widest label box; longer names are ellipsized.
+    pub const TAB_MAX_W: f32 = 180.0;
+    /// A button of the segmented control, such as the layout preset switcher.
+    pub const SEGMENT_H: f32 = 22.0;
     pub const PANE_HEADER_H: f32 = 30.0;
     /// Between a pane's frame and its terminal cells.
     pub const PANE_INSET: f32 = 6.0;
@@ -97,6 +105,8 @@ pub mod size {
     /// The command button at the left of the command line.
     pub const COMMAND_W: f32 = 260.0;
     pub const SEARCH_W: f32 = 340.0;
+    /// An arrow button of the split direction picker.
+    pub const PICKER_BTN: f32 = 28.0;
     /// Narrower than this, the search bar is not drawn.
     pub const SEARCH_MIN_W: f32 = 120.0;
     pub const PALETTE_TOP: f32 = 120.0;

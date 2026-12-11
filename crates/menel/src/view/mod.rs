@@ -10,6 +10,7 @@ mod panes;
 mod right;
 mod search;
 mod sidebar;
+mod tabbar;
 pub mod theme;
 mod ui;
 mod update;
@@ -20,6 +21,7 @@ mod lint;
 #[cfg(test)]
 mod tests;
 
+use crate::layout::{DropZone, Node};
 use menel_render::{FontRole, FontWeight, Frame, Rect};
 
 use canvas::{Canvas, rect};
@@ -28,26 +30,67 @@ use theme::{
     size, space, text,
 };
 use ui::ButtonKind;
-use vm::{
-    Dot, Hit, HitRegion, HostStatus, LayoutMode, UpdateState, UpdateView, ViewConfig, ViewModel,
-};
+use vm::{Dot, Hit, HitRegion, HostStatus, UpdateState, UpdateView, ViewConfig, ViewModel};
 
 const COMMAND_HINT: &str = "Ctrl+Shift+P";
 
-/// Terminal content rects (inside each pane's header and padding) for `count` panes, in the order
-/// panes are drawn. Focus: at most 1. Grid: at most 4. Each rect is a whole number of cells.
+/// Terminal content rects (inside each pane's header and padding) for the leaves of `tree`, in
+/// `layout::leaves` order. Each rect is a whole number of cells.
 pub fn pane_rects(
     width: f32,
     height: f32,
-    layout: LayoutMode,
-    count: usize,
+    tree: Option<&Node>,
     show_right_panel: bool,
     cfg: &ViewConfig,
 ) -> Vec<Rect> {
-    geometry::pane_geoms(width, height, layout, count, show_right_panel, cfg)
+    geometry::pane_geoms(width, height, tree, show_right_panel, cfg)
         .into_iter()
         .map(|g| g.content)
         .collect()
+}
+
+/// Outer rectangles (card including header) of the panes of `tree`, in `layout::leaves` order.
+pub fn pane_outers(
+    width: f32,
+    height: f32,
+    tree: Option<&Node>,
+    show_right_panel: bool,
+    cfg: &ViewConfig,
+) -> Vec<Rect> {
+    geometry::pane_geoms(width, height, tree, show_right_panel, cfg)
+        .into_iter()
+        .map(|g| g.outer)
+        .collect()
+}
+
+/// The tab bar band above the panes, in physical pixels.
+pub fn tab_bar_rect(width: f32, height: f32, show_right_panel: bool, cfg: &ViewConfig) -> Rect {
+    geometry::regions(width, height, show_right_panel, cfg).tabs
+}
+
+/// Height of a pane's header band, in physical pixels.
+pub fn pane_header_h(cfg: &ViewConfig) -> f32 {
+    geometry::px(size::PANE_HEADER_H, cfg.scale)
+}
+
+/// The rectangle shown while a drag is over `outer` at `zone` (`vm::ViewModel::drop_preview`).
+pub fn drop_preview_rect(outer: Rect, zone: DropZone, cfg: &ViewConfig) -> Rect {
+    geometry::drop_preview_rect(outer, zone, cfg)
+}
+
+/// The area the panes' split tree divides, in physical pixels.
+pub fn layout_area(width: f32, height: f32, show_right_panel: bool, cfg: &ViewConfig) -> Rect {
+    geometry::layout_area(width, height, show_right_panel, cfg)
+}
+
+/// Outer size of the smallest pane the layout allows.
+pub fn min_pane(cfg: &ViewConfig) -> (f32, f32) {
+    geometry::min_pane(cfg)
+}
+
+/// Layout gap between panes, in physical pixels.
+pub fn layout_gap(cfg: &ViewConfig) -> f32 {
+    geometry::px(size::GAP, cfg.scale)
 }
 
 /// Side panel under the pointer, for wheel routing.
@@ -98,14 +141,9 @@ pub fn build(
         right::draw(&mut c, vm, r);
     }
 
-    let geoms = geometry::pane_geoms(
-        width,
-        height,
-        vm.layout,
-        vm.panes.len(),
-        vm.show_right_panel,
-        cfg,
-    );
+    tabbar::draw(&mut c, vm, reg.tabs);
+
+    let geoms = geometry::pane_geoms(width, height, vm.layout.as_ref(), vm.show_right_panel, cfg);
     if geoms.is_empty() {
         let msg = "No sessions yet — press Ctrl+Shift+T, or Ctrl+Shift+P for commands";
         let ctr = reg.centre;
@@ -125,6 +163,18 @@ pub fn build(
     {
         c.set_popup(true);
         search::draw(&mut c, s, geom.outer);
+    }
+    if let Some(id) = vm.picker
+        && let Some((_, geom)) = vm.panes.iter().zip(&geoms).find(|(p, _)| p.session == id)
+    {
+        c.set_popup(true);
+        for (side, r) in ui::direction_picker(&mut c, geom.outer) {
+            c.hit(r, Hit::SplitTo(side));
+        }
+    }
+    if let Some(r) = vm.drop_preview {
+        c.set_popup(true);
+        ui::drop_preview(&mut c, r);
     }
     // The palette and the search bar sit on top of terminal grids, which the chrome layer is
     // drawn under.
@@ -227,14 +277,7 @@ fn command_line(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
     let top = cy - h / 2.0;
     let panel = ui::button(c, right, top, "Panel", ButtonKind::Secondary);
     c.hit(panel, Hit::ToggleRightPanel);
-    right = panel.x - c.px(space::M);
-    let label = match vm.layout {
-        LayoutMode::Focus => "Grid",
-        LayoutMode::Grid => "Focus",
-    };
-    let layout = ui::button(c, right, top, label, ButtonKind::Secondary);
-    c.hit(layout, Hit::ToggleLayout);
-    right = layout.x - c.px(space::XL);
+    right = panel.x - c.px(space::XL);
 
     if let Some(o) = &vm.overhead {
         let usage = format!(

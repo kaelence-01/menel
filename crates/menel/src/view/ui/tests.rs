@@ -280,3 +280,137 @@ fn catalogue_shows_every_status_and_role() {
         assert!(c.frame.texts.iter().any(|t| t.text == label), "{label}");
     }
 }
+
+#[test]
+fn tab_marks_focus_with_a_cyan_underline_and_star_text() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = tab(&mut c, 10.0, 50.0, "main", Dot::Working, 0, false, true);
+    assert_eq!(r.h, size::TAB_BAR_H);
+    let ring = c.frame.rects.iter().find(|p| p.color == CYAN).unwrap();
+    assert_eq!(ring.rect.h, size::FOCUS_RING);
+    assert_eq!((ring.rect.x, ring.rect.w), (r.x, r.w));
+    assert_eq!(c.frame.texts[0].color, STAR);
+    assert_eq!(c.frame.icons[0].color, theme::status_color(Dot::Working));
+}
+
+#[test]
+fn unfocused_tab_is_silver_without_an_underline() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    tab(&mut c, 0.0, 20.0, "main", Dot::Done, 0, false, false);
+    assert!(c.frame.rects.is_empty());
+    assert_eq!(c.frame.texts[0].color, SILVER);
+}
+
+#[test]
+fn sub_agent_tab_has_an_arrow_and_hidden_tab_is_dim_with_its_shape() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    tab(&mut c, 0.0, 20.0, "sub", Dot::Failed, 1, true, false);
+    assert_eq!(c.frame.texts[0].text, "↳ sub");
+    assert_eq!(c.frame.texts[0].color, DIM);
+    assert_eq!(c.frame.icons[0].icon, theme::status_icon(Dot::Failed));
+    assert_eq!(c.frame.icons[0].color, DIM);
+}
+
+#[test]
+fn tab_width_matches_the_drawn_tab_and_is_capped() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = tab(&mut c, 0.0, 20.0, "main", Dot::Idle, 0, false, false);
+    assert_eq!(r.w, tab_width(&mut c, "main", 0));
+    let long = "x".repeat(200);
+    assert_eq!(tab_width(&mut c, &long, 0), size::TAB_MAX_W);
+}
+
+#[test]
+fn segmented_returns_ordered_buttons_ending_at_right_with_one_selected() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let rs = segmented(&mut c, 400.0, 20.0, &["Focus", "Grid", "Columns"], Some(1));
+    assert_eq!(rs.len(), 3);
+    assert!(rs[0].x < rs[1].x && rs[1].x < rs[2].x);
+    assert_eq!(rs[2].x + rs[2].w, 400.0);
+    assert!(rs.iter().all(|r| r.h == size::SEGMENT_H));
+    let cyan = c
+        .frame
+        .rects
+        .iter()
+        .filter(|p| p.border.map(|b| b.color) == Some(CYAN))
+        .count();
+    assert_eq!(cyan, 1);
+    assert!(segmented(&mut c, 10.0, 5.0, &[], None).is_empty());
+}
+
+#[test]
+fn drop_preview_is_a_cyan_tint_with_a_cyan_ring() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = rect(10.0, 20.0, 200.0, 100.0);
+    c.set_popup(true);
+    drop_preview(&mut c, r);
+    assert_eq!(c.frame.popup.rects.len(), 1);
+    let fill = &c.frame.popup.rects[0];
+    assert_eq!((fill.rect, fill.color), (r, theme::DROP_FILL));
+    assert_eq!(fill.color.r, CYAN.r);
+    assert!(fill.color.a > 0 && fill.color.a < 128);
+    let ring = &c.frame.overlay[0];
+    assert_eq!(ring.rect, r);
+    let border = ring.border.unwrap();
+    assert_eq!((border.color, border.width), (CYAN, size::FOCUS_RING));
+}
+
+#[test]
+fn direction_picker_lays_a_pad_of_four_arrows_around_an_empty_centre() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let pane = rect(0.0, 0.0, 400.0, 240.0);
+    c.set_popup(true);
+    let arrows = direction_picker(&mut c, pane);
+    let at = |side| arrows.iter().find(|(s, _)| *s == side).unwrap().1;
+    let (up, left, right, down) = (
+        at(Side::Up),
+        at(Side::Left),
+        at(Side::Right),
+        at(Side::Down),
+    );
+    for r in [up, left, right, down] {
+        assert_eq!((r.w, r.h), (size::PICKER_BTN, size::PICKER_BTN));
+    }
+    assert_eq!(up.x, down.x);
+    assert_eq!(left.y, right.y);
+    assert!(left.x < up.x && up.x < right.x && up.y < left.y && left.y < down.y);
+    // The centre cell is empty: Left and Right are two buttons apart.
+    assert!(right.x - left.x > 2.0 * size::PICKER_BTN);
+    assert_eq!(c.frame.popup.rects[0].color, theme::SCRIM);
+    let glyphs: Vec<&str> = c
+        .frame
+        .popup
+        .texts
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect();
+    for g in ["↑", "←", "→", "↓"] {
+        assert!(glyphs.contains(&g), "{g}");
+    }
+    assert!(glyphs.contains(&PICKER_HINT));
+}
+
+#[test]
+fn direction_picker_splits_the_hint_in_a_narrow_pane() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    c.set_popup(true);
+    direction_picker(&mut c, rect(0.0, 0.0, 200.0, 240.0));
+    let texts: Vec<&str> = c
+        .frame
+        .popup
+        .texts
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect();
+    assert!(texts.iter().any(|t| t.starts_with("Arrow keys")));
+    assert!(texts.contains(&"Esc cancels"));
+    assert!(!texts.contains(&PICKER_HINT));
+}

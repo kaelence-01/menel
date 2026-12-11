@@ -16,6 +16,8 @@ mod config;
 mod gallery;
 mod input;
 mod keys;
+mod layout;
+mod layout_store;
 mod links;
 mod palette;
 mod search;

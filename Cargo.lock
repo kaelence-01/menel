@@ -1260,6 +1260,7 @@ dependencies = [
  "menel-update",
  "menel-workspace",
  "serde",
+ "serde_json",
  "toml",
  "winit",
 ]

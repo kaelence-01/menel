@@ -9,6 +9,7 @@ use super::geometry::{self, regions};
 use super::theme::{self, CYAN, format_cpu, format_mem};
 use super::vm::*;
 use super::{Panel, build, pane_rects, panel_at};
+use crate::layout::{self, Node, Preset};
 
 const W: f32 = 1600.0;
 const H: f32 = 900.0;
@@ -92,7 +93,13 @@ fn sample() -> ViewModel {
         overhead: None,
         title: "MENEL".into(),
         host: HostStatus::Connected,
-        layout: LayoutMode::Grid,
+        layout: layout::build(
+            Preset::Grid,
+            &[SessionId(1), SessionId(2), SessionId(3)],
+            None,
+            3,
+        ),
+        tab_bar: None,
         sessions: vec![
             session(1, "web", true),
             session(2, "web", false),
@@ -125,11 +132,22 @@ fn sample() -> ViewModel {
             current: "0.1.0".into(),
             ..Default::default()
         },
+        drop_preview: None,
+        tab_insert: None,
+        picker: None,
     }
 }
 
 fn inside(a: &Rect, b: &Rect) -> bool {
     a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h
+}
+
+fn ids(n: u64) -> Vec<SessionId> {
+    (1..=n).map(SessionId).collect()
+}
+
+fn tree(preset: Preset, n: u64) -> Option<Node> {
+    layout::build(preset, &ids(n), None, 4)
 }
 
 fn overlaps(a: &Rect, b: &Rect) -> bool {
@@ -142,16 +160,16 @@ fn pane_rects_are_disjoint_aligned_and_inside_centre() {
         let cfg = cfg(scale);
         for right in [true, false] {
             let centre = regions(W, H, right, &cfg).centre;
-            for (layout, count, expect) in [
-                (LayoutMode::Focus, 0, 0),
-                (LayoutMode::Focus, 3, 1),
-                (LayoutMode::Grid, 1, 1),
-                (LayoutMode::Grid, 2, 2),
-                (LayoutMode::Grid, 3, 3),
-                (LayoutMode::Grid, 4, 4),
-                (LayoutMode::Grid, 5, 4),
+            for (tree, expect) in [
+                (tree(Preset::Focus, 0), 0),
+                (tree(Preset::Focus, 3), 1),
+                (tree(Preset::Grid, 1), 1),
+                (tree(Preset::Grid, 2), 2),
+                (tree(Preset::Grid, 3), 3),
+                (tree(Preset::Grid, 4), 4),
+                (tree(Preset::MainStack, 4), 4),
             ] {
-                let rs = pane_rects(W, H, layout, count, right, &cfg);
+                let rs = pane_rects(W, H, tree.as_ref(), right, &cfg);
                 assert_eq!(rs.len(), expect);
                 for (i, r) in rs.iter().enumerate() {
                     assert!(inside(r, &centre), "{r:?} not in {centre:?}");
@@ -203,7 +221,7 @@ fn pane_contents_sit_below_the_pane_header_in_whole_cells() {
             geometry::px(theme::size::PANE_INSET, scale),
         );
         for count in 1..=4 {
-            for g in geometry::pane_geoms(W, H, LayoutMode::Grid, count, true, &cfg) {
+            for g in geometry::pane_geoms(W, H, tree(Preset::Grid, count).as_ref(), true, &cfg) {
                 assert!(g.content.x >= g.outer.x + inset);
                 assert!(g.content.y >= g.outer.y + header + inset);
                 assert!(inside(&g.content, &g.outer));
@@ -224,7 +242,7 @@ fn pane_contents_are_centred_in_the_pane_body() {
             geometry::px(theme::size::PANE_INSET, scale),
         );
         for count in 1..=4 {
-            for g in geometry::pane_geoms(W, H, LayoutMode::Grid, count, true, &cfg) {
+            for g in geometry::pane_geoms(W, H, tree(Preset::Grid, count).as_ref(), true, &cfg) {
                 let (o, c) = (g.outer, g.content);
                 let left = c.x - (o.x + inset);
                 let right = (o.x + o.w - inset) - (c.x + c.w);
@@ -240,11 +258,65 @@ fn pane_contents_are_centred_in_the_pane_body() {
 }
 
 #[test]
-fn third_pane_is_bottom_left() {
-    let rs = pane_rects(W, H, LayoutMode::Grid, 3, true, &cfg(1.0));
-    assert_eq!(rs[2].x, rs[0].x);
-    assert!(rs[2].y > rs[0].y);
-    assert!(rs[1].x > rs[0].x);
+fn third_pane_of_a_grid_spans_the_bottom_row() {
+    let gs = geometry::pane_geoms(W, H, tree(Preset::Grid, 3).as_ref(), true, &cfg(1.0));
+    assert_eq!(gs[2].outer.x, gs[0].outer.x);
+    assert_eq!(gs[2].outer.w, gs[0].outer.w + gs[1].outer.w + 8.0);
+    assert!(gs[2].outer.y > gs[0].outer.y);
+    assert!(gs[1].outer.x > gs[0].outer.x);
+}
+
+#[test]
+fn trees_split_the_layout_area_like_the_old_modes() {
+    let cfg = cfg(1.0);
+    let gap = geometry::px(theme::size::GAP, 1.0);
+    let area = geometry::layout_area(W, H, true, &cfg);
+    let outers = |t: Option<Node>| -> Vec<Rect> {
+        geometry::pane_geoms(W, H, t.as_ref(), true, &cfg)
+            .iter()
+            .map(|g| g.outer)
+            .collect()
+    };
+    let one = outers(tree(Preset::Focus, 3));
+    assert_eq!(
+        (one.len(), one[0].x, one[0].y, one[0].w, one[0].h),
+        (1, area.x, area.y, area.w, area.h)
+    );
+    let (half_w, half_h) = (
+        ((area.w - gap) / 2.0).floor(),
+        ((area.h - gap) / 2.0).floor(),
+    );
+    let two = outers(tree(Preset::Columns, 2));
+    assert_eq!(
+        (two[0].w, two[0].h, two[1].x),
+        (half_w, area.h, area.x + half_w + gap)
+    );
+    let four = outers(tree(Preset::Grid, 4));
+    assert_eq!(
+        (four[3].x, four[3].y),
+        (area.x + half_w + gap, area.y + half_h + gap)
+    );
+    assert_eq!((four[0].w, four[0].h), (half_w, half_h));
+}
+
+#[test]
+fn the_tab_bar_sits_above_the_panes() {
+    for scale in [1.0, 1.5] {
+        let cfg = cfg(scale);
+        let r = regions(W, H, true, &cfg);
+        let gap = geometry::px(theme::size::GAP, scale);
+        assert_eq!(r.tabs.h, geometry::px(theme::size::TAB_BAR_H, scale));
+        assert_eq!((r.tabs.x, r.tabs.w), (r.centre.x, r.centre.w));
+        assert_eq!(r.tabs.y + r.tabs.h + gap, r.centre.y);
+        assert_eq!(r.centre.y + r.centre.h + gap, r.status.y);
+    }
+}
+
+#[test]
+fn min_pane_holds_twenty_columns_by_five_rows() {
+    let cfg = cfg(1.0);
+    let (w, h) = geometry::min_pane(&cfg);
+    assert_eq!((w, h), (9.0 * 20.0 + 12.0, 19.0 * 5.0 + 30.0 + 12.0));
 }
 
 #[test]
@@ -254,7 +326,7 @@ fn grid_layers_match_pane_rects() {
         let mut vm = sample();
         vm.show_right_panel = right;
         let (frame, _) = build(&vm, W, H, &cfg, &mut measure);
-        let rs = pane_rects(W, H, vm.layout, vm.panes.len(), right, &cfg);
+        let rs = pane_rects(W, H, vm.layout.as_ref(), right, &cfg);
         // Pane 3 has no grid yet.
         assert_eq!(frame.grids.len(), 2);
         for (layer, idx) in frame.grids.iter().zip([0, 1]) {
@@ -279,7 +351,6 @@ fn hits_cover_sessions_attention_and_buttons() {
         assert!(has(Hit::AttentionDismiss(a.id)));
     }
     assert!(has(Hit::NewSession));
-    assert!(has(Hit::ToggleLayout));
     assert!(has(Hit::ToggleRightPanel));
     assert!(has(Hit::OpenPalette));
     for p in &vm.panes {
@@ -303,6 +374,7 @@ fn hidden_right_panel_has_no_attention_hits() {
 fn empty_state_messages() {
     let mut vm = sample();
     vm.panes.clear();
+    vm.layout = None;
     vm.attention.clear();
     let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
     let has = |s: &str| frame.texts.iter().any(|t| t.text.starts_with(s));
@@ -324,7 +396,6 @@ fn focused_pane_has_cyan_border_and_labels() {
     assert!(frame.texts.iter().any(|t| t.text == "PROJECTS"));
     assert!(frame.texts.iter().any(|t| t.text == "Attaching…"));
     assert!(frame.texts.iter().any(|t| t.text == "claude"));
-    assert!(frame.texts.iter().any(|t| t.text == "Focus"));
 }
 
 #[test]
@@ -361,13 +432,15 @@ fn command_button_opens_the_palette_from_the_bottom_line() {
 }
 
 #[test]
-fn layout_and_panel_buttons_sit_in_the_command_line() {
+fn panel_button_sits_in_the_command_line() {
     let (_, hits) = build(&sample(), W, H, &cfg(1.0), &mut measure);
     let status = regions(W, H, true, &cfg(1.0)).status;
-    for h in [Hit::ToggleLayout, Hit::ToggleRightPanel] {
-        let r = hits.iter().find(|r| r.hit == h).expect("button").rect;
-        assert!(inside(&r, &status), "{h:?}");
-    }
+    let r = hits
+        .iter()
+        .find(|r| r.hit == Hit::ToggleRightPanel)
+        .expect("button")
+        .rect;
+    assert!(inside(&r, &status));
 }
 
 /// The brand band at the top of the sidebar.
@@ -451,7 +524,7 @@ fn long_host_message_is_cut_before_the_buttons() {
     let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
     let layout = hits
         .iter()
-        .find(|r| r.hit == Hit::ToggleLayout)
+        .find(|r| r.hit == Hit::ToggleRightPanel)
         .unwrap()
         .rect;
     let msg = frame
@@ -468,7 +541,7 @@ fn tiny_window_does_not_panic() {
     let vm = sample();
     let _ = build(&vm, 100.0, 50.0, &cfg(2.0), &mut measure);
     assert!(
-        pane_rects(100.0, 50.0, LayoutMode::Grid, 4, true, &cfg(2.0))
+        pane_rects(100.0, 50.0, tree(Preset::Grid, 4).as_ref(), true, &cfg(2.0))
             .iter()
             .all(|r| r.w >= 0.0 && r.h >= 0.0)
     );
@@ -1066,5 +1139,288 @@ fn dialog_content_stays_inside_the_card_and_strips_stay_outside() {
             }
         }
         assert_eq!(strips, 4);
+    }
+}
+
+fn tab_view(id: u64, name: &str, depth: u8, hidden: bool, focused: bool) -> TabView {
+    TabView {
+        id: SessionId(id),
+        name: name.into(),
+        dot: Dot::Working,
+        depth,
+        hidden,
+        focused,
+    }
+}
+
+fn bar(tabs: Vec<TabView>) -> TabBarView {
+    TabBarView {
+        project: "web".into(),
+        monogram: "WE".into(),
+        color: None,
+        tabs,
+        preset: Preset::Columns,
+        custom: false,
+    }
+}
+
+fn with_bar(b: TabBarView) -> ViewModel {
+    ViewModel {
+        tab_bar: Some(b),
+        ..sample()
+    }
+}
+
+#[test]
+fn no_tab_bar_without_a_tab_bar_view() {
+    let (frame, hits) = build(&sample(), W, H, &cfg(1.0), &mut measure);
+    assert!(!frame.texts.iter().any(|t| t.text == "Custom"));
+    assert!(
+        !hits
+            .iter()
+            .any(|r| matches!(r.hit, Hit::Tab(_) | Hit::CloseTab(_) | Hit::Preset(_)))
+    );
+    let band = regions(W, H, true, &cfg(1.0)).tabs;
+    assert!(!hits.iter().any(|r| inside(&r.rect, &band)));
+}
+
+#[test]
+fn tab_bar_registers_tabs_close_plus_and_presets_inside_its_band() {
+    let vm = with_bar(bar(vec![
+        tab_view(1, "main", 0, false, true),
+        tab_view(2, "sub", 1, false, false),
+        tab_view(3, "later", 0, true, false),
+    ]));
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let band = regions(W, H, true, &cfg(1.0)).tabs;
+    let of = |h: Hit| -> Vec<Rect> { hits.iter().filter(|r| r.hit == h).map(|r| r.rect).collect() };
+    for id in [1, 2, 3] {
+        let r = of(Hit::Tab(SessionId(id)));
+        assert_eq!(r.len(), 1, "tab {id}");
+        assert!(inside(&r[0], &band));
+    }
+    assert_eq!(of(Hit::CloseTab(SessionId(1))).len(), 1);
+    assert!(of(Hit::CloseTab(SessionId(2))).is_empty());
+    assert!(of(Hit::CloseTab(SessionId(3))).is_empty());
+    let plus = of(Hit::NewTabIn("web".into()));
+    assert_eq!(plus.iter().filter(|r| inside(r, &band)).count(), 1);
+    for p in Preset::ALL {
+        assert_eq!(of(Hit::Preset(p)).len(), 1, "{p:?}");
+    }
+    assert_eq!(
+        hits.iter()
+            .filter(|r| matches!(r.hit, Hit::Preset(_)))
+            .count(),
+        4
+    );
+    assert!(frame.texts.iter().any(|t| t.text == "web"));
+    assert!(frame.texts.iter().any(|t| t.text == "↳ sub"));
+    assert!(!frame.texts.iter().any(|t| t.text == "Custom"));
+}
+
+#[test]
+fn a_tab_insertion_mark_is_a_cyan_bar_as_high_as_a_tab() {
+    let mut vm = with_bar(bar(vec![
+        tab_view(1, "main", 0, false, true),
+        tab_view(2, "other", 0, false, false),
+    ]));
+    let ring = theme::size::FOCUS_RING;
+    let marks = |vm: &ViewModel| {
+        let (frame, hits) = build(vm, W, H, &cfg(1.0), &mut measure);
+        let tab = hits
+            .iter()
+            .find(|r| r.hit == Hit::Tab(SessionId(2)))
+            .unwrap()
+            .rect;
+        let bars: Vec<Rect> = frame
+            .rects
+            .iter()
+            .filter(|p| p.color == CYAN && p.rect.w == ring && p.rect.h > ring)
+            .map(|p| p.rect)
+            .collect();
+        (tab, bars)
+    };
+    let before = marks(&vm).1;
+    vm.tab_insert = Some(400.0);
+    let (tab, bars) = marks(&vm);
+    let mark: Vec<&Rect> = bars.iter().filter(|r| !before.contains(r)).collect();
+    assert_eq!(mark.len(), 1);
+    assert_eq!(mark[0].x + ring / 2.0, 400.0);
+    assert_eq!(mark[0].h, tab.h);
+}
+
+#[test]
+fn current_preset_has_a_cyan_border_unless_the_layout_is_custom() {
+    let cyan_borders = |custom: bool| {
+        let mut b = bar(vec![tab_view(1, "main", 0, false, true)]);
+        b.custom = custom;
+        let (frame, _) = build(&with_bar(b), W, H, &cfg(1.0), &mut measure);
+        let n = frame
+            .rects
+            .iter()
+            .filter(|r| r.border.map(|b| b.color) == Some(CYAN))
+            .count();
+        (n, frame.texts.iter().any(|t| t.text == "Custom"))
+    };
+    assert_eq!(cyan_borders(false), (1, false));
+    assert_eq!(cyan_borders(true), (0, true));
+}
+
+#[test]
+fn hidden_tab_is_drawn_dimmed_and_keeps_its_shape() {
+    let vm = with_bar(bar(vec![
+        tab_view(1, "main", 0, false, true),
+        tab_view(3, "later", 0, true, false),
+    ]));
+    let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let later = frame.texts.iter().find(|t| t.text == "later").unwrap();
+    assert_eq!(later.color, theme::DIM);
+    let main = frame.texts.iter().find(|t| t.text == "main").unwrap();
+    assert_eq!(main.color, theme::STAR);
+    assert!(
+        frame
+            .icons
+            .iter()
+            .any(|i| i.icon == theme::status_icon(Dot::Working) && i.color == theme::DIM)
+    );
+}
+
+#[test]
+fn overflowing_tabs_keep_the_focused_one_and_count_the_rest() {
+    let tabs: Vec<TabView> = (1..=30)
+        .map(|i| tab_view(i, &format!("tab-{i}"), 0, false, i == 20))
+        .collect();
+    let (frame, hits) = build(&with_bar(bar(tabs)), W, H, &cfg(1.0), &mut measure);
+    let shown = hits.iter().filter(|r| matches!(r.hit, Hit::Tab(_))).count();
+    assert!(shown > 0 && shown < 30, "{shown} tabs");
+    assert!(hits.iter().any(|r| r.hit == Hit::Tab(SessionId(20))));
+    assert!(hits.iter().any(|r| r.hit == Hit::CloseTab(SessionId(20))));
+    let more = format!("+{}", 30 - shown);
+    assert!(frame.texts.iter().any(|t| t.text == more), "{more}");
+    for p in Preset::ALL {
+        assert!(hits.iter().any(|r| r.hit == Hit::Preset(p)));
+    }
+    assert!(hits.iter().any(|r| r.hit == Hit::NewTabIn("web".into())));
+}
+
+#[test]
+fn tabs_do_not_overlap_the_presets() {
+    let tabs: Vec<TabView> = (1..=30)
+        .map(|i| tab_view(i, &format!("tab-{i}"), 0, false, i == 1))
+        .collect();
+    let (_, hits) = build(&with_bar(bar(tabs)), W, H, &cfg(1.0), &mut measure);
+    let presets_left = hits
+        .iter()
+        .filter(|r| matches!(r.hit, Hit::Preset(_)))
+        .map(|r| r.rect.x)
+        .fold(f32::MAX, f32::min);
+    for r in hits
+        .iter()
+        .filter(|r| matches!(r.hit, Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTabIn(_)))
+    {
+        assert!(r.rect.x + r.rect.w <= presets_left, "{:?}", r.hit);
+    }
+}
+
+#[test]
+fn drop_preview_covers_the_half_on_the_edge_or_the_pane_inside_its_border() {
+    use crate::layout::{DropZone, Side};
+    let outer = Rect {
+        x: 100.0,
+        y: 50.0,
+        w: 400.0,
+        h: 200.0,
+    };
+    let at = |zone| super::drop_preview_rect(outer, zone, &cfg(1.0));
+    let half = |x, y, w, h| Rect { x, y, w, h };
+    assert_eq!(
+        at(DropZone::Edge(Side::Left)),
+        half(100.0, 50.0, 200.0, 200.0)
+    );
+    assert_eq!(
+        at(DropZone::Edge(Side::Right)),
+        half(300.0, 50.0, 200.0, 200.0)
+    );
+    assert_eq!(
+        at(DropZone::Edge(Side::Up)),
+        half(100.0, 50.0, 400.0, 100.0)
+    );
+    assert_eq!(
+        at(DropZone::Edge(Side::Down)),
+        half(100.0, 150.0, 400.0, 100.0)
+    );
+    let b = theme::size::BORDER;
+    assert_eq!(
+        at(DropZone::Centre),
+        half(100.0 + b, 50.0 + b, 400.0 - 2.0 * b, 200.0 - 2.0 * b)
+    );
+    let scaled = super::drop_preview_rect(outer, DropZone::Centre, &cfg(2.0));
+    assert_eq!(scaled.x, 100.0 + 2.0 * b);
+}
+
+#[test]
+fn a_drop_preview_is_drawn_over_the_panes_in_cyan() {
+    let mut vm = sample();
+    let r = Rect {
+        x: 300.0,
+        y: 100.0,
+        w: 200.0,
+        h: 150.0,
+    };
+    vm.drop_preview = Some(r);
+    let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let fill = frame.popup.rects.iter().find(|p| p.rect == r).unwrap();
+    assert_eq!(fill.color, theme::DROP_FILL);
+    assert!(frame.overlay.iter().any(|p| p.rect == r
+        && p.border.map(|b| (b.color, b.width)) == Some((CYAN, theme::size::FOCUS_RING))));
+    vm.drop_preview = None;
+    let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert!(!frame.popup.rects.iter().any(|p| p.rect == r));
+}
+
+#[test]
+fn the_split_picker_registers_four_arrows_inside_its_pane() {
+    use crate::layout::Side;
+    let mut vm = sample();
+    vm.picker = Some(SessionId(1));
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let arrows: Vec<_> = hits
+        .iter()
+        .filter_map(|r| match r.hit {
+            Hit::SplitTo(s) => Some((s, r.rect)),
+            _ => None,
+        })
+        .collect();
+    let sides: Vec<Side> = arrows.iter().map(|(s, _)| *s).collect();
+    assert_eq!(sides.len(), 4);
+    for side in [Side::Up, Side::Left, Side::Right, Side::Down] {
+        assert!(sides.contains(&side), "{side:?}");
+    }
+    let outer = geometry::pane_geoms(W, H, vm.layout.as_ref(), true, &cfg(1.0))[0].outer;
+    for (_, r) in &arrows {
+        assert!(inside(r, &outer));
+    }
+    assert!(
+        frame
+            .popup
+            .texts
+            .iter()
+            .any(|t| t.text.contains("Esc cancels") || t.text.contains("Arrow keys"))
+    );
+    vm.picker = None;
+    let (_, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert!(!hits.iter().any(|r| matches!(r.hit, Hit::SplitTo(_))));
+}
+
+#[test]
+fn pane_outers_and_the_header_height_match_the_pane_geometry() {
+    let vm = sample();
+    let c = cfg(1.0);
+    let outers = super::pane_outers(W, H, vm.layout.as_ref(), true, &c);
+    let contents = pane_rects(W, H, vm.layout.as_ref(), true, &c);
+    assert_eq!(outers.len(), contents.len());
+    for (o, r) in outers.iter().zip(&contents) {
+        assert!(inside(r, o));
+        assert!(r.y >= o.y + super::pane_header_h(&c));
     }
 }

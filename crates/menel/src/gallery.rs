@@ -11,10 +11,11 @@ use menel_core::{AlacrittyEngine, TerminalEngine, Theme};
 use menel_ipc::msg::{AttentionId, AttentionKind, ProjectColor, SessionId};
 use menel_render::{GridSnapshot, OffscreenRenderer, RenderError, icons};
 
+use crate::layout::{self, Node, Preset};
 use crate::view::vm::{
-    AttentionRow, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaletteItem, PaletteView, PaneView,
-    ProjectView, ResourceRow, SessionRow, UpdateState, UpdateView, ViewConfig, ViewModel, monogram,
-    session_label,
+    AttentionRow, CPU_HISTORY, Dot, HostStatus, PaletteItem, PaletteView, PaneView, ProjectView,
+    ResourceRow, SessionRow, TabBarView, TabView, UpdateState, UpdateView, ViewConfig, ViewModel,
+    monogram, session_label,
 };
 use crate::view::{self, pane_rects};
 
@@ -159,11 +160,10 @@ fn pane_grid(screen: Screen, size: (u16, u16), theme: &Theme) -> Arc<GridSnapsho
 fn pane_sizes(
     cfg: &ViewConfig,
     (width, height): (f32, f32),
-    layout: LayoutMode,
-    count: usize,
+    tree: &Node,
     right_panel: bool,
 ) -> Vec<(u16, u16)> {
-    pane_rects(width, height, layout, count, right_panel, cfg)
+    pane_rects(width, height, Some(tree), right_panel, cfg)
         .iter()
         .map(|r| {
             (
@@ -248,7 +248,8 @@ fn base_vm() -> ViewModel {
         overhead: None,
         title: String::new(),
         host: HostStatus::Connected,
-        layout: LayoutMode::Grid,
+        layout: None,
+        tab_bar: None,
         sessions: Vec::new(),
         projects: Vec::new(),
         panes: Vec::new(),
@@ -265,6 +266,9 @@ fn base_vm() -> ViewModel {
             current: "0.1.0".into(),
             ..Default::default()
         },
+        drop_preview: None,
+        tab_insert: None,
+        picker: None,
     }
 }
 
@@ -332,6 +336,8 @@ fn sessions() -> Vec<SessionRow> {
             ),
             1,
         ),
+        session(10, "acl-financiero", "docs", "native", Dot::Shell, "Shell"),
+        session(11, "acl-financiero", "release", "native", Dot::Done, "Done"),
         with_usage(
             session(4, "menel", "notes", "native", Dot::Shell, "Shell"),
             0.3,
@@ -392,6 +398,30 @@ fn projects(rows: &[SessionRow]) -> Vec<ProjectView> {
         .collect()
 }
 
+/// The tab bar of project `name`: the tabs of its sessions, those without a pane hidden.
+fn tab_bar(name: &str, rows: &[SessionRow]) -> TabBarView {
+    let sample = PROJECTS.iter().find(|(n, ..)| *n == name);
+    TabBarView {
+        project: name.into(),
+        monogram: monogram(name),
+        color: sample.map(|(_, c, _)| *c),
+        tabs: rows
+            .iter()
+            .filter(|s| s.group == name)
+            .map(|s| TabView {
+                id: s.id,
+                name: s.name.clone(),
+                dot: s.dot,
+                depth: s.depth,
+                hidden: !s.visible,
+                focused: s.focused,
+            })
+            .collect(),
+        preset: Preset::Grid,
+        custom: false,
+    }
+}
+
 /// Window title of the first sample session, as Claude Code sets one.
 fn gallery_program_title(id: u64) -> Option<String> {
     (id == 1).then(|| "✳ Review the PTY fix".into())
@@ -433,13 +463,21 @@ fn pane(row: &SessionRow, grid: Arc<GridSnapshot>, focused: bool) -> PaneView {
 
 fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
     let mut sessions = sessions();
+    // The four visible tabs of `acl-financiero`; its fifth tab, `release`, is hidden.
     let shown = [
         (0, Screen::Approval),
         (1, Screen::CargoTest),
         (2, Screen::Prompt),
         (3, Screen::Colours),
     ];
-    let sizes = pane_sizes(cfg, (width, height), LayoutMode::Grid, shown.len(), true);
+    let ids: Vec<SessionId> = shown.iter().map(|&(i, _)| sessions[i].id).collect();
+    let tree = layout::build(Preset::Grid, &ids, None, ids.len());
+    let sizes = pane_sizes(
+        cfg,
+        (width, height),
+        tree.as_ref().expect("four panes"),
+        true,
+    );
     let panes = shown
         .iter()
         .zip(sizes)
@@ -452,6 +490,8 @@ fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewM
     ViewModel {
         overhead: Some(resource("MENEL", 0.6, 71)),
         title: "web-shop".into(),
+        layout: tree,
+        tab_bar: Some(tab_bar("acl-financiero", &sessions)),
         projects: projects(&sessions),
         sessions,
         panes,
@@ -501,7 +541,8 @@ fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme)
     let mut sessions = sessions();
     sessions[0].visible = true;
     let row = sessions[0].clone();
-    let size = pane_sizes(cfg, (width, height), LayoutMode::Focus, 1, false)[0];
+    let tree = Node::Leaf(row.id);
+    let size = pane_sizes(cfg, (width, height), &tree, false)[0];
     let item = |label: &str, hint: &str| PaletteItem {
         label: label.into(),
         hint: hint.into(),
@@ -509,7 +550,7 @@ fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme)
     ViewModel {
         overhead: Some(resource("MENEL", 0.6, 71)),
         title: "web-shop".into(),
-        layout: LayoutMode::Focus,
+        layout: Some(tree),
         projects: projects(&sessions),
         sessions,
         panes: vec![pane(&row, pane_grid(Screen::CargoTest, size, theme), true)],
@@ -535,7 +576,6 @@ fn empty_scene() -> ViewModel {
     ViewModel {
         title: String::new(),
         host: HostStatus::Connecting,
-        layout: LayoutMode::Focus,
         ..base_vm()
     }
 }
@@ -565,9 +605,9 @@ mod tests {
         let vm = grid_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
         assert_eq!(vm.panes.len(), 4);
         assert!(vm.panes.iter().all(|p| p.grid.is_some()));
-        assert_eq!(vm.sessions.len(), 9);
+        assert_eq!(vm.sessions.len(), 11);
         let grouped = vm.sessions.iter().filter(|s| !s.group.is_empty());
-        assert_eq!(grouped.count(), 8);
+        assert_eq!(grouped.count(), 10);
         assert_eq!(vm.sessions.iter().filter(|s| s.visible).count(), 4);
         assert_eq!(vm.attention.len(), 2);
         assert!(vm.show_right_panel && vm.banner.is_none());
@@ -592,6 +632,7 @@ mod tests {
             .map(|p| p.name.as_str())
             .collect();
         assert_eq!(collapsed, ["web-shop"]);
+        assert_eq!(vm.projects[0].tabs, 5);
         assert_eq!(vm.projects[2].tabs, 3);
         assert!(vm.projects[0].active);
         let mut children = vm.sessions.iter().filter(|s| s.depth == 1);
@@ -599,6 +640,21 @@ mod tests {
         assert!(children.all(|s| s.parent == Some(SessionId(1))));
         let coloured = vm.panes.iter().filter(|p| p.project.is_some()).count();
         assert_eq!(coloured, 4);
+    }
+
+    #[test]
+    fn grid_scene_has_the_tab_bar_of_the_shown_project() {
+        let vm = grid_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
+        let bar = vm.tab_bar.expect("tab bar");
+        assert_eq!(bar.project, "acl-financiero");
+        assert_eq!((bar.preset, bar.custom), (Preset::Grid, false));
+        assert_eq!(bar.tabs.len(), 5);
+        assert_eq!(bar.tabs.iter().filter(|t| t.hidden).count(), 1);
+        assert_eq!(bar.tabs.iter().filter(|t| t.depth > 0).count(), 2);
+        assert_eq!(bar.tabs.iter().filter(|t| t.focused).count(), 1);
+        for t in bar.tabs.iter().filter(|t| !t.hidden) {
+            assert!(vm.panes.iter().any(|p| p.session == t.id));
+        }
     }
 
     #[test]
@@ -632,7 +688,7 @@ mod tests {
         let c = cfg(1.5);
         let (w, h) = (WIDTH * 1.5, HEIGHT * 1.5);
         let vm = grid_scene(&c, w, h, &Theme::menel());
-        let rects = pane_rects(w, h, LayoutMode::Grid, 4, true, &c);
+        let rects = pane_rects(w, h, vm.layout.as_ref(), true, &c);
         for (p, r) in vm.panes.iter().zip(rects) {
             let g = p.grid.as_ref().unwrap();
             assert_eq!(f32::from(g.cols), (r.w / c.cell.0).floor());

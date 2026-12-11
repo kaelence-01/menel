@@ -16,21 +16,21 @@ use menel_ipc::msg::{
     ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
     check_session_name,
 };
-use menel_render::GridSnapshot;
+use menel_render::{GridSnapshot, Rect};
 
 use crate::input::{Key, Mods};
+use crate::layout::{self, DropZone, Layout, MAX_PANES, Node, Preset, Side};
+use crate::layout_store::{self, SavedFile, SavedLayout};
 use crate::links;
 use crate::search::{self, Search, SearchOutcome};
 use crate::selection::{self, Selection};
 use crate::view::vm::{
-    AttentionRow, BELL_FLASH, CPU_HISTORY, Dot, HostStatus, LayoutMode, PaneView, ProjectView,
-    ResourceRow, SessionRow, UpdateView, ViewModel, monogram, session_label,
+    AttentionRow, BELL_FLASH, CPU_HISTORY, Dot, HostStatus, PaneView, ProjectView, ResourceRow,
+    SessionRow, TabBarView, TabView, UpdateView, ViewModel, monogram, session_label,
 };
 
 /// How long a banner stays on the status line.
 const BANNER_TTL: Duration = Duration::from_secs(5);
-/// Panes shown at most in grid layout.
-const GRID_MAX: usize = 4;
 /// Deepest sidebar indent: three levels are shown, anything deeper sits at the third.
 const MAX_DEPTH: u8 = 2;
 /// Size requested for new sessions; the layout resizes them right after.
@@ -148,8 +148,19 @@ pub struct State {
     pub attention: BTreeMap<AttentionId, AttentionItem>,
     /// Session with keyboard focus.
     pub focused: Option<SessionId>,
-    /// Centre layout.
-    pub layout: LayoutMode,
+    /// Layout per project, keyed by group name (`""` for the ungrouped sessions).
+    layouts: BTreeMap<String, Layout>,
+    /// Explicit order of each project's top-level tabs, keyed like `layouts`. Tabs missing from it
+    /// follow by id; no entry means all by id.
+    tab_order: BTreeMap<String, Vec<SessionId>>,
+    /// Saved layouts of projects with no sessions yet; they are written back untouched.
+    unrestored: BTreeMap<String, SavedLayout>,
+    /// Saved layouts are waiting for the first full session list.
+    restore_pending: bool,
+    /// Bumped by every layout change, so the app knows when to save.
+    layouts_changed: u64,
+    /// Panes' area, gap and minimum pane size, as the last relayout measured them.
+    area: Option<(Rect, f32, (f32, f32))>,
     /// Whether the right panel is shown.
     pub show_right_panel: bool,
     /// Connection to the host.
@@ -159,6 +170,11 @@ pub struct State {
     /// `(group, name)` of the session this UI just asked for; the next `SessionCreated` with both
     /// takes focus.
     pending_focus: Option<(Option<String>, String)>,
+    /// The focused pane when this UI asked for the session in `pending_focus`, and the side of it
+    /// the new tab lands on in a custom layout.
+    pending_place: Option<(SessionId, Side)>,
+    /// A divider is being dragged: pane sizes are only recorded, not applied, until it ends.
+    resize_frozen: bool,
     /// Projects collapsed in the sidebar. UI only: not persisted, the host does not know them.
     collapsed: BTreeSet<String>,
     /// Grid ids the renderer should forget.
@@ -431,11 +447,18 @@ impl State {
             agents: BTreeMap::new(),
             attention: BTreeMap::new(),
             focused: None,
-            layout: LayoutMode::Focus,
+            layouts: BTreeMap::new(),
+            tab_order: BTreeMap::new(),
+            unrestored: BTreeMap::new(),
+            restore_pending: false,
+            layouts_changed: 0,
+            area: None,
             show_right_panel: true,
             host: HostStatus::Connecting,
             banner: None,
             pending_focus: None,
+            pending_place: None,
+            resize_frozen: false,
             collapsed: BTreeSet::new(),
             forgotten: Vec::new(),
             selection: None,
@@ -481,24 +504,39 @@ impl State {
                     self.sessions.insert(id, sess);
                 }
                 self.forgotten.extend(old.keys().map(|id| id.0));
+                self.restore_saved_layouts();
                 self.fix_focus();
                 self.focus_workspace_session(true);
             }
             HostMsg::SessionCreated(info) => {
                 let id = info.id;
                 let key = (info.group.clone(), info.name.clone());
+                let (project, parent) = (info.group.clone().unwrap_or_default(), info.parent);
+                let is_new = !self.sessions.contains_key(&id);
                 match self.sessions.get_mut(&id) {
                     Some(s) => s.info = info,
                     None => {
                         self.sessions.insert(id, Sess::new(info));
                     }
                 }
-                if self.pending_focus.as_ref() == Some(&key) {
+                let asked = self.pending_focus.as_ref() == Some(&key);
+                let place = if asked {
+                    self.pending_place.take()
+                } else {
+                    None
+                };
+                if is_new {
+                    let source = place.or(parent.map(|p| (p, Side::Down)));
+                    self.place_new_tab(&project, id, source);
+                }
+                let prev = self.focused;
+                if asked {
                     self.pending_focus = None;
                     self.focused = Some(id);
                 } else if self.focused.is_none() {
                     self.focused = Some(id);
                 }
+                self.place_focus(prev);
                 self.focus_workspace_session(false);
             }
             HostMsg::SessionState { session, state } => {
@@ -721,6 +759,20 @@ impl State {
         self.drop_hover_of(id);
         self.agents.retain(|_, a| a.session != id);
         self.attention.retain(|_, i| i.session != id);
+        for l in self.layouts.values_mut() {
+            if let Some(root) = l.root.take() {
+                l.root = layout::remove(root, id);
+            }
+            if l.root.is_none() {
+                l.custom = false;
+            }
+        }
+        for order in self.tab_order.values_mut() {
+            order.retain(|t| *t != id);
+        }
+        self.tab_order.retain(|_, o| !o.is_empty());
+        self.layouts_changed += 1;
+        let prev = self.focused;
         if self.focused == Some(id) {
             self.focused = self
                 .sessions
@@ -729,6 +781,52 @@ impl State {
                 .map(|(k, _)| *k);
         }
         self.fix_focus();
+        self.place_focus(prev);
+    }
+
+    /// In a custom layout, a new tab lands on `side` of `source` when that is a pane of the tree;
+    /// otherwise it stays hidden.
+    fn place_new_tab(&mut self, project: &str, id: SessionId, source: Option<(SessionId, Side)>) {
+        let Some(l) = self.layouts.get_mut(project).filter(|l| l.custom) else {
+            return;
+        };
+        let Some(root) = l.root.take() else {
+            return;
+        };
+        self.layouts_changed += 1;
+        l.root = Some(match source {
+            Some((src, side)) if layout::contains(&root, src) => {
+                layout::insert_beside(Some(root), src, id, side)
+            }
+            _ => root,
+        });
+    }
+
+    /// Keeps the focused tab on screen in a custom layout: a hidden tab that takes the focus
+    /// replaces the pane that had it (ADR-0013 §3). `prev` is the tab that was focused before;
+    /// without it in the tree the last pane gives way.
+    fn place_focus(&mut self, prev: Option<SessionId>) {
+        let (Some(f), Some(project)) = (self.focused, self.active_project()) else {
+            return;
+        };
+        let Some(l) = self.layouts.get_mut(&project).filter(|l| l.custom) else {
+            return;
+        };
+        let Some(root) = l.root.take() else {
+            return;
+        };
+        if layout::contains(&root, f) {
+            l.root = Some(root);
+            return;
+        }
+        self.layouts_changed += 1;
+        let old = prev
+            .filter(|p| layout::contains(&root, *p))
+            .or_else(|| layout::leaves(&root).last().copied());
+        l.root = Some(match old {
+            Some(o) => layout::replace(root, o, f),
+            None => root,
+        });
     }
 
     /// Makes sure the focus points to an existing session when there is one.
@@ -765,7 +863,8 @@ impl State {
     }
 
     /// Sessions in sidebar order with their indent depth: projects by name, ungrouped sessions
-    /// last; in a project the top-level tabs by id, each followed depth-first by its children.
+    /// last; in a project the top-level tabs in their saved order (see [`State::move_tab`]; tabs
+    /// not in it follow by id), each followed depth-first by its children (by id).
     /// A session whose parent is unknown or in another group is a top-level tab. Depth stops
     /// at [`MAX_DEPTH`].
     pub fn sidebar_order(&self) -> Vec<(SessionId, u8)> {
@@ -778,7 +877,7 @@ impl State {
             }
         }
         let mut out = Vec::with_capacity(self.sessions.len());
-        for block in blocks.into_values().chain(std::iter::once(ungrouped)) {
+        for (name, block) in blocks.into_iter().chain(std::iter::once(("", ungrouped))) {
             let mut roots = Vec::new();
             let mut children: BTreeMap<SessionId, Vec<SessionId>> = BTreeMap::new();
             for s in &block {
@@ -786,6 +885,14 @@ impl State {
                     Some(p) => children.entry(p).or_default().push(s.info.id),
                     None => roots.push(s.info.id),
                 }
+            }
+            if let Some(order) = self.tab_order.get(name) {
+                roots.sort_by_key(|id| {
+                    (
+                        order.iter().position(|t| t == id).unwrap_or(usize::MAX),
+                        *id,
+                    )
+                });
             }
             let mut stack: Vec<_> = roots.into_iter().rev().map(|id| (id, 0u8)).collect();
             while let Some((id, depth)) = stack.pop() {
@@ -827,21 +934,119 @@ impl State {
         }
     }
 
-    /// Sessions shown in the centre, in pane order. Focus: the focused one. Grid: the focused
-    /// session and the ones after it by id, up to four (the last four when fewer follow).
-    pub fn visible(&self) -> Vec<SessionId> {
-        let Some(f) = self.focused.filter(|f| self.sessions.contains_key(f)) else {
-            return Vec::new();
-        };
-        match self.layout {
-            LayoutMode::Focus => vec![f],
-            LayoutMode::Grid => {
-                let ids: Vec<_> = self.sessions.keys().copied().collect();
-                let i = ids.iter().position(|id| *id == f).unwrap_or(0);
-                let start = i.min(ids.len().saturating_sub(GRID_MAX));
-                ids[start..].iter().copied().take(GRID_MAX).collect()
+    /// Group of the focused session (`""` when ungrouped); `None` without a focused session.
+    fn active_project(&self) -> Option<String> {
+        let s = self.sessions.get(&self.focused?)?;
+        Some(s.info.group.clone().unwrap_or_default())
+    }
+
+    /// The top-level tab that `id` belongs to: itself, or the ancestor a sub-agent hangs from.
+    pub fn top_level_of(&self, id: SessionId) -> Option<SessionId> {
+        let mut cur = self.sessions.get(&id)?;
+        for _ in 0..self.sessions.len() {
+            match self.parent_in_group(cur) {
+                Some(p) => cur = self.sessions.get(&p)?,
+                None => return Some(cur.info.id),
             }
         }
+        None
+    }
+
+    /// Moves the top-level tab of `id` in the active project before the top-level tab of `before`
+    /// (`None`: to the end). Sub-agents travel with their parent. Does nothing when either session
+    /// is unknown or not in the active project, or the order would not change.
+    pub fn move_tab(&mut self, id: SessionId, before: Option<SessionId>) {
+        let Some(project) = self.active_project() else {
+            return;
+        };
+        let depths: BTreeMap<SessionId, u8> = self.sidebar_order().into_iter().collect();
+        let in_project = |s: &Self, t: SessionId| {
+            s.sessions
+                .get(&t)
+                .is_some_and(|x| x.info.group.as_deref().unwrap_or_default() == project)
+        };
+        let Some(source) = self.top_level_of(id).filter(|t| in_project(self, *t)) else {
+            return;
+        };
+        let before = match before {
+            None => None,
+            Some(b) => match self.top_level_of(b).filter(|t| in_project(self, *t)) {
+                Some(t) => Some(t),
+                None => return,
+            },
+        };
+        let current: Vec<SessionId> = self
+            .project_tabs(&project)
+            .into_iter()
+            .filter(|t| depths.get(t) == Some(&0))
+            .collect();
+        let mut order = current.clone();
+        order.retain(|t| *t != source);
+        let at = before
+            .and_then(|b| order.iter().position(|t| *t == b))
+            .unwrap_or(order.len());
+        order.insert(at, source);
+        if order != current {
+            self.tab_order.insert(project, order);
+            self.layouts_changed += 1;
+        }
+    }
+
+    /// The sessions of `project` in sidebar order (`""` is the ungrouped ones).
+    pub fn project_tabs(&self, project: &str) -> Vec<SessionId> {
+        self.sidebar_order()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| {
+                self.sessions
+                    .get(id)
+                    .is_some_and(|s| s.info.group.as_deref().unwrap_or_default() == project)
+            })
+            .collect()
+    }
+
+    /// Records the panes' area, the gap between panes and the smallest pane, in physical pixels.
+    /// A preset layout drops panes that would not fit.
+    pub fn set_layout_area(&mut self, area: Rect, gap: f32, min: (f32, f32)) {
+        self.area = Some((area, gap, min));
+    }
+
+    /// Split tree of the active project. A custom tree loses the leaves that no longer belong to
+    /// the project; a preset is rebuilt from the project's tabs.
+    pub fn current_tree(&self) -> Option<Node> {
+        let project = self.active_project()?;
+        let tabs = self.project_tabs(&project);
+        let l = self.layouts.get(&project).cloned().unwrap_or_default();
+        if l.custom
+            && let Some(mut root) = l.root
+        {
+            for leaf in layout::leaves(&root) {
+                if !tabs.contains(&leaf) {
+                    match layout::remove(root, leaf) {
+                        Some(r) => root = r,
+                        None => return self.preset_tree(l.preset, &tabs),
+                    }
+                }
+            }
+            return Some(root);
+        }
+        self.preset_tree(l.preset, &tabs)
+    }
+
+    fn preset_tree(&self, preset: Preset, tabs: &[SessionId]) -> Option<Node> {
+        match self.area {
+            Some((area, gap, min)) => {
+                layout::build_fitting(preset, tabs, self.focused, area, gap, min)
+            }
+            None => layout::build(preset, tabs, self.focused, MAX_PANES),
+        }
+    }
+
+    /// Sessions shown in the centre, in pane order: the panes of the active project's layout.
+    pub fn visible(&self) -> Vec<SessionId> {
+        self.current_tree()
+            .map(|t| layout::leaves(&t))
+            .unwrap_or_default()
     }
 
     /// Attaches visible sessions that are not attached and detaches the ones that left the view.
@@ -878,8 +1083,15 @@ impl State {
         out
     }
 
+    /// While frozen, [`State::resize_visible`] only records the sizes the layout asks for. Nothing
+    /// is applied on unfreezing: the next `resize_visible` sends one `Resize` per pane whose size
+    /// changed, which is how a divider drag resizes the terminals once, on release.
+    pub fn set_resize_frozen(&mut self, frozen: bool) {
+        self.resize_frozen = frozen;
+    }
+
     /// Applies the pane sizes of the layout (`sizes` in [`State::visible`] order). Visible
-    /// sessions whose size changed are resized locally and on the host.
+    /// sessions whose size changed are resized locally and on the host, unless frozen.
     pub fn resize_visible(&mut self, sizes: &[(SessionId, Size)]) -> Vec<ClientMsg> {
         let visible = self.visible();
         let mut out = Vec::new();
@@ -891,7 +1103,7 @@ impl State {
                 continue;
             };
             s.desired = Some(*size);
-            if s.size != *size {
+            if !self.resize_frozen && s.size != *size {
                 s.size = *size;
                 if let Some(e) = s.engine.as_mut() {
                     e.resize(size.cols, size.rows);
@@ -912,7 +1124,9 @@ impl State {
         if !self.sessions.contains_key(&id) || self.focused == Some(id) {
             return false;
         }
+        let prev = self.focused;
         self.focused = Some(id);
+        self.place_focus(prev);
         self.selection = None;
         self.drag = None;
         self.close_search_if_orphaned();
@@ -954,12 +1168,156 @@ impl State {
         self.focus(ids[next])
     }
 
-    /// Switches between focus and grid layouts.
-    pub fn toggle_layout(&mut self) {
-        self.layout = match self.layout {
-            LayoutMode::Focus => LayoutMode::Grid,
-            LayoutMode::Grid => LayoutMode::Focus,
+    /// Next preset for the active project; the layout is rebuilt from it.
+    pub fn cycle_preset(&mut self) {
+        self.layouts_changed += 1;
+        if let Some(l) = self.active_layout_mut() {
+            let next = l.preset.next();
+            *l = Layout {
+                preset: next,
+                custom: false,
+                root: None,
+            };
+        }
+    }
+
+    /// Applies `preset` to the active project, dropping any custom arrangement.
+    pub fn set_preset(&mut self, preset: Preset) {
+        self.layouts_changed += 1;
+        if let Some(l) = self.active_layout_mut() {
+            *l = Layout {
+                preset,
+                custom: false,
+                root: None,
+            };
+        }
+    }
+
+    /// Stores a hand-made tree for the active project; it keeps its shape from now on.
+    pub fn set_custom_tree(&mut self, root: Node) {
+        self.layouts_changed += 1;
+        if let Some(l) = self.active_layout_mut() {
+            l.custom = true;
+            l.root = Some(root);
+        }
+    }
+
+    /// Docks `source` (a pane or a hidden tab of the active project) on `target` and focuses it:
+    /// beside it for an edge, in its place (a swap, when `source` is a pane) for the centre.
+    /// Returns false, changing nothing, when there is no tree, `source` or `target` do not belong
+    /// to it, the result would show more than [`MAX_PANES`] panes, or an edge drop would push a
+    /// pane below the minimum size.
+    pub fn dock(&mut self, source: SessionId, target: SessionId, zone: DropZone) -> bool {
+        let Some(tree) = self.current_tree() else {
+            return false;
         };
+        if source == target
+            || !layout::contains(&tree, target)
+            || !self.project_tabs_of_active().contains(&source)
+        {
+            return false;
+        }
+        let docked = layout::dock(tree, source, target, zone);
+        let edge = matches!(zone, DropZone::Edge(_));
+        if layout::leaves(&docked).len() > MAX_PANES || (edge && !self.fits(&docked)) {
+            return false;
+        }
+        self.set_custom_tree(docked);
+        self.focus(source);
+        true
+    }
+
+    /// Prepares the layout for a split: it becomes custom, so the session that is about to be
+    /// created lands on `side` of the pane that asked for it. Call after
+    /// [`State::new_session_spec`]. Does nothing when no session was asked for.
+    pub fn split_pending(&mut self, side: Side) {
+        let Some((_, s)) = self.pending_place.as_mut() else {
+            return;
+        };
+        *s = side;
+        let custom = self
+            .active_project()
+            .and_then(|p| self.layouts.get(&p))
+            .is_some_and(|l| l.custom);
+        if !custom && let Some(tree) = self.current_tree() {
+            self.set_custom_tree(tree);
+        }
+    }
+
+    fn project_tabs_of_active(&self) -> Vec<SessionId> {
+        self.active_project()
+            .map(|p| self.project_tabs(&p))
+            .unwrap_or_default()
+    }
+
+    /// Whether every pane of `tree` reaches the minimum size; true while the area is unknown.
+    fn fits(&self, tree: &Node) -> bool {
+        let Some((area, gap, min)) = self.area else {
+            return true;
+        };
+        layout::rects(tree, area, gap)
+            .iter()
+            .all(|(_, r)| r.w >= min.0 && r.h >= min.1)
+    }
+
+    /// Counts layout changes since the state was created; compare two readings to see whether
+    /// anything changed.
+    pub fn layouts_changed(&self) -> u64 {
+        self.layouts_changed
+    }
+
+    /// What `layouts.json` should hold: the live layouts plus the saved ones of projects with no
+    /// session yet.
+    pub fn layouts_snapshot(&self) -> SavedFile {
+        let mut file = layout_store::to_saved(&self.layouts, &self.tab_order, |id| {
+            self.sessions.get(&id).map(|s| s.info.name.clone())
+        });
+        for (project, saved) in &self.unrestored {
+            file.projects
+                .entry(project.clone())
+                .or_insert_with(|| saved.clone());
+        }
+        file
+    }
+
+    /// Keeps `saved` until the first full session list, which is when the sessions to match are
+    /// known.
+    pub fn set_saved_layouts(&mut self, saved: SavedFile) {
+        self.unrestored = saved.projects;
+        self.restore_pending = true;
+    }
+
+    fn restore_saved_layouts(&mut self) {
+        if !std::mem::take(&mut self.restore_pending) {
+            return;
+        }
+        let sessions: Vec<_> = self
+            .sessions
+            .values()
+            .map(|s| (s.info.id, s.info.group.clone(), s.info.name.clone()))
+            .collect();
+        let has = |p: &str| {
+            sessions
+                .iter()
+                .any(|(_, g, _)| g.as_deref().unwrap_or("") == p)
+        };
+        for project in self.unrestored.keys().cloned().collect::<Vec<_>>() {
+            if has(&project)
+                && let Some(saved) = self.unrestored.remove(&project)
+            {
+                let l = layout_store::restore(&saved, &project, &sessions);
+                let order = layout_store::restore_order(&saved, &project, &sessions);
+                if !order.is_empty() {
+                    self.tab_order.insert(project.clone(), order);
+                }
+                self.layouts.insert(project, l);
+            }
+        }
+    }
+
+    fn active_layout_mut(&mut self) -> Option<&mut Layout> {
+        let project = self.active_project()?;
+        Some(self.layouts.entry(project).or_default())
     }
 
     /// Shows or hides the right panel.
@@ -1020,6 +1378,7 @@ impl State {
         };
         let group = group.map(str::to_owned);
         self.pending_focus = Some((group.clone(), name.clone()));
+        self.pending_place = self.focused.map(|f| (f, Side::Down));
         let cwd = cwd.map(str::trim).filter(|c| !c.is_empty());
         let cwd = match (&kind, cwd) {
             // A new session starts in the user's home, not wherever the app happens to have been
@@ -1561,7 +1920,9 @@ impl State {
         if let Some(s) = focused.and_then(|f| self.sessions.get_mut(&f)) {
             s.bell = false;
         }
-        let visible = self.visible();
+        let tree = self.current_tree();
+        let visible = tree.as_ref().map(layout::leaves).unwrap_or_default();
+        let tab_bar = self.tab_bar(&visible);
 
         let sessions: Vec<SessionRow> = self
             .sidebar_order()
@@ -1745,7 +2106,8 @@ impl State {
                 .as_ref()
                 .map_or_else(String::new, |w| w.name.clone()),
             host: self.host.clone(),
-            layout: self.layout,
+            layout: tree,
+            tab_bar,
             projects,
             sessions,
             panes,
@@ -1761,7 +2123,42 @@ impl State {
             search: self.search.as_ref().map(Search::view),
             // The app fills this in, like the palette.
             update: UpdateView::default(),
+            // Both belong to the app, which owns the mouse drag and the picker.
+            drop_preview: None,
+            tab_insert: None,
+            picker: None,
         }
+    }
+
+    /// The tab bar of the active project; `visible` are the tabs in its layout.
+    fn tab_bar(&self, visible: &[SessionId]) -> Option<TabBarView> {
+        let project = self.active_project()?;
+        let l = self.layouts.get(&project).cloned().unwrap_or_default();
+        let grouped = !project.is_empty();
+        let depths: BTreeMap<SessionId, u8> = self.sidebar_order().into_iter().collect();
+        let tabs = self
+            .project_tabs(&project)
+            .into_iter()
+            .filter_map(|id| {
+                let s = self.sessions.get(&id)?;
+                Some(TabView {
+                    id,
+                    name: s.info.name.clone(),
+                    dot: self.dot_status_agent(s).0,
+                    depth: depths.get(&id).copied().unwrap_or(0),
+                    hidden: !visible.contains(&id),
+                    focused: self.focused == Some(id),
+                })
+            })
+            .collect();
+        Some(TabBarView {
+            monogram: monogram(&project),
+            color: grouped.then(|| self.project_color(&project)),
+            project,
+            tabs,
+            preset: l.preset,
+            custom: l.custom,
+        })
     }
 
     /// Sidebar blocks for `rows`, which are in [`State::sidebar_order`].
@@ -2060,6 +2457,7 @@ mod tests {
         st.apply(HostMsg::Sessions(
             (1..=n).map(|i| info(i, &format!("s{i}"))).collect(),
         ));
+        st.set_preset(Preset::Focus);
         st
     }
 
@@ -2175,20 +2573,366 @@ mod tests {
         assert_eq!(pane(&mut st).program_title, None);
     }
 
+    fn group_state(sessions: Vec<SessionInfo>) -> State {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(sessions));
+        st
+    }
+
+    fn two_projects() -> State {
+        group_state(vec![
+            ginfo(1, "a1", Some("a")),
+            ginfo(2, "a2", Some("a")),
+            ginfo(3, "b1", Some("b")),
+            ginfo(4, "b2", Some("b")),
+            ginfo(5, "b3", Some("b")),
+        ])
+    }
+
+    fn created(st: &mut State, info: SessionInfo) {
+        st.apply(HostMsg::SessionCreated(info));
+    }
+
+    /// A custom layout of `ids` side by side for the active project.
+    fn make_custom(st: &mut State, ids: &[u64]) {
+        let leaves: Vec<_> = ids.iter().map(|i| Node::Leaf(sid(*i))).collect();
+        st.set_custom_tree(
+            layout::normalize(Node::Split {
+                axis: layout::Axis::Row,
+                weights: vec![1.0; leaves.len()],
+                children: leaves,
+            })
+            .unwrap(),
+        );
+    }
+
     #[test]
-    fn grid_layout_shows_four_including_the_focused() {
-        let mut st = with_sessions(5);
-        st.layout = LayoutMode::Grid;
-        assert_eq!(st.visible(), vec![sid(1), sid(2), sid(3), sid(4)]);
+    fn visible_only_holds_the_active_projects_tabs() {
+        let mut st = two_projects();
+        assert_eq!(st.visible(), vec![sid(1), sid(2)]);
+        assert!(st.focus(sid(4)));
+        assert_eq!(st.visible(), vec![sid(3), sid(4), sid(5)]);
+    }
+
+    #[test]
+    fn each_project_keeps_its_own_preset() {
+        let mut st = two_projects();
+        st.set_preset(Preset::Columns);
+        st.focus(sid(3));
+        assert_eq!(st.layouts.get("a").map(|l| l.preset), Some(Preset::Columns));
+        st.set_preset(Preset::Focus);
+        assert_eq!(st.visible(), vec![sid(3)]);
+        st.focus(sid(1));
+        assert_eq!(
+            st.view_model(Instant::now()).tab_bar.unwrap().preset,
+            Preset::Columns
+        );
         st.focus(sid(5));
+        assert_eq!(st.visible(), vec![sid(5)]);
+    }
+
+    #[test]
+    fn a_preset_with_more_tabs_than_the_cap_keeps_the_focused_one() {
+        let mut st = with_sessions(8);
+        st.set_preset(Preset::Columns);
+        assert_eq!(st.visible().len(), MAX_PANES);
+        st.focus(sid(8));
         let v = st.visible();
-        assert_eq!(v.len(), 4);
-        assert!(v.contains(&sid(5)));
-        st.focus(sid(2));
-        assert_eq!(st.visible(), vec![sid(2), sid(3), sid(4), sid(5)]);
-        // Three sessions: all of them.
+        assert_eq!(v.len(), MAX_PANES);
+        assert!(v.contains(&sid(8)));
+    }
+
+    #[test]
+    fn cycle_preset_resets_a_custom_layout() {
         let mut st = with_sessions(3);
-        st.layout = LayoutMode::Grid;
+        st.set_preset(Preset::Grid);
+        make_custom(&mut st, &[1, 3]);
+        assert_eq!(st.visible(), vec![sid(1), sid(3)]);
+        st.cycle_preset();
+        let l = st.layouts.get("").unwrap();
+        assert_eq!(
+            (l.preset, l.custom, l.root.clone()),
+            (Preset::Focus, false, None)
+        );
+        assert_eq!(st.visible(), vec![sid(1)]);
+    }
+
+    #[test]
+    fn focusing_a_hidden_tab_replaces_the_focused_pane() {
+        let mut st = with_sessions(4);
+        st.set_preset(Preset::Grid);
+        make_custom(&mut st, &[1, 2]);
+        assert!(st.focus(sid(2)));
+        assert!(st.focus(sid(4)));
+        assert_eq!(st.visible(), vec![sid(1), sid(4)]);
+        let vm = st.view_model(Instant::now());
+        let hidden: Vec<_> = vm
+            .tab_bar
+            .unwrap()
+            .tabs
+            .iter()
+            .filter(|t| t.hidden)
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(hidden, vec![sid(2), sid(3)]);
+    }
+
+    #[test]
+    fn a_new_tab_here_lands_below_its_source() {
+        let mut st = with_sessions(2);
+        make_custom(&mut st, &[1, 2]);
+        st.focus(sid(1));
+        st.new_session_spec("linux", "sh", None, Some("n"), None, None);
+        created(&mut st, info(3, "n"));
+        assert_eq!(st.focused, Some(sid(3)));
+        assert_eq!(st.visible(), vec![sid(1), sid(3), sid(2)]);
+        let Some(Node::Split { axis, children, .. }) = st.current_tree() else {
+            panic!("a split")
+        };
+        assert_eq!(axis, layout::Axis::Row);
+        assert!(matches!(
+            &children[0],
+            Node::Split {
+                axis: layout::Axis::Column,
+                ..
+            }
+        ));
+        assert_eq!(st.pending_place, None);
+    }
+
+    #[test]
+    fn a_sub_agent_lands_below_its_parent_and_other_tabs_stay_hidden() {
+        let mut st = group_state(vec![ginfo(1, "p", Some("g")), ginfo(2, "q", Some("g"))]);
+        st.set_preset(Preset::Grid);
+        make_custom(&mut st, &[1, 2]);
+        created(&mut st, child(3, "sub", "g", 2));
+        assert_eq!(st.visible(), vec![sid(1), sid(2), sid(3)]);
+        created(&mut st, ginfo(4, "other", Some("g")));
+        assert_eq!(st.visible(), vec![sid(1), sid(2), sid(3)]);
+        assert!(st.project_tabs("g").contains(&sid(4)));
+    }
+
+    fn custom_layout(st: &State) -> bool {
+        st.layouts.values().any(|l| l.custom)
+    }
+
+    #[test]
+    fn a_split_opens_the_new_tab_on_the_chosen_side_and_makes_the_layout_custom() {
+        for (side, order, nested) in [
+            (Side::Left, [3, 1, 2], false),
+            (Side::Right, [1, 3, 2], false),
+            (Side::Up, [3, 1, 2], true),
+            (Side::Down, [1, 3, 2], true),
+        ] {
+            let mut st = with_sessions(2);
+            st.set_preset(Preset::Columns);
+            assert!(!custom_layout(&st));
+            st.focus(sid(1));
+            st.new_session_spec("linux", "sh", None, Some("n"), None, None);
+            st.split_pending(side);
+            assert!(custom_layout(&st), "{side:?}");
+            created(&mut st, info(3, "n"));
+            assert_eq!(st.focused, Some(sid(3)));
+            assert_eq!(st.visible(), order.map(sid).to_vec(), "{side:?}");
+            let Some(Node::Split { children, .. }) = st.current_tree() else {
+                panic!("a split")
+            };
+            let column = |n: &Node| {
+                matches!(
+                    n,
+                    Node::Split {
+                        axis: layout::Axis::Column,
+                        ..
+                    }
+                )
+            };
+            assert_eq!(column(&children[0]), nested, "{side:?}");
+        }
+    }
+
+    #[test]
+    fn a_split_without_a_pending_session_changes_nothing() {
+        let mut st = with_sessions(2);
+        st.set_preset(Preset::Columns);
+        st.split_pending(Side::Left);
+        assert!(!custom_layout(&st));
+    }
+
+    #[test]
+    fn docking_on_an_edge_moves_the_pane_and_the_centre_swaps_two() {
+        let mut st = with_sessions(4);
+        st.set_preset(Preset::Grid);
+        assert!(st.dock(sid(4), sid(1), DropZone::Edge(Side::Left)));
+        assert!(custom_layout(&st));
+        assert_eq!(st.visible(), vec![sid(4), sid(1), sid(2), sid(3)]);
+        assert_eq!(st.focused, Some(sid(4)));
+        assert!(st.dock(sid(2), sid(3), DropZone::Centre));
+        assert_eq!(st.visible(), vec![sid(4), sid(1), sid(3), sid(2)]);
+        assert_eq!(st.focused, Some(sid(2)));
+    }
+
+    #[test]
+    fn a_hidden_tab_dropped_on_an_edge_joins_the_layout() {
+        let mut st = with_sessions(3);
+        make_custom(&mut st, &[1, 2]);
+        assert!(st.dock(sid(3), sid(1), DropZone::Edge(Side::Right)));
+        assert_eq!(st.visible(), vec![sid(1), sid(3), sid(2)]);
+        assert_eq!(st.focused, Some(sid(3)));
+    }
+
+    #[test]
+    fn a_hidden_tab_dropped_on_the_centre_takes_the_place() {
+        let mut st = with_sessions(3);
+        make_custom(&mut st, &[1, 2]);
+        assert!(st.dock(sid(3), sid(2), DropZone::Centre));
+        assert_eq!(st.visible(), vec![sid(1), sid(3)]);
+    }
+
+    #[test]
+    fn docking_refuses_what_would_break_the_layout_limits() {
+        let mut st = with_sessions(7);
+        st.set_preset(Preset::Columns);
+        assert_eq!(st.visible().len(), MAX_PANES);
+        assert!(!st.dock(sid(7), sid(1), DropZone::Edge(Side::Left)));
+        assert!(!custom_layout(&st));
+        assert!(!st.dock(sid(1), sid(1), DropZone::Centre));
+        assert!(!st.dock(sid(1), sid(99), DropZone::Centre));
+
+        let mut small = with_sessions(3);
+        make_custom(&mut small, &[1, 2]);
+        let area = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 100.0,
+        };
+        small.set_layout_area(area, 8.0, (90.0, 50.0));
+        assert!(!small.dock(sid(3), sid(1), DropZone::Edge(Side::Right)));
+        assert_eq!(small.visible(), vec![sid(1), sid(2)]);
+        assert!(small.dock(sid(3), sid(1), DropZone::Centre));
+    }
+
+    #[test]
+    fn saved_layouts_are_restored_with_the_first_session_list() {
+        use crate::layout_store::SavedNode;
+        let leaf = |id, name: &str| SavedNode::Leaf {
+            id,
+            name: name.into(),
+        };
+        let custom = SavedLayout {
+            preset: Preset::Grid,
+            custom: true,
+            root: Some(SavedNode::Split {
+                axis: layout::Axis::Row,
+                weights: vec![0.7, 0.3],
+                children: vec![leaf(40, "p"), leaf(41, "q")],
+            }),
+            order: Vec::new(),
+        };
+        let mut file = SavedFile::default();
+        file.projects.insert("g".into(), custom.clone());
+        file.projects.insert("later".into(), custom.clone());
+        let mut st = State::new();
+        st.set_saved_layouts(file);
+        assert_eq!(st.layouts_snapshot().projects.len(), 2);
+
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "q", Some("g")),
+            ginfo(2, "p", Some("g")),
+            ginfo(3, "z", Some("g")),
+        ]));
+        let l = st.layouts.get("g").unwrap();
+        assert!(l.custom);
+        assert_eq!(
+            layout::leaves(l.root.as_ref().unwrap()),
+            vec![sid(2), sid(1)]
+        );
+        assert_eq!(st.layouts_changed(), 0);
+
+        let snap = st.layouts_snapshot();
+        assert!(snap.projects["g"].custom);
+        assert_eq!(snap.projects["later"], custom);
+
+        let mut again = State::new();
+        again.apply(HostMsg::Sessions(vec![ginfo(1, "q", Some("g"))]));
+        again.set_saved_layouts(snap);
+        again.apply(HostMsg::Sessions(vec![ginfo(1, "q", Some("g"))]));
+        assert!(again.layouts.contains_key("g"));
+    }
+
+    #[test]
+    fn every_layout_change_moves_the_counter() {
+        let mut st = with_sessions(3);
+        let n0 = st.layouts_changed();
+        st.set_preset(Preset::Columns);
+        let n1 = st.layouts_changed();
+        assert!(n1 > n0);
+        st.cycle_preset();
+        let n2 = st.layouts_changed();
+        assert!(n2 > n1);
+        st.set_custom_tree(Node::Leaf(sid(1)));
+        let n3 = st.layouts_changed();
+        assert!(n3 > n2);
+        st.apply(HostMsg::SessionRemoved { session: sid(3) });
+        assert!(st.layouts_changed() > n3);
+    }
+
+    #[test]
+    fn removing_a_session_removes_its_leaf_and_an_empty_tree_goes_back_to_the_preset() {
+        let mut st = with_sessions(3);
+        st.set_preset(Preset::Grid);
+        make_custom(&mut st, &[1, 2]);
+        st.apply(HostMsg::SessionRemoved { session: sid(2) });
+        assert_eq!(st.visible(), vec![sid(1)]);
+        assert!(st.layouts.get("").unwrap().custom);
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        let l = st.layouts.get("").unwrap();
+        assert!(!l.custom && l.root.is_none());
+        assert_eq!(st.visible(), vec![sid(3)]);
+    }
+
+    #[test]
+    fn the_tab_bar_marks_hidden_and_focused_tabs() {
+        let mut st = group_state(vec![
+            ginfo(1, "a", Some("g")),
+            child(2, "sub", "g", 1),
+            ginfo(3, "c", Some("g")),
+        ]);
+        assert!(st.view_model(Instant::now()).tab_bar.is_some());
+        st.set_preset(Preset::Focus);
+        st.focus(sid(3));
+        let bar = st.view_model(Instant::now()).tab_bar.unwrap();
+        assert_eq!((bar.project.as_str(), bar.monogram.as_str()), ("g", "G"));
+        assert!(bar.color.is_some() && !bar.custom);
+        let rows: Vec<_> = bar
+            .tabs
+            .iter()
+            .map(|t| (t.id, t.depth, t.hidden, t.focused))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (sid(1), 0, true, false),
+                (sid(2), 1, true, false),
+                (sid(3), 0, false, true),
+            ]
+        );
+        let ungrouped = with_sessions(1).view_model(Instant::now()).tab_bar.unwrap();
+        assert!(ungrouped.project.is_empty() && ungrouped.color.is_none());
+        assert!(State::new().view_model(Instant::now()).tab_bar.is_none());
+    }
+
+    #[test]
+    fn a_preset_drops_panes_that_do_not_fit_the_area() {
+        let mut st = with_sessions(4);
+        st.set_preset(Preset::Columns);
+        let area = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 320.0,
+            h: 400.0,
+        };
+        st.set_layout_area(area, 4.0, (100.0, 50.0));
         assert_eq!(st.visible().len(), 3);
     }
 
@@ -2274,6 +3018,44 @@ mod tests {
     }
 
     #[test]
+    fn frozen_resizes_are_only_recorded_and_the_next_pass_sends_the_changed_panes() {
+        let mut st = with_sessions(2);
+        st.set_preset(Preset::Columns);
+        st.sync_attachments();
+        st.apply(snapshot(1, 1, "a"));
+        let wide = Size {
+            cols: 100,
+            rows: 30,
+        };
+        let narrow = Size { cols: 60, rows: 30 };
+        assert_eq!(
+            st.resize_visible(&[(sid(1), wide), (sid(2), wide)]).len(),
+            2
+        );
+
+        st.set_resize_frozen(true);
+        assert!(
+            st.resize_visible(&[(sid(1), narrow), (sid(2), wide)])
+                .is_empty()
+        );
+        let e = st.sessions[&sid(1)].engine.as_ref().unwrap();
+        assert_eq!(e.size(), (100, 30));
+
+        st.set_resize_frozen(false);
+        assert!(st.resize_visible(&[]).is_empty());
+        let out = st.resize_visible(&[(sid(1), narrow), (sid(2), wide)]);
+        assert_eq!(
+            out,
+            vec![ClientMsg::Resize {
+                session: sid(1),
+                size: narrow
+            }]
+        );
+        let e = st.sessions[&sid(1)].engine.as_ref().unwrap();
+        assert_eq!(e.size(), (60, 30));
+    }
+
+    #[test]
     fn snapshot_is_resized_to_the_layout_size() {
         let mut st = with_sessions(1);
         st.sync_attachments();
@@ -2337,6 +3119,7 @@ mod tests {
             info(2, "plain"),
             ginfo(3, "web", Some("ws")),
         ]));
+        st.set_preset(Preset::Focus);
         st.apply(HostMsg::Agents(vec![agent(1, 1, AgentState::Idle)]));
         st.apply(HostMsg::AgentState {
             agent: AgentId(1),
@@ -2482,8 +3265,8 @@ mod tests {
         assert_eq!(st.focused, Some(sid(3)));
         st.focus_next(1);
         assert_eq!(st.focused, Some(sid(1)));
-        st.toggle_layout();
-        assert_eq!(st.layout, LayoutMode::Grid);
+        st.cycle_preset();
+        assert_eq!(st.visible().len(), 3);
         st.toggle_right_panel();
         assert!(!st.show_right_panel);
         assert_eq!(
@@ -3104,7 +3887,7 @@ mod tests {
     #[test]
     fn bell_on_a_visible_unfocused_pane_flashes_and_marks() {
         let mut st = attached(2);
-        st.layout = LayoutMode::Grid;
+        st.set_preset(Preset::Grid);
         let at = Instant::now();
         rings(&mut st, 2, at);
         let vm = st.view_model(at);
@@ -3137,7 +3920,7 @@ mod tests {
     #[test]
     fn flash_deadline_is_the_earliest_flash_still_on_screen() {
         let mut st = attached(2);
-        st.layout = LayoutMode::Grid;
+        st.set_preset(Preset::Grid);
         let at = Instant::now();
         assert_eq!(st.flash_deadline(at), None);
         rings(&mut st, 2, at + Duration::from_millis(50));
@@ -3407,6 +4190,110 @@ mod tests {
         );
         let ids: Vec<u64> = st.ordered_ids().into_iter().map(|i| i.0).collect();
         assert_eq!(ids, [3, 4, 6, 7, 8, 5, 2, 1]);
+    }
+
+    fn tab_state() -> State {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "a", Some("g")),
+            ginfo(2, "b", Some("g")),
+            ginfo(3, "c", Some("g")),
+            child(4, "sub", "g", 1),
+            ginfo(5, "other", Some("h")),
+        ]));
+        st.focus(sid(1));
+        st
+    }
+
+    fn tabs_of(st: &State, project: &str) -> Vec<u64> {
+        st.project_tabs(project).into_iter().map(|i| i.0).collect()
+    }
+
+    #[test]
+    fn move_tab_puts_a_tab_before_another_or_last() {
+        let mut st = tab_state();
+        assert_eq!(tabs_of(&st, "g"), [1, 4, 2, 3]);
+        st.move_tab(sid(3), Some(sid(1)));
+        assert_eq!(tabs_of(&st, "g"), [3, 1, 4, 2]);
+        st.move_tab(sid(3), None);
+        assert_eq!(tabs_of(&st, "g"), [1, 4, 2, 3]);
+        st.move_tab(sid(1), None);
+        assert_eq!(tabs_of(&st, "g"), [2, 3, 1, 4]);
+        st.move_tab(sid(1), Some(sid(3)));
+        assert_eq!(tabs_of(&st, "g"), [2, 1, 4, 3]);
+    }
+
+    #[test]
+    fn a_sub_agent_moves_with_its_parent_and_a_child_target_means_its_parent() {
+        let mut st = tab_state();
+        st.move_tab(sid(4), Some(sid(2)));
+        assert_eq!(tabs_of(&st, "g"), [1, 4, 2, 3]);
+        st.move_tab(sid(3), Some(sid(4)));
+        assert_eq!(tabs_of(&st, "g"), [3, 1, 4, 2]);
+        assert_eq!(st.top_level_of(sid(4)), Some(sid(1)));
+        assert_eq!(st.top_level_of(sid(2)), Some(sid(2)));
+        assert_eq!(st.top_level_of(sid(99)), None);
+    }
+
+    #[test]
+    fn move_tab_ignores_no_ops_and_other_projects() {
+        let mut st = tab_state();
+        let n = st.layouts_changed();
+        st.move_tab(sid(1), Some(sid(2)));
+        st.move_tab(sid(3), None);
+        st.move_tab(sid(5), None);
+        st.move_tab(sid(1), Some(sid(5)));
+        st.move_tab(sid(99), None);
+        assert_eq!(st.layouts_changed(), n);
+        assert_eq!(tabs_of(&st, "g"), [1, 4, 2, 3]);
+        assert_eq!(tabs_of(&st, "h"), [5]);
+        st.move_tab(sid(3), Some(sid(1)));
+        assert!(st.layouts_changed() > n);
+    }
+
+    #[test]
+    fn the_sidebar_the_tab_bar_and_the_presets_follow_the_tab_order() {
+        let mut st = tab_state();
+        st.set_preset(Preset::Columns);
+        st.move_tab(sid(3), Some(sid(1)));
+        let ids: Vec<u64> = st.ordered_ids().into_iter().map(|i| i.0).collect();
+        assert_eq!(ids, [3, 1, 4, 2, 5]);
+        let bar: Vec<u64> = st
+            .view_model(Instant::now())
+            .tab_bar
+            .unwrap()
+            .tabs
+            .iter()
+            .map(|t| t.id.0)
+            .collect();
+        assert_eq!(bar, [3, 1, 4, 2]);
+        let leaves: Vec<u64> = st.visible().into_iter().map(|i| i.0).collect();
+        assert_eq!(leaves, [3, 1, 4, 2]);
+    }
+
+    #[test]
+    fn a_removed_session_leaves_the_tab_order() {
+        let mut st = tab_state();
+        st.move_tab(sid(3), Some(sid(1)));
+        st.apply(HostMsg::SessionRemoved { session: sid(3) });
+        assert_eq!(tabs_of(&st, "g"), [1, 4, 2]);
+        let saved = st.layouts_snapshot();
+        assert!(saved.projects["g"].order.iter().all(|t| t.id != 3));
+    }
+
+    #[test]
+    fn the_tab_order_survives_a_restart_by_name() {
+        let mut st = tab_state();
+        st.move_tab(sid(3), Some(sid(1)));
+        let snap = st.layouts_snapshot();
+        let mut again = State::new();
+        again.set_saved_layouts(snap);
+        again.apply(HostMsg::Sessions(vec![
+            ginfo(11, "a", Some("g")),
+            ginfo(12, "b", Some("g")),
+            ginfo(13, "c", Some("g")),
+        ]));
+        assert_eq!(tabs_of(&again, "g"), [13, 11, 12]);
     }
 
     #[test]
