@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude (orchestrator), claude-sonnet (implementer K)
 pr: pending
-version: unreleased
+version: v0.2.1
 ---
 
 # Copy on select and Ctrl+Insert / Shift+Insert
