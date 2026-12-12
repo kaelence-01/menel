@@ -524,3 +524,301 @@ fn error_block_wraps_when_narrow_and_stops_at_four_lines() {
     assert_eq!(c.frame.texts.len(), 4);
     assert!(c.frame.texts.last().unwrap().text.ends_with('…'));
 }
+
+fn border_of(c: &Canvas<'_>, i: usize) -> Option<Rgba> {
+    c.frame.rects[i].border.map(|b| b.color)
+}
+
+#[test]
+fn text_field_border_follows_its_state() {
+    for (focused, error, want) in [
+        (false, false, NEBULA),
+        (true, false, CYAN),
+        (false, true, FAILED),
+        (true, true, FAILED),
+    ] {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, VOID, &mut m);
+        let r = text_field(
+            &mut c,
+            rect(10.0, 10.0, 200.0, size::FIELD_H),
+            "x",
+            "",
+            focused,
+            error,
+        );
+        assert_eq!(border_of(&c, 0), Some(want), "{focused} {error}");
+        assert_eq!((r.w, r.h), (200.0, size::FIELD_H));
+        assert_eq!(c.frame.rects[0].color, VOID);
+    }
+}
+
+#[test]
+fn text_field_shows_the_value_or_the_placeholder_and_a_caret_only_when_focused() {
+    let r = rect(0.0, 0.0, 200.0, size::FIELD_H);
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    text_field(&mut c, r, "", "my-project", false, false);
+    assert_eq!(c.frame.texts[0].text, "my-project");
+    assert_eq!(c.frame.texts[0].color, SILVER);
+    assert_eq!(c.frame.rects.len(), 1, "no caret");
+
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    text_field(&mut c, r, "api", "my-project", true, false);
+    assert_eq!(c.frame.texts[0].text, "api");
+    assert_eq!(c.frame.texts[0].color, STAR);
+    let caret = c.frame.rects.last().unwrap();
+    assert_eq!(caret.color, CYAN);
+    let text_end = c.frame.texts[0].x
+        + measure(
+            "api",
+            text::BODY.size,
+            FontRole::Ui,
+            FontWeight::Regular,
+            0.0,
+        );
+    assert_eq!(caret.rect.x, text_end);
+
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    text_field(&mut c, r, "", "my-project", true, false);
+    assert_eq!(
+        c.frame.texts[0].text, "my-project",
+        "the placeholder stays under the caret"
+    );
+    assert_eq!(c.frame.rects.last().unwrap().color, CYAN);
+}
+
+#[test]
+fn text_field_clips_a_long_value_inside_its_box() {
+    let long = "C:\\a\\very\\long\\path\\that\\does\\not\\fit\\in\\the\\box";
+    let r = rect(0.0, 0.0, 120.0, size::FIELD_H);
+    let inner = r.w - 2.0 * space::M;
+    for focused in [false, true] {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, VOID, &mut m);
+        text_field(&mut c, r, long, "", focused, false);
+        let t = &c.frame.texts[0];
+        assert!(t.text.contains('…'), "{}", t.text);
+        let w = measure(&t.text, t.size, FontRole::Ui, FontWeight::Regular, 0.0);
+        assert!(w <= inner, "{w} > {inner}");
+        // A focused field keeps the end of the value, an unfocused one the start.
+        assert_eq!(t.text.ends_with(&long[long.len() - 4..]), focused);
+        if focused {
+            let caret = c.frame.rects.last().unwrap();
+            assert!(caret.rect.x + caret.rect.w <= r.x + r.w - space::M + 0.01);
+        }
+    }
+}
+
+#[test]
+fn field_label_and_hint_use_the_form_roles() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let l = field_label(&mut c, 10.0, 20.0, "Name");
+    assert_eq!((l.x, l.y, l.h), (10.0, 20.0, size::FORM_LINE_H));
+    assert_eq!(c.frame.texts[0].size, text::LABEL.size);
+
+    let h = field_hint(
+        &mut c,
+        10.0,
+        50.0,
+        90.0,
+        "one two three four five six seven",
+    );
+    assert!(h.h >= 2.0 * size::FORM_LINE_H, "wrapped in a narrow width");
+    assert_eq!(h.h % size::FORM_LINE_H, 0.0);
+    assert!(c.frame.texts[1..].iter().all(|t| t.color == SILVER));
+
+    let e = field_error(&mut c, 10.0, 200.0, 400.0, "Bad name");
+    assert_eq!(e.h, size::FORM_LINE_H);
+    assert_eq!(c.frame.texts.last().unwrap().color, FAILED);
+}
+
+#[test]
+fn select_shows_the_value_and_an_arrow_at_the_right() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = rect(0.0, 0.0, 200.0, size::FIELD_H);
+    select(&mut c, r, "wsl:Ubuntu", true);
+    assert_eq!(border_of(&c, 0), Some(CYAN));
+    assert_eq!(c.frame.texts[0].text, "▾");
+    let arrow = &c.frame.texts[0];
+    assert!(arrow.x > r.x + r.w / 2.0);
+    let w = measure("▾", arrow.size, FontRole::Ui, FontWeight::Regular, 0.0);
+    assert!((arrow.x + w - (r.x + r.w - space::M)).abs() < 0.01);
+    assert_eq!(c.frame.texts[1].text, "wsl:Ubuntu");
+    assert!(c.frame.texts[1].x + c.frame.texts[1].max_width.unwrap() <= arrow.x);
+
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    select(&mut c, r, "pwsh", false);
+    assert_eq!(border_of(&c, 0), Some(NEBULA));
+}
+
+#[test]
+fn swatches_offer_auto_and_every_project_colour_with_one_ringed() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let out = swatches(&mut c, 10.0, 40.0, Some(ProjectColor::Lilac));
+    assert_eq!(out.len(), 1 + ProjectColor::ALL.len());
+    assert_eq!(out[0].0, None);
+    let colours: Vec<_> = out[1..].iter().map(|(p, _)| p.unwrap()).collect();
+    assert_eq!(colours, ProjectColor::ALL);
+    for pair in out.windows(2) {
+        assert!(
+            pair[1].1.x >= pair[0].1.x + pair[0].1.w,
+            "ordered, no overlap"
+        );
+    }
+    for (p, r) in &out[1..] {
+        assert_eq!((r.w, r.h), (size::SWATCH, size::SWATCH));
+        assert!(
+            c.frame
+                .rects
+                .iter()
+                .any(|f| f.rect == *r && f.color == theme::project_color(p.unwrap()))
+        );
+    }
+    let rings: Vec<_> = c
+        .frame
+        .rects
+        .iter()
+        .filter(|r| r.border.map(|b| b.color) == Some(CYAN))
+        .collect();
+    assert_eq!(rings.len(), 1);
+    let lilac = out
+        .iter()
+        .find(|(p, _)| *p == Some(ProjectColor::Lilac))
+        .unwrap()
+        .1;
+    assert!(rings[0].rect.x < lilac.x && rings[0].rect.w > lilac.w);
+}
+
+#[test]
+fn swatches_ring_auto_when_nothing_is_chosen() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let out = swatches(&mut c, 0.0, 20.0, None);
+    let auto = out[0].1;
+    let ringed: Vec<_> = c
+        .frame
+        .rects
+        .iter()
+        .filter(|r| r.border.map(|b| b.color) == Some(CYAN))
+        .collect();
+    assert_eq!(ringed.len(), 1);
+    assert_eq!(ringed[0].rect, auto);
+    assert_eq!(c.frame.texts[0].text, "Auto");
+    assert_eq!(c.frame.texts[0].color, STAR);
+}
+
+#[test]
+fn swatch_hits_are_found_by_point() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let out = swatches(&mut c, 10.0, 40.0, None);
+    let at = |x: f32, y: f32| {
+        out.iter()
+            .find(|(_, r)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+            .map(|(p, _)| *p)
+    };
+    for (p, r) in &out {
+        assert_eq!(at(r.x + r.w / 2.0, r.y + r.h / 2.0), Some(*p));
+    }
+    assert_eq!(at(0.0, 0.0), None);
+}
+
+#[test]
+fn key_value_row_lays_two_fields_and_a_remove_button() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let row = rect(10.0, 10.0, 400.0, size::FIELD_H);
+    let (k, v, x) = key_value_row(&mut c, row, "RUST_LOG", "debug", Some(1));
+    assert_eq!((k.x, k.y, k.h), (row.x, row.y, row.h));
+    assert!(v.x >= k.x + k.w, "value after key");
+    assert_eq!(k.w, v.w);
+    assert_eq!(x.x + x.w, row.x + row.w);
+    assert!(v.x + v.w <= x.x);
+    assert_eq!((x.w, x.h), (size::SYMBOL, size::SYMBOL));
+    assert!((x.y + x.h / 2.0 - (row.y + row.h / 2.0)).abs() < 0.01);
+    assert!(c.frame.texts.iter().any(|t| t.text == "×"));
+    let borders: Vec<_> = c
+        .frame
+        .rects
+        .iter()
+        .filter(|r| r.rect == k || r.rect == v)
+        .map(|r| r.border.map(|b| b.color))
+        .collect();
+    assert_eq!(borders, [Some(NEBULA), Some(CYAN)]);
+}
+
+#[test]
+fn key_value_row_survives_a_tiny_row() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let (k, v, _) = key_value_row(&mut c, rect(0.0, 0.0, 10.0, size::FIELD_H), "a", "b", None);
+    assert!(k.w >= 0.0 && v.w >= 0.0);
+}
+
+#[test]
+fn sheet_dims_the_area_and_returns_its_card_content() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let a = rect(100.0, 50.0, 800.0, 500.0);
+    let content = sheet(&mut c, a);
+    assert_eq!((c.frame.rects[0].rect, c.frame.rects[0].color), (a, SCRIM));
+    let frame = c.frame.rects[1].rect;
+    assert_eq!(c.frame.rects[1].color, OBSIDIAN);
+    assert_eq!(
+        frame,
+        rect(
+            a.x + space::XXL,
+            a.y + space::XXL,
+            a.w - 2.0 * space::XXL,
+            a.h - 2.0 * space::XXL
+        )
+    );
+    assert_eq!(
+        content,
+        rect(
+            frame.x + space::XL,
+            frame.y + space::XL,
+            frame.w - 2.0 * space::XL,
+            frame.h - 2.0 * space::XL
+        )
+    );
+
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let tiny = sheet(&mut c, rect(0.0, 0.0, 10.0, 10.0));
+    assert_eq!((tiny.w, tiny.h), (0.0, 0.0));
+}
+
+#[test]
+fn form_components_scale_with_the_canvas() {
+    let mut m = measure;
+    let mut c = Canvas::new(2.0, VOID, &mut m);
+    let h = c.px(size::FIELD_H);
+    let r = text_field(&mut c, rect(0.0, 0.0, 300.0, h), "a", "", false, false);
+    assert_eq!(r.h, size::FIELD_H * 2.0);
+    let out = swatches(&mut c, 0.0, 100.0, None);
+    assert_eq!(out[1].1.w, size::SWATCH * 2.0);
+}
+
+#[test]
+fn catalogue_has_a_form_card() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    catalogue(&mut c, area(1440.0, 1420.0));
+    for label in ["FORM", "Name", "my-project", "Auto", "▾", "×"] {
+        assert!(c.frame.texts.iter().any(|t| t.text == label), "{label}");
+    }
+    assert!(
+        c.frame
+            .rects
+            .iter()
+            .any(|r| r.border.map(|b| b.color) == Some(FAILED) && r.color == VOID)
+    );
+}

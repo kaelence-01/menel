@@ -96,18 +96,41 @@ becomes `/home/x`).
 | `menel-cli down [dir] [--forget]` | Kills the workspace's sessions; `--forget` also removes them from the host |
 | `menel-cli git <id> [--json]` | Shows the Git state (branch, upstream, ahead/behind, changes) of a session's folder |
 
+### Edit a workspace from the window
+
+**Edit workspace…** in the palette (`Ctrl+Shift+P`), or the `⋯` on a project's header in the
+sidebar, opens a form over the panes with the project (name, colour, root, default shell) and
+its sessions (name, shell, folder, shell/agent/command, environment). **New workspace in
+folder…** opens the folder's `menel.toml`, or starts a new one there. The form checks the file as
+you type and shows the first error at the bottom.
+
+- `Ctrl+S` saves. Comments, order and the M5 keys of the file are kept. If the file changed on
+  disk meanwhile, choose **Reload** or **Overwrite**.
+- `Ctrl+Enter` (**Save and start**) saves and starts the declared sessions that are not running,
+  like `--workspace`. Running sessions keep their old settings until you restart them; the form
+  says how many.
+- `Esc` closes, asking first when there are unsaved changes. The terminals keep running under
+  the form, but get no keys or clicks while it is open.
+
+MENEL remembers the files it opened (`--workspace` included) in `ui-state.toml`, up to 20, and
+forgets those that are gone.
+
 ## Keys
 
 | Keys | Action |
 | --- | --- |
 | Ctrl+Shift+P | Command palette: every action below, plus sessions with another shell, in a folder or from a profile |
-| Ctrl+Shift+T | New session with the default shell |
+| Ctrl+Shift+T | New tab here (same project and folder as the focused tab) |
+| Ctrl+Shift+D | Split the focused pane: a picker asks on which side the new tab opens |
 | Ctrl+Shift+W, twice within 3 s | Kill the focused session |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous session |
-| Ctrl+Shift+G | Switch between Focus (one session) and Grid (up to four) |
+| Ctrl+Shift+G | Cycle the layout presets of the project |
+| Alt+arrows / Alt+Shift+arrows | Move the focus to the neighbouring pane / move the focused pane's divider by one step |
 | Ctrl+Shift+B | Show / hide the attention and resources panel |
 | Ctrl+Shift+A | Open the oldest attention item |
 | Ctrl+Shift+C / Ctrl+Shift+V | Copy the selection (or the visible screen) / paste |
+| Ctrl+Insert / Shift+Insert | The same copy / paste, for when another program owns Ctrl+Shift+C |
+| Select with the mouse | Copies the selection as soon as you release the button (copy on select) |
 | Right click | Copy the selection, or paste when nothing is selected |
 | Shift+PageUp / Shift+PageDown, mouse wheel | Scroll back |
 | Shift+drag | Select even when the program uses the mouse |
@@ -115,6 +138,13 @@ becomes `/home/x`).
 | Ctrl+Shift+F | Search the scrollback of the focused session |
 | Ctrl+Shift+R | Rename the focused session |
 | Ctrl+click on a link | Open it in the browser (Ctrl+hover underlines it) |
+
+### Copy on select
+
+Selecting text with the mouse (drag, double-click for a word, triple-click for a line) copies it
+when you release the button, and the status line says how many lines were copied. The selection
+stays highlighted. Turn it off with `copy_on_select = false` under `[selection]` in the config
+file; Ctrl+Shift+C, Ctrl+Insert and right click still copy.
 
 ### Links
 
@@ -218,6 +248,8 @@ Besides the shortcuts above it has:
   there. Windows paths work in WSL sessions too (`C:\src` becomes `/mnt/c/src`). `~` is your
   home on either side, and a relative path is taken from your home.
 - **Reload config**: reads the config file again (font, size, default shell, profiles).
+- **Edit workspace…** and **New workspace in folder…**: see
+  [Edit a workspace from the window](#edit-a-workspace-from-the-window).
 
 ## Config file
 
@@ -240,6 +272,9 @@ cwd = "~/kaelence/menel"   # optional
 
 [paste]
 warn_multiline = true      # ask before pasting several lines without bracketed paste
+
+[selection]
+copy_on_select = true      # copy a mouse selection as soon as it is made
 ```
 
 A mistake in the file never keeps the app from opening: MENEL uses the defaults for what it

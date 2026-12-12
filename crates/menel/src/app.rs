@@ -6,10 +6,13 @@
 //! running in the host.
 //!
 //! Nothing is ever sent to a session except the user's keys, paste, focus reports and clicks or
-//! wheel over a program that enabled mouse reporting (ADR-0005 §5). The only automatic action is
-//! the `Spawn` of the missing sessions of `--workspace`.
+//! wheel over a program that enabled mouse reporting (ADR-0005 §5). The only automatic actions
+//! are the `Spawn` of the missing sessions of `--workspace` and of the editor's "Save and start".
+//!
+//! The workspace editor (ADR-0015) is modal: while its sheet is open every key, paste and click
+//! goes to it, and its file work runs on worker threads that answer with [`UserEvent`]s.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -28,12 +31,14 @@ use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::config::{self, Config, MAX_FONT_SIZE, MIN_FONT_SIZE};
+use crate::editor::{self, Editor, SaveOutcome};
+use crate::editor_io::{self, KnownList, Opened, ReloadDone, SaveDone};
 use crate::input::{self, Key, Mods, MouseBtn, MouseEvent};
 use crate::keys::{self, KillConfirm, Shortcut};
 use crate::layout::{self, Axis, DropZone, Node, Side};
 use crate::layout_store;
 use crate::links;
-use crate::palette::{self, Action, Outcome, Palette};
+use crate::palette::{self, Action, KnownItem, Outcome, Palette};
 use crate::selection::{self, ClickTracker};
 use crate::state::{GitEvent, Here, State};
 use crate::switcher;
@@ -75,6 +80,28 @@ enum UserEvent {
     UpdateProgress(Progress),
     /// The update worker finished.
     UpdateDone(Result<Applied, UpdateError>),
+    /// The known workspaces were read; `want` names the project to open when it is listed.
+    KnownWorkspaces {
+        want: Option<String>,
+        list: KnownList,
+    },
+    /// The editor's file opened, for the sheet opened as `ticket`.
+    EditorOpened {
+        ticket: u64,
+        result: Result<Box<Opened>, String>,
+    },
+    EditorDistros {
+        ticket: u64,
+        distros: Vec<String>,
+    },
+    EditorSaved {
+        ticket: u64,
+        done: Box<SaveDone>,
+    },
+    EditorReloaded {
+        ticket: u64,
+        done: Box<ReloadDone>,
+    },
 }
 
 /// Runs the application; returns the process exit code.
@@ -182,6 +209,91 @@ fn spawn_update_worker(release: Release, host: String, proxy: EventLoopProxy<Use
     });
 }
 
+/// Reads the known workspaces, forgetting the files that are gone.
+fn spawn_known_workspaces(want: Option<String>, proxy: EventLoopProxy<UserEvent>) {
+    thread::spawn(move || {
+        let list = editor_io::load_known(std::env::consts::OS);
+        let _ = proxy.send_event(UserEvent::KnownWorkspaces { want, list });
+    });
+}
+
+/// The file the editor opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OpenWhat {
+    File(PathBuf),
+    /// A folder as typed, the user's home for `~` and the shell of a new workspace.
+    Dir {
+        dir: String,
+        home: Option<String>,
+        shell: String,
+    },
+}
+
+impl OpenWhat {
+    /// The path the sheet shows while it loads.
+    fn shown(&self) -> PathBuf {
+        match self {
+            Self::File(path) => path.clone(),
+            Self::Dir { dir, .. } => Path::new(dir).join(menel_workspace::FILE_NAME),
+        }
+    }
+}
+
+/// Opens the editor's file, then lists the WSL distros, which can take seconds.
+fn spawn_editor_open(ticket: u64, what: OpenWhat, proxy: EventLoopProxy<UserEvent>) {
+    thread::spawn(move || {
+        let os = std::env::consts::OS;
+        let remember = |p: &Path| editor_io::remember(os, p);
+        let result = match &what {
+            OpenWhat::File(path) => editor_io::open_file(&remember, path).map_err(|e| {
+                if path.is_file() {
+                    return e;
+                }
+                if let Err(e) = config::forget_workspace(os, path) {
+                    eprintln!("menel: cannot forget the workspace: {e}");
+                }
+                format!("{} no longer exists", path.display())
+            }),
+            OpenWhat::Dir { dir, home, shell } => {
+                editor_io::open_dir(&remember, dir, home.as_deref(), shell)
+            }
+        };
+        let opened = result.is_ok();
+        let event = UserEvent::EditorOpened {
+            ticket,
+            result: result.map(Box::new),
+        };
+        if proxy.send_event(event).is_err() || !opened {
+            return;
+        }
+        let distros = menel_proc::wsl_distros();
+        if !distros.is_empty() {
+            let _ = proxy.send_event(UserEvent::EditorDistros { ticket, distros });
+        }
+    });
+}
+
+fn spawn_editor_save(ticket: u64, job: editor::SaveJob, proxy: EventLoopProxy<UserEvent>) {
+    thread::spawn(move || {
+        let os = std::env::consts::OS;
+        let done = editor_io::run_save(&|p: &Path| editor_io::remember(os, p), job);
+        let _ = proxy.send_event(UserEvent::EditorSaved {
+            ticket,
+            done: Box::new(done),
+        });
+    });
+}
+
+fn spawn_editor_reload(ticket: u64, job: editor::ReloadJob, proxy: EventLoopProxy<UserEvent>) {
+    thread::spawn(move || {
+        let done = editor_io::run_reload(job);
+        let _ = proxy.send_event(UserEvent::EditorReloaded {
+            ticket,
+            done: Box::new(done),
+        });
+    });
+}
+
 /// `ensure_host` leaves the host ready; the definitive client then wakes the loop on messages.
 fn connect(host: &str, proxy: &EventLoopProxy<UserEvent>) -> Result<Client, String> {
     let launch = HostLaunch::default_for(host).map_err(|e| e.to_string())?;
@@ -281,6 +393,10 @@ struct App {
     /// Current terminal font size in logical px: the config's, moved by zoom.
     font_px: f32,
     palette: Option<Palette>,
+    /// The open workspace editor sheet.
+    editor: Option<Editor>,
+    /// Number of the last sheet opened: answers for an earlier one are dropped.
+    editor_ticket: u64,
     /// When MENEL's own processes were last sampled.
     last_overhead: Option<Instant>,
     /// Surface size in physical pixels.
@@ -349,6 +465,8 @@ impl App {
             font_px: zoom,
             config,
             palette: None,
+            editor: None,
+            editor_ticket: 0,
             last_overhead: None,
             size: (1, 1),
             failed: false,
@@ -549,6 +667,7 @@ impl App {
         let shell = std::env::var("SHELL").ok();
         match workspace::prepare(&path, &existing, std::env::consts::OS, shell.as_deref()) {
             Ok(l) => {
+                self.remember_workspace_file(&path);
                 self.state.set_workspace(l.name, l.first);
                 if !l.warnings.is_empty() {
                     self.banner(format!("menel.toml: {}", l.warnings.join("; ")));
@@ -559,6 +678,19 @@ impl App {
                 self.banner(e);
                 Vec::new()
             }
+        }
+    }
+
+    /// Adds the `menel.toml` that `--workspace` named to the known workspaces. `--workspace` takes
+    /// a folder or the file, and `std::path::absolute` keeps a Windows path free of the `\\?\`
+    /// prefix `canonicalize` adds.
+    fn remember_workspace_file(&self, path: &Path) {
+        let Ok(file) = menel_workspace::Workspace::find(path) else {
+            return;
+        };
+        let file = std::path::absolute(&file).unwrap_or(file);
+        if let Err(e) = config::remember_workspace(std::env::consts::OS, &file) {
+            eprintln!("menel: cannot remember the workspace: {e}");
         }
     }
 
@@ -1001,6 +1133,192 @@ impl App {
             }
             Action::OpenWorktreeTab { session, path } => self.open_worktree_tab(session, path),
             Action::Notify(text) => self.banner(text),
+            Action::EditWorkspace => self.edit_workspace(self.state.focused_declared_group()),
+            Action::OpenWorkspaceFile { path } => self.open_editor(OpenWhat::File(path)),
+            Action::OpenWorkspaceDir { dir } => {
+                let env_shell = std::env::var("SHELL").ok();
+                let default = self.default_shell();
+                let shell = self
+                    .state
+                    .here(&default, env_shell.as_deref(), std::env::consts::OS)
+                    .map_or(default, |h| h.shell);
+                self.open_editor(OpenWhat::Dir {
+                    dir,
+                    home: user_home(),
+                    shell,
+                });
+            }
+        }
+    }
+
+    // ----- workspace editor ------------------------------------------------------------------
+
+    /// "Edit workspace…" and the `⋯` of a project: the palette lists the known workspaces while
+    /// a worker reads them, and the one named `want` opens straight away when it is listed.
+    fn edit_workspace(&mut self, want: Option<String>) {
+        self.state.close_search();
+        self.picker = None;
+        self.palette = Some(Palette::workspaces());
+        self.cancel_held();
+        self.last_motion = None;
+        self.update_hover();
+        spawn_known_workspaces(want, self.proxy.clone());
+        self.redraw();
+    }
+
+    fn known_workspaces(&mut self, want: Option<String>, list: KnownList) {
+        if !list.dropped.is_empty() {
+            self.banner(dropped_banner(&list.dropped));
+        }
+        let Some(p) = self.palette.as_mut().filter(|p| p.waits_for_workspaces()) else {
+            return self.redraw();
+        };
+        match pick_known(want.as_deref(), &list) {
+            Some(path) => {
+                self.palette = None;
+                self.open_editor(OpenWhat::File(path));
+            }
+            None => p.set_workspaces(
+                list.items
+                    .into_iter()
+                    .map(|k| KnownItem {
+                        name: k.name,
+                        path: k.path,
+                    })
+                    .collect(),
+            ),
+        }
+        self.redraw();
+    }
+
+    /// Opens the sheet in its loading state and reads the file on a worker.
+    fn open_editor(&mut self, what: OpenWhat) {
+        self.editor_ticket += 1;
+        self.editor = Some(Editor::loading(what.shown()));
+        self.state.close_search();
+        self.picker = None;
+        self.cancel_held();
+        self.last_motion = None;
+        self.clear_hover();
+        spawn_editor_open(self.editor_ticket, what, self.proxy.clone());
+        self.redraw();
+    }
+
+    /// The open sheet, when an answer from a worker is for it.
+    fn editor_for(&mut self, ticket: u64) -> Option<&mut Editor> {
+        if ticket == self.editor_ticket {
+            self.editor.as_mut()
+        } else {
+            None
+        }
+    }
+
+    fn editor_opened(&mut self, ticket: u64, result: Result<Box<Opened>, String>) {
+        let Some(ed) = self.editor_for(ticket) else {
+            return;
+        };
+        match result {
+            Ok(o) => {
+                let Opened { doc, draft, exists } = *o;
+                ed.opened(doc, draft, exists);
+            }
+            Err(e) => {
+                self.editor = None;
+                self.banner(e);
+            }
+        }
+        self.redraw();
+    }
+
+    fn editor_effect(&mut self, effect: editor::Effect) {
+        let proxy = self.proxy.clone();
+        match effect {
+            editor::Effect::None => {}
+            editor::Effect::Close => self.editor = None,
+            editor::Effect::Save(job) => spawn_editor_save(self.editor_ticket, job, proxy),
+            editor::Effect::Reload(job) => spawn_editor_reload(self.editor_ticket, job, proxy),
+        }
+        self.redraw();
+    }
+
+    /// Keys while the sheet is open. Ctrl+V pastes too: no terminal is there to take it.
+    fn editor_key(&mut self, key: Key) {
+        let ctrl_v = matches!(&key, Key::Char(c) if c.eq_ignore_ascii_case("v"))
+            && self.mods.ctrl
+            && !self.mods.alt;
+        if ctrl_v || keys::shortcut(&key, self.mods) == Some(Shortcut::Paste) {
+            let text = self.clipboard().and_then(|cb| cb.get_text().ok());
+            if let (Some(t), Some(e)) = (text, self.editor.as_mut()) {
+                e.insert_text(&t);
+            }
+            return self.redraw();
+        }
+        let mods = self.mods;
+        if let Some(effect) = self.editor.as_mut().map(|e| e.key(&key, mods)) {
+            self.editor_effect(effect);
+        }
+    }
+
+    /// A click while the sheet is open: only its own controls react.
+    fn editor_click(&mut self) {
+        let (x, y) = self.cursor;
+        if let Some(Hit::Editor(hit)) = self.hit_at(x, y)
+            && let Some(effect) = self.editor.as_mut().map(|e| e.click(&hit))
+        {
+            self.editor_effect(effect);
+        }
+    }
+
+    fn editor_saved(&mut self, ticket: u64, done: SaveDone) {
+        let SaveDone {
+            doc,
+            result,
+            start,
+            launch,
+        } = done;
+        let Some(ed) = self.editor_for(ticket) else {
+            return;
+        };
+        match ed.finish_save(doc, result, start) {
+            SaveOutcome::Written { path, start: false } => {
+                self.banner(format!("Saved {}", path.display()));
+            }
+            SaveOutcome::Written { path, start: true } => self.start_saved(&path, launch),
+            SaveOutcome::Conflict | SaveOutcome::Failed => {}
+        }
+        self.redraw();
+    }
+
+    /// "Save and start" after the write: spawns the declared sessions that are not booting or
+    /// running, like `--workspace`, and closes the sheet. Running sessions are left alone.
+    fn start_saved(
+        &mut self,
+        path: &Path,
+        launch: Option<Result<(menel_workspace::Workspace, Vec<String>), String>>,
+    ) {
+        let ws = match launch {
+            Some(Ok(ws)) => ws,
+            Some(Err(e)) => return self.banner(format!("Saved, but cannot start: {e}")),
+            None => return self.banner(format!("Saved {}", path.display())),
+        };
+        let env_shell = std::env::var("SHELL").ok();
+        let l = editor_launch(
+            ws,
+            &self.state.infos(),
+            std::env::consts::OS,
+            env_shell.as_deref(),
+        );
+        let text = started_banner(path, l.specs.len(), &l.warnings);
+        self.state.set_workspace(l.name, l.first);
+        self.send(l.specs.into_iter().map(ClientMsg::Spawn).collect());
+        self.editor = None;
+        self.banner(text);
+    }
+
+    fn editor_reloaded(&mut self, ticket: u64, done: ReloadDone) {
+        if let Some(ed) = self.editor_for(ticket) {
+            ed.finish_reload(done.doc, done.result);
+            self.redraw();
         }
     }
 
@@ -1311,6 +1629,9 @@ impl App {
             // Handled by `palette_click` before a click gets here.
             Hit::PaletteItem(_) | Hit::PaletteAction(_) | Hit::PaletteDismiss => {}
             Hit::GitChip(session) => self.open_switcher(session),
+            Hit::EditWorkspace(group) => self.edit_workspace(Some(group)),
+            // Handled by `editor_click` while the sheet is open, the only time it is drawn.
+            Hit::Editor(_) => {}
             Hit::UpdateOpen | Hit::UpdateConfirm | Hit::UpdateLater | Hit::UpdateNotes => {
                 self.update_hit(hit);
             }
@@ -1617,6 +1938,12 @@ impl App {
             }
             return;
         }
+        if self.editor.is_some() {
+            if st == ElementState::Pressed && button == MouseButton::Left {
+                self.editor_click();
+            }
+            return;
+        }
         if self.picker.is_some() {
             if st == ElementState::Pressed {
                 self.picker_click(button);
@@ -1642,6 +1969,7 @@ impl App {
             Some(Held::Select) if btn == MouseBtn::Left => {
                 self.held = None;
                 self.state.selection_release();
+                self.copy_on_select();
             }
             Some(Held::Divider { .. }) if btn == MouseBtn::Left => {
                 self.cancel_held();
@@ -1672,6 +2000,17 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Copies the finished mouse selection when `[selection] copy_on_select` is on; the
+    /// selection stays highlighted. Does nothing when no text is selected (a plain click).
+    fn copy_on_select(&mut self) {
+        if !self.config.copy_on_select {
+            return;
+        }
+        if let Some(text) = self.state.selected_text() {
+            self.copy_text(text, None);
         }
     }
 
@@ -1713,6 +2052,9 @@ impl App {
                 let count = self.clicks.register(Instant::now(), id, (col, row));
                 self.state.selection_press(id, col, row, count);
                 self.held = (count == 1).then_some(Held::Select);
+                if count > 1 {
+                    self.copy_on_select();
+                }
                 self.redraw();
             }
             MouseBtn::Right => {
@@ -1745,8 +2087,11 @@ impl App {
 
     /// Highlights the link under the pointer while Ctrl is held (Shift means "select").
     fn update_hover(&mut self) {
-        let eligible =
-            self.mods.ctrl && !self.mods.shift && self.palette.is_none() && self.held.is_none();
+        let eligible = self.mods.ctrl
+            && !self.mods.shift
+            && self.palette.is_none()
+            && self.editor.is_none()
+            && self.held.is_none();
         let target = if eligible { self.pane_at() } else { None }.map(|(id, _, cell)| (id, cell));
         // The state drops the link on output or scroll; look again then, even in the same cell.
         if target == self.hover_probe && self.state.has_hover_link() == self.pointer_cursor {
@@ -1780,6 +2125,7 @@ impl App {
             Some(Held::Divider { axis, .. }) => Some(*axis),
             Some(_) => None,
             None if self.palette.is_some()
+                || self.editor.is_some()
                 || self.picker.is_some()
                 || self.updater.dialog_open() =>
             {
@@ -1803,7 +2149,11 @@ impl App {
 
     fn pointer_moved(&mut self) {
         self.update_cursor();
-        if self.palette.is_some() || self.updater.dialog_open() || self.picker.is_some() {
+        if self.palette.is_some()
+            || self.editor.is_some()
+            || self.updater.dialog_open()
+            || self.picker.is_some()
+        {
             return;
         }
         self.update_hover();
@@ -1934,7 +2284,7 @@ impl App {
             }
             return;
         }
-        if self.palette.is_some() || self.updater.dialog_open() {
+        if self.palette.is_some() || self.editor.is_some() || self.updater.dialog_open() {
             return;
         }
         let Some((id, rect, (col, row))) = self.pane_at() else {
@@ -1987,6 +2337,10 @@ impl App {
         let now = Instant::now();
         let mut vm = self.state.view_model(now);
         vm.palette = self.palette.as_ref().map(Palette::view);
+        vm.editor = self.editor.as_ref().map(|e| {
+            let running = self.state.declared_running(e.opened_name());
+            e.view(&running)
+        });
         vm.update = self.updater.view();
         vm.drop_preview = self.drop_preview();
         vm.tab_insert = self
@@ -2178,6 +2532,16 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
             }
             UserEvent::UpdateDone(result) => self.update_done(event_loop, result),
+            UserEvent::KnownWorkspaces { want, list } => self.known_workspaces(want, list),
+            UserEvent::EditorOpened { ticket, result } => self.editor_opened(ticket, result),
+            UserEvent::EditorDistros { ticket, distros } => {
+                if let Some(ed) = self.editor_for(ticket) {
+                    ed.set_distros(distros);
+                    self.redraw();
+                }
+            }
+            UserEvent::EditorSaved { ticket, done } => self.editor_saved(ticket, *done),
+            UserEvent::EditorReloaded { ticket, done } => self.editor_reloaded(ticket, *done),
         }
     }
 
@@ -2249,6 +2613,8 @@ impl ApplicationHandler<UserEvent> for App {
                     self.update_key(&key);
                 } else if self.palette.is_some() {
                     self.palette_key(key);
+                } else if self.editor.is_some() {
+                    self.editor_key(key);
                 } else if self.picker.is_some() {
                     self.picker_key(&key);
                 } else if self.state.search_open() {
@@ -2274,6 +2640,12 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Ime(Ime::Commit(s)) if self.palette.is_some() => {
                 if let Some(p) = self.palette.as_mut() {
                     p.insert_text(&s);
+                }
+                self.redraw();
+            }
+            WindowEvent::Ime(Ime::Commit(s)) if self.editor.is_some() => {
+                if let Some(e) = self.editor.as_mut() {
+                    e.insert_text(&s);
                 }
                 self.redraw();
             }
@@ -2322,6 +2694,43 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+/// The known workspace to open for project `want`: the first one of that name.
+fn pick_known(want: Option<&str>, list: &KnownList) -> Option<PathBuf> {
+    let want = want?;
+    list.items
+        .iter()
+        .find(|k| k.name == want)
+        .map(|k| k.path.clone())
+}
+
+fn dropped_banner(dropped: &[PathBuf]) -> String {
+    let paths: Vec<String> = dropped.iter().map(|p| p.display().to_string()).collect();
+    format!("Forgot missing workspaces: {}", paths.join(", "))
+}
+
+/// What "Save and start" spawns: the workspace as just written, against the host's sessions.
+fn editor_launch(
+    (ws, warnings): (menel_workspace::Workspace, Vec<String>),
+    existing: &[SessionInfo],
+    os: &str,
+    env_shell: Option<&str>,
+) -> workspace::Launch {
+    workspace::launch_of(&ws, warnings, existing, os, env_shell)
+}
+
+fn started_banner(path: &Path, spawned: usize, warnings: &[String]) -> String {
+    let started = match spawned {
+        0 => "every session is already running".to_owned(),
+        1 => "starting 1 session".to_owned(),
+        n => format!("starting {n} sessions"),
+    };
+    let mut text = format!("Saved {}; {started}", path.display());
+    if !warnings.is_empty() {
+        text.push_str(&format!(" (menel.toml: {})", warnings.join("; ")));
+    }
+    text
+}
+
 fn user_home() -> Option<String> {
     std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
@@ -2346,6 +2755,119 @@ mod tests {
         assert!(!opens_link(MouseBtn::Left, mods(false, false)));
         assert!(!opens_link(MouseBtn::Left, mods(true, true)));
         assert!(!opens_link(MouseBtn::Right, mods(true, false)));
+    }
+
+    fn known(names: &[&str]) -> KnownList {
+        KnownList {
+            items: names
+                .iter()
+                .map(|n| editor_io::Known {
+                    name: (*n).into(),
+                    path: PathBuf::from(format!("/w/{n}/menel.toml")),
+                })
+                .collect(),
+            dropped: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_focused_project_opens_its_known_workspace_and_otherwise_the_list() {
+        let list = known(&["acl", "shop"]);
+        assert_eq!(
+            pick_known(Some("shop"), &list),
+            Some(PathBuf::from("/w/shop/menel.toml"))
+        );
+        assert_eq!(pick_known(Some("gone"), &list), None);
+        assert_eq!(pick_known(None, &list), None);
+    }
+
+    #[test]
+    fn a_file_opens_as_is_and_a_folder_shows_its_menel_toml_while_loading() {
+        let file = OpenWhat::File(PathBuf::from("/w/acl/menel.toml"));
+        assert_eq!(file.shown(), PathBuf::from("/w/acl/menel.toml"));
+        let dir = OpenWhat::Dir {
+            dir: "~/src/api".into(),
+            home: None,
+            shell: "bash".into(),
+        };
+        assert_eq!(dir.shown(), Path::new("~/src/api").join("menel.toml"));
+    }
+
+    /// The workspace as "Save and start" reads it back after the write.
+    fn written(text: &str) -> (menel_workspace::Workspace, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("menel-app-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("menel.toml");
+        std::fs::write(&file, text).unwrap();
+        let loaded = menel_workspace::Workspace::load(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        loaded
+    }
+
+    fn declared(id: u64, name: &str, state: menel_ipc::msg::SessionState) -> SessionInfo {
+        SessionInfo {
+            id: SessionId(id),
+            name: name.into(),
+            kind: menel_ipc::msg::SessionKind::Native,
+            state,
+            size: Size { cols: 80, rows: 24 },
+            created_ms: id,
+            pid: None,
+            last_seq: 0,
+            cwd: None,
+            group: Some("demo".into()),
+            parent: None,
+            declared: true,
+            color: None,
+        }
+    }
+
+    #[test]
+    fn save_and_start_spawns_only_the_missing_sessions() {
+        use menel_ipc::msg::SessionState;
+        let ws = written(
+            "[workspace]\nname = \"demo\"\n\n[[session]]\nname = \"agent\"\n\n\
+             [[session]]\nname = \"api\"\n\n[[session]]\nname = \"web\"\n",
+        );
+        let existing = [
+            declared(1, "agent", SessionState::Running),
+            declared(2, "api", SessionState::Booting),
+            declared(3, "web", SessionState::Exited(Some(0))),
+        ];
+        let l = editor_launch(ws, &existing, "linux", Some("/bin/sh"));
+        let names: Vec<&str> = l.specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["web"],
+            "running and booting sessions are left alone"
+        );
+        assert_eq!(l.name, "demo");
+        assert_eq!(l.first.as_deref(), Some("agent"));
+    }
+
+    #[test]
+    fn editor_banners() {
+        let path = Path::new("/w/acl/menel.toml");
+        let shown = path.display();
+        assert_eq!(
+            started_banner(path, 0, &[]),
+            format!("Saved {shown}; every session is already running")
+        );
+        assert_eq!(
+            started_banner(path, 1, &[]),
+            format!("Saved {shown}; starting 1 session")
+        );
+        assert_eq!(
+            started_banner(path, 2, &["unknown key `x`".into()]),
+            format!("Saved {shown}; starting 2 sessions (menel.toml: unknown key `x`)")
+        );
+        assert_eq!(
+            dropped_banner(&[PathBuf::from("/a/menel.toml")]),
+            format!(
+                "Forgot missing workspaces: {}",
+                Path::new("/a/menel.toml").display()
+            )
+        );
     }
 
     #[test]

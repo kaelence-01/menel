@@ -20,6 +20,7 @@ it. Accepted ADRs are not rewritten; a later ADR supersedes them.
 | [0012](0012-projects-and-tabs.md) | Projects and tabs: `group` and `parent` in the protocol (v3), project colours | Proposed | Session groups, phase 1 |
 | [0013](0013-project-layouts.md) | Project layouts: split trees, presets, a tab bar, PTY resize on release | Proposed | Session groups, phase 2 |
 | [0014](0014-git-in-panes.md) | Git in the pane header: host-run git, branch switcher, extensible protocol (v4) | Proposed | Session groups, phase 3 |
+| [0015](0015-workspace-editor.md) | Workspace editor: edit and create `menel.toml` from the UI | Proposed | Projects from the UI |
 
 ## Template
 

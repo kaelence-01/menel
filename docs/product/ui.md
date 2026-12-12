@@ -23,7 +23,7 @@ de diseño*.
 | --- | --- | --- |
 | Tokens | `crates/menel/src/view/theme.rs` | colours, `space`, `radius`, `size`, `text` roles, `status_color`, `status_icon` |
 | Primitives | `crates/menel/src/view/canvas.rs` | `fill`, `fill_bordered`, `ring`, `icon`, `text`, `text_right`, `text_centred`, `set_popup`, hit regions |
-| Components | `crates/menel/src/view/ui/` | `card`, `section_heading`, `status_mark`, `status_chip`, `button`, `icon_button`, `badge`, `kbd`, `monogram`, `meter`, `sparkline`, `list_row`, `lockup`, `tab`, `segmented`, `git_chip`, `error_block`, `wrap_lines`, `drop_preview`, `direction_picker` |
+| Components | `crates/menel/src/view/ui/` | `card`, `section_heading`, `status_mark`, `status_chip`, `button`, `icon_button`, `badge`, `kbd`, `monogram`, `meter`, `sparkline`, `list_row`, `lockup`, `tab`, `segmented`, `git_chip`, `error_block`, `wrap_lines`, `drop_preview`, `direction_picker`, `text_field`, `field_label`, `field_hint`, `field_error`, `select`, `swatches`, `key_value_row`, `sheet` |
 | Screens | `crates/menel/src/view/*.rs` | sidebar (with the brand band and the version mark), panes, right panel, palette, search, update dialog, command line |
 | Renderer | `crates/menel-render` | bundled fonts (`assets/fonts/`), weights and tracking, borders, vector icons (`icons.rs`) |
 
@@ -110,7 +110,8 @@ get the height.
   **block** per project: a rounded card on a slightly lighter fill, with a NEBULA_2 border when
   it holds the focused tab and a left edge in the project colour. The block header has a chevron
   (`▾` open, `▸` collapsed), the monogram tile, the name with `N tabs` in META, and a `+` that
-  opens a new tab in that project. An open block shows a summary line (`2 working`, `1 waiting`,
+  opens a new tab in that project. A project with declared sessions (from a `menel.toml`) also
+  has a `⋯` left of the `+` that opens its workspace editor. An open block shows a summary line (`2 working`, `1 waiting`,
   each with its status mark), led by the Git chip of the project's first top-level tab when it has
   one (`⎇ develop ●3 · 1 working`; the statuses that do not fit are dropped, never the branch), and
   its tabs as rows, with sub-agents indented under their parent
@@ -179,6 +180,70 @@ fills when the host answers.
   | Not found, timeout, other failure | git's own message | none; `Esc` closes |
 
   `Esc` closes the card after a refusal.
+
+### The workspace editor
+
+A form over a `menel.toml` ([ADR-0015](../adr/0015-workspace-editor.md)), drawn with `sheet` over
+the layout area below the tab bar. The terminals keep running under the SCRIM; the sheet is
+**modal**, so no key, paste, click or wheel reaches them while it is open, and a click outside
+it does nothing.
+
+- **Opening.**
+  - *Edit workspace…* in the palette opens the workspace of the focused tab when it is declared
+    and its file is known. Otherwise the palette lists the known workspaces (name, path in META)
+    and a last row, *Open workspace in folder…*.
+  - *New workspace in folder…* asks for a folder: its `menel.toml` opens, or a new form starts
+    there, named after the folder, with the focused tab's shell (or the default) as its default
+    shell.
+  - The `⋯` of a declared project's header opens that project's workspace.
+  - Known files that are gone are forgotten, with a banner. The file is read on a worker
+    thread; the sheet shows *Loading…* until it arrives.
+- **Header:** *Workspace* in TITLE, the name, the shortcuts on the right, the file's path in
+  DATA, and *Kept, not editable here: …* when the file has keys the form does not edit (the M5
+  keys).
+- **Project:** Name, Colour (Auto and the project swatches), Root folder (placeholder `.`) and
+  Default shell.
+- **Sessions:** the list on the left marks each session *running* or *not running* in the host,
+  with *+ Add session*, *Remove* and `↑`/`↓`. The selected session's detail on the right has
+  Name, Shell, Folder (placeholder `root`), Runs (Shell, Agent or Command), the agent (claude,
+  codex, Other…) or the command line, and Environment as key/value rows with *+ Add variable*.
+- **Shell selects:** Default, WSL, one `wsl:<Distro>` per installed distro (listed in the
+  background on Windows), PowerShell 7, PowerShell, Command Prompt and Other…, which shows a text
+  field beside the select.
+- **Footer:** the first validation error in FAILED, its field drawn in the error state; else the
+  warnings in WAITING, else *Saved* or *Not saved*. Above it, *N running sessions keep their old
+  settings until restarted.* when the edit touches running sessions. Buttons Save, Save and
+  start (CYAN) and Close.
+- **Keys:** `Tab`/`Shift+Tab` move the focus. Text fields edit in place; `←`/`→` cycle selects
+  and the colour; `↑`/`↓` move in the session list. Paste (`Ctrl+V`, `Ctrl+Shift+V`,
+  `Shift+Insert`) goes into the focused field, first line only. `Ctrl+S` saves, `Ctrl+Enter`
+  saves and starts. `Esc` closes, and with unsaved changes first asks *Discard changes?*
+  (Discard with `Enter`, Keep editing with `Esc`).
+- **Mouse:** a click focuses a field, moves a select to its next value, acts on a button or
+  selects a session.
+- **Saving** runs on a worker thread: the footer shows *Saving…* and the sheet takes no input
+  until it ends. A write keeps comments, order and the kept keys, and is atomic. When the file
+  changed on disk since it was read, the footer says *menel.toml changed on disk.* with
+  **Reload** and **Overwrite**.
+- **Save and start** writes, then spawns the declared sessions that are not booting or running,
+  like `--workspace`, shows a banner and closes the sheet. Running sessions are never restarted.
+
+## Form components
+
+Static drawing for forms such as the workspace editor ([ADR-0015](../adr/0015-workspace-editor.md));
+the screen that uses them owns focus, keys and hit regions. Fields are `size::FIELD_H` high with a
+VOID fill: border NEBULA, CYAN when focused, FAILED when in error (error wins over focus).
+
+- `text_field`: value in BODY, or the placeholder in META; a focused field has a CYAN caret and
+  shows the end of a long value behind `…`, an unfocused one its start.
+- `field_label` (LABEL) above a field; `field_hint` (META, wrapped) and `field_error` (the same in
+  FAILED) under it.
+- `select`: a field with a `▾` at the right; it draws only the closed state.
+- `swatches`: "Auto" and one `size::SWATCH` square per project colour, the selected one ringed in
+  CYAN.
+- `key_value_row`: two fields and an `×` icon button, for environment variables.
+- `sheet`: the editor's frame. A SCRIM over the area, a card inset by `space::XXL`, and the content
+  rectangle inside it.
 
 ## The version mark and the update dialog
 

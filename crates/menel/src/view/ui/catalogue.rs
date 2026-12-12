@@ -1,12 +1,14 @@
 //! The component sheet of the UI gallery. Laid out in two columns of cards; every length is a
 //! logical size scaled through the canvas, and nothing assumes the area is large enough.
 
+use menel_ipc::msg::ProjectColor;
 use menel_render::{Icon, Rect, Rgba};
 
 use super::{
-    ButtonKind, badge, button, card, direction_picker, drop_preview, error_block, git_chip,
-    icon_button, kbd, list_row, lockup, meter, monogram, section_heading, segmented, sparkline,
-    status_chip, status_mark, tab,
+    ButtonKind, badge, button, card, direction_picker, drop_preview, error_block, field_error,
+    field_hint, field_label, git_chip, icon_button, kbd, key_value_row, list_row, lockup, meter,
+    monogram, section_heading, segmented, select, sparkline, status_chip, status_mark, swatches,
+    tab, text_field,
 };
 use crate::view::canvas::{Canvas, Style, rect};
 use crate::view::theme::{
@@ -99,7 +101,8 @@ pub(crate) fn catalogue(c: &mut Canvas<'_>, area: Rect) {
     ly = colours(c, lx, ly, col_w) + gap;
     ly = statuses(c, lx, ly, col_w) + gap;
     ly = meters(c, lx, ly, col_w) + gap;
-    docking(c, lx, ly, col_w);
+    ly = docking(c, lx, ly, col_w) + gap;
+    form(c, lx, ly, col_w);
 
     ry = text_roles(c, rx, ry, col_w) + gap;
     ry = controls(c, rx, ry, col_w) + gap;
@@ -359,5 +362,96 @@ fn errors(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
         text::BODY,
         Some((row.w - 2.0 * c.px(space::L)).max(0.0)),
     );
+    r.y + r.h
+}
+
+/// Logical px of the Form card's body: one group per component, see [`form`].
+const FORM_BODY: f32 = 410.0;
+
+/// The form components, one group each: a label, the component and, where it has one, its hint.
+fn form(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let (r, body) = framed(c, x, y, w, FORM_BODY / ROW, "Form");
+    let (field_h, line) = (c.px(size::FIELD_H), c.px(size::FORM_LINE_H));
+    let (tight, group) = (c.px(space::XS), c.px(space::L));
+    let field_w = body.w.min(c.px(size::PALETTE_W / 2.0));
+    let mut top = body.y;
+    let label = |c: &mut Canvas<'_>, top: f32, text: &str| {
+        field_label(c, body.x, top, text);
+        top + line + tight
+    };
+
+    let at = label(c, top, "Name");
+    text_field(
+        c,
+        rect(body.x, at, field_w, field_h),
+        "",
+        "my-project",
+        false,
+        false,
+    );
+    top = at + field_h + group;
+
+    let at = label(c, top, "Root folder");
+    text_field(
+        c,
+        rect(body.x, at, field_w, field_h),
+        "C:\\work\\api",
+        "",
+        true,
+        false,
+    );
+    top = at + field_h + group;
+
+    let at = label(c, top, "Session name");
+    let f = text_field(
+        c,
+        rect(body.x, at, field_w, field_h),
+        "Main Session",
+        "",
+        false,
+        true,
+    );
+    let hint = field_error(
+        c,
+        f.x,
+        f.y + f.h + tight,
+        field_w,
+        "Use lowercase letters, digits, dot, dash or underscore, up to 32 characters.",
+    );
+    top = hint.y + hint.h + group;
+
+    let at = label(c, top, "Shell");
+    select(
+        c,
+        rect(body.x, at, field_w, field_h),
+        "wsl:Ubuntu-22.04",
+        false,
+    );
+    let hint = field_hint(
+        c,
+        body.x + field_w + c.px(space::XL),
+        at,
+        (body.w - field_w - c.px(space::XL)).max(0.0),
+        "The distros come from wsl.exe.",
+    );
+    top = (at + field_h).max(hint.y + hint.h) + group;
+
+    let at = label(c, top, "Colour");
+    let cy = at + c.px(size::SWATCH) / 2.0;
+    swatches(c, body.x, cy, Some(ProjectColor::Violet));
+    top = at + c.px(size::SWATCH) + group;
+
+    let at = label(c, top, "Environment");
+    let gap = c.px(space::M);
+    for (i, (key, value, cell)) in [
+        ("RUST_LOG", "debug", None),
+        ("API_URL", "http://localhost:8080", Some(1)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = rect(body.x, at + i as f32 * (field_h + gap), body.w, field_h);
+        key_value_row(c, row, key, value, cell);
+    }
     r.y + r.h
 }

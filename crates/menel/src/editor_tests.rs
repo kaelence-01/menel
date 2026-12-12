@@ -1,0 +1,1044 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use menel_ipc::msg::{SessionId, SessionInfo, SessionKind, SessionState, Size};
+
+use super::*;
+use crate::editor_io::{run_reload, run_save};
+use crate::workspace::launch_of;
+
+const NONE: Mods = Mods {
+    ctrl: false,
+    alt: false,
+    shift: false,
+};
+const CTRL: Mods = Mods {
+    ctrl: true,
+    alt: false,
+    shift: false,
+};
+const SHIFT: Mods = Mods {
+    ctrl: false,
+    alt: false,
+    shift: true,
+};
+
+const FILE: &str = r#"# Shop API workspace
+[workspace]
+name = "shop-api"   # sessions appear as shop-api/<name>
+color = "lilac"
+
+[defaults]
+shell = "wsl"
+
+# The agent
+[[session]]
+name  = "agent"
+agent = "claude"
+
+[[session]]
+name    = "tests"
+cwd     = "services/api"
+command = ["cargo", "watch", "-x", "test"]
+env     = { RUST_LOG = "info", A = "1" }
+
+[[session]]
+name  = "pwsh"
+shell = "pwsh"
+"#;
+
+const WITH_M5: &str = r#"[workspace]
+name = "m5"
+
+[defaults]
+shell = "wsl"
+worktree = "auto"
+
+[[session]]
+name = "a"
+budget = 5
+
+[attention]
+notify = true
+"#;
+
+struct Tmp(PathBuf);
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tmp() -> Tmp {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let p = std::env::temp_dir().join(format!(
+        "menel-editor-test-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&p).unwrap();
+    Tmp(p)
+}
+
+fn editor_for(text: &str) -> (Tmp, Editor) {
+    let dir = tmp();
+    let path = dir.0.join("menel.toml");
+    std::fs::write(&path, text).unwrap();
+    let (doc, draft, _) = Document::open(&path).unwrap();
+    let mut e = Editor::loading(path);
+    e.opened(doc, draft, true);
+    (dir, e)
+}
+
+fn editor() -> (Tmp, Editor) {
+    editor_for(FILE)
+}
+
+fn press(e: &mut Editor, key: Key) {
+    e.key(&key, NONE);
+}
+
+fn typed(e: &mut Editor, text: &str) {
+    for c in text.chars() {
+        press(e, Key::Char(c.to_string()));
+    }
+}
+
+fn focus(e: &mut Editor, field: EditorField) {
+    for _ in 0..80 {
+        if e.focus == field {
+            return;
+        }
+        press(e, Key::Tab);
+    }
+    panic!("cannot reach {field:?}");
+}
+
+fn names(e: &Editor) -> Vec<String> {
+    e.draft.sessions.iter().map(|s| s.name.clone()).collect()
+}
+
+fn select_session(e: &mut Editor, i: usize) {
+    e.click(&EditorHit::Session(i));
+}
+
+fn save_now(e: &mut Editor) -> SaveOutcome {
+    let effect = e.key(&Key::Char("s".into()), CTRL);
+    let Effect::Save(job) = effect else {
+        panic!("expected a save, got {effect:?}");
+    };
+    let start = job.start;
+    let done = run_save(&|_| {}, job);
+    e.finish_save(done.doc, done.result, start)
+}
+
+fn info(id: u64, group: &str, name: &str, state: SessionState) -> SessionInfo {
+    SessionInfo {
+        id: SessionId(id),
+        name: name.into(),
+        kind: SessionKind::Native,
+        state,
+        size: Size { cols: 80, rows: 24 },
+        created_ms: id,
+        pid: None,
+        last_seq: 0,
+        cwd: None,
+        group: Some(group.into()),
+        parent: None,
+        declared: true,
+        color: None,
+    }
+}
+
+fn running(names: &[&str]) -> Vec<String> {
+    names.iter().map(|n| (*n).to_owned()).collect()
+}
+
+// ----- focus --------------------------------------------------------------------------------
+
+#[test]
+fn the_focus_order_is_the_reading_order() {
+    use EditorField::*;
+    let (_d, mut e) = editor();
+    assert_eq!(
+        e.order(),
+        [
+            Name,
+            Colour,
+            Root,
+            DefaultShell,
+            SessionList,
+            AddSession,
+            RemoveSession,
+            MoveUp,
+            MoveDown,
+            SessionName,
+            SessionShell,
+            SessionFolder,
+            SessionRuns,
+            SessionAgent,
+            AddVariable
+        ]
+    );
+    select_session(&mut e, 1);
+    let order = e.order();
+    assert_eq!(
+        order[order.len() - 8..],
+        [
+            SessionCommand,
+            EnvKey(0),
+            EnvValue(0),
+            EnvRemove(0),
+            EnvKey(1),
+            EnvValue(1),
+            EnvRemove(1),
+            AddVariable
+        ]
+    );
+}
+
+#[test]
+fn tab_and_shift_tab_walk_the_fields_and_wrap() {
+    use EditorField::*;
+    let (_d, mut e) = editor();
+    assert_eq!(e.focus, Name);
+    press(&mut e, Key::Tab);
+    assert_eq!(e.focus, Colour);
+    e.key(&Key::Tab, SHIFT);
+    assert_eq!(e.focus, Name);
+    e.key(&Key::Tab, SHIFT);
+    assert_eq!(
+        e.focus, AddVariable,
+        "backwards from the first wraps to the last"
+    );
+    press(&mut e, Key::Tab);
+    assert_eq!(e.focus, Name);
+}
+
+#[test]
+fn the_other_text_field_joins_the_order_only_for_a_value_outside_the_list() {
+    let (_d, e) = editor_for(&FILE.replace("\"wsl\"", "\"bash\""));
+    assert!(e.order().contains(&EditorField::DefaultShellOther));
+    let (_d, e) = editor();
+    assert!(!e.order().contains(&EditorField::DefaultShellOther));
+}
+
+// ----- text fields --------------------------------------------------------------------------
+
+#[test]
+fn text_operations_move_the_caret_in_characters() {
+    let mut t = String::from("añb");
+    let mut caret = 3;
+    apply_text(TextOp::Left, &mut t, &mut caret);
+    apply_text(TextOp::Backspace, &mut t, &mut caret);
+    assert_eq!((t.as_str(), caret), ("ab", 1));
+    apply_text(TextOp::Insert("é"), &mut t, &mut caret);
+    assert_eq!((t.as_str(), caret), ("aéb", 2));
+    apply_text(TextOp::Home, &mut t, &mut caret);
+    apply_text(TextOp::Delete, &mut t, &mut caret);
+    assert_eq!((t.as_str(), caret), ("éb", 0));
+    apply_text(TextOp::Backspace, &mut t, &mut caret);
+    apply_text(TextOp::Left, &mut t, &mut caret);
+    assert_eq!((t.as_str(), caret), ("éb", 0), "nothing before the start");
+    apply_text(TextOp::End, &mut t, &mut caret);
+    apply_text(TextOp::Delete, &mut t, &mut caret);
+    apply_text(TextOp::Right, &mut t, &mut caret);
+    assert_eq!((t.as_str(), caret), ("éb", 2), "nothing after the end");
+}
+
+#[test]
+fn typing_edits_the_focused_field_of_the_draft() {
+    let (_d, mut e) = editor();
+    typed(&mut e, "-x");
+    assert_eq!(e.draft.name, "shop-api-x");
+    press(&mut e, Key::Home);
+    press(&mut e, Key::Delete);
+    assert_eq!(e.draft.name, "hop-api-x");
+    press(&mut e, Key::End);
+    press(&mut e, Key::Left);
+    press(&mut e, Key::Backspace);
+    assert_eq!(e.draft.name, "hop-apix");
+    assert!(e.is_dirty());
+
+    focus(&mut e, EditorField::Root);
+    assert_eq!(e.draft.root, None);
+    typed(&mut e, "sub");
+    assert_eq!(e.draft.root.as_deref(), Some("sub"));
+    for _ in 0..3 {
+        press(&mut e, Key::Backspace);
+    }
+    assert_eq!(e.draft.root, None, "an empty root is no root");
+
+    focus(&mut e, EditorField::SessionFolder);
+    e.key(&Key::Char("v".into()), CTRL);
+    assert_eq!(e.draft.sessions[0].cwd, None, "Ctrl chords are not text");
+    typed(&mut e, "web");
+    assert_eq!(e.draft.sessions[0].cwd.as_deref(), Some("web"));
+}
+
+#[test]
+fn pasted_text_keeps_its_first_line_and_only_goes_to_text_fields() {
+    let (_d, mut e) = editor();
+    e.insert_text("-copy\r\nsecond line");
+    assert_eq!(e.draft.name, "shop-api-copy");
+    focus(&mut e, EditorField::Colour);
+    e.insert_text("ignored");
+    assert_eq!(e.draft.name, "shop-api-copy");
+}
+
+// ----- selects ------------------------------------------------------------------------------
+
+fn default_shell(e: &Editor) -> Option<&str> {
+    e.draft.default_shell.as_deref()
+}
+
+#[test]
+fn the_default_shell_select_cycles_through_the_choices_and_other() {
+    let (_d, mut e) = editor();
+    e.set_distros(vec!["Ubuntu".into(), "Debian".into()]);
+    focus(&mut e, EditorField::DefaultShell);
+    let mut seen = vec![default_shell(&e).map(str::to_owned)];
+    for _ in 0..8 {
+        press(&mut e, Key::Right);
+        seen.push(default_shell(&e).map(str::to_owned));
+    }
+    let s = |v: &str| Some(v.to_owned());
+    assert_eq!(
+        seen,
+        [
+            s("wsl"),
+            s("wsl:Ubuntu"),
+            s("wsl:Debian"),
+            s("pwsh"),
+            s("powershell"),
+            s("cmd"),
+            s(""),
+            None,
+            s("wsl")
+        ]
+    );
+    press(&mut e, Key::Left);
+    assert_eq!(default_shell(&e), None, "Left goes back to Default");
+    press(&mut e, Key::Left);
+    assert_eq!(default_shell(&e), Some(""), "and before Default is Other");
+}
+
+#[test]
+fn a_shell_outside_the_list_shows_as_other_and_comes_back() {
+    let (_d, mut e) = editor_for(&FILE.replace("\"wsl\"", "\"nu\""));
+    let v = e.view(&[]);
+    assert_eq!(v.project.shell.label, "Other…");
+    assert_eq!(v.project.shell.other.as_deref(), Some("nu"));
+    focus(&mut e, EditorField::DefaultShell);
+    press(&mut e, Key::Right);
+    assert_eq!(default_shell(&e), None);
+    press(&mut e, Key::Left);
+    assert_eq!(
+        default_shell(&e),
+        Some("nu"),
+        "the text of Other is remembered"
+    );
+}
+
+#[test]
+fn an_empty_other_shell_is_an_error_on_the_field_and_blocks_saving() {
+    let (_d, mut e) = editor();
+    focus(&mut e, EditorField::DefaultShell);
+    // From `wsl`: Default, then Other… (the select wraps).
+    press(&mut e, Key::Left);
+    press(&mut e, Key::Left);
+    assert_eq!(default_shell(&e), Some(""));
+    let v = e.view(&[]);
+    assert!(v.project.shell.error);
+    assert_eq!(v.status.kind, StatusKind::Error);
+    assert!(v.status.text.contains("default shell is empty"));
+    assert!(matches!(e.key(&Key::Char("s".into()), CTRL), Effect::None));
+    assert!(e.doc.is_some(), "a refused save keeps the document");
+}
+
+#[test]
+fn typing_the_name_of_a_listed_shell_in_other_turns_it_into_that_choice() {
+    let (_d, mut e) = editor_for(&FILE.replace("\"wsl\"", "\"nu\""));
+    focus(&mut e, EditorField::DefaultShellOther);
+    for _ in 0..2 {
+        press(&mut e, Key::Backspace);
+    }
+    typed(&mut e, "cmd");
+    assert_eq!(default_shell(&e), Some("cmd"));
+    assert_eq!(e.focus, EditorField::DefaultShell, "the text field is gone");
+}
+
+#[test]
+fn a_session_shell_select_starts_at_default() {
+    let (_d, mut e) = editor();
+    focus(&mut e, EditorField::SessionShell);
+    press(&mut e, Key::Right);
+    assert_eq!(e.draft.sessions[0].shell.as_deref(), Some("wsl"));
+    press(&mut e, Key::Left);
+    assert_eq!(e.draft.sessions[0].shell, None);
+    assert_eq!(e.view(&[]).detail.unwrap().shell.label, "Default");
+}
+
+#[test]
+fn colour_cycles_through_auto_and_the_five_colours_and_a_click_sets_it() {
+    let (_d, mut e) = editor();
+    focus(&mut e, EditorField::Colour);
+    assert_eq!(e.draft.color, Some(ProjectColor::Lilac));
+    press(&mut e, Key::Right);
+    assert_eq!(e.draft.color, Some(ProjectColor::Violet));
+    press(&mut e, Key::Left);
+    press(&mut e, Key::Left);
+    press(&mut e, Key::Left);
+    assert_eq!(e.draft.color, None);
+    press(&mut e, Key::Left);
+    assert_eq!(e.draft.color, Some(ProjectColor::Lime));
+    e.click(&EditorHit::Colour(None));
+    assert_eq!(e.draft.color, None);
+    assert_eq!(e.focus, EditorField::Colour);
+}
+
+#[test]
+fn runs_switches_between_shell_agent_and_command() {
+    let (_d, mut e) = editor();
+    focus(&mut e, EditorField::SessionRuns);
+    assert_eq!(e.draft.sessions[0].run, Run::Agent("claude".into()));
+    press(&mut e, Key::Right);
+    assert_eq!(e.draft.sessions[0].run, Run::Command(Vec::new()));
+    let v = e.view(&[]);
+    assert!(
+        v.detail.as_ref().unwrap().command_error,
+        "an empty command is flagged"
+    );
+    assert!(v.sessions[0].error);
+    focus(&mut e, EditorField::SessionCommand);
+    typed(&mut e, "cargo run \"two words\"");
+    assert_eq!(
+        e.draft.sessions[0].run,
+        Run::Command(vec!["cargo".into(), "run".into(), "two words".into()])
+    );
+    assert_eq!(e.status().kind, StatusKind::Unsaved);
+    focus(&mut e, EditorField::SessionRuns);
+    press(&mut e, Key::Right);
+    assert_eq!(e.draft.sessions[0].run, Run::Shell);
+    press(&mut e, Key::Right);
+    assert_eq!(e.draft.sessions[0].run, Run::Agent("claude".into()));
+}
+
+#[test]
+fn the_agent_select_offers_claude_codex_and_other() {
+    let (_d, mut e) = editor();
+    focus(&mut e, EditorField::SessionAgent);
+    press(&mut e, Key::Right);
+    assert_eq!(e.draft.sessions[0].run, Run::Agent("codex".into()));
+    press(&mut e, Key::Right);
+    assert_eq!(e.draft.sessions[0].run, Run::Agent(String::new()));
+    assert!(e.order().contains(&EditorField::SessionAgentOther));
+    assert!(e.view(&[]).sessions[0].error, "an empty agent is an error");
+    focus(&mut e, EditorField::SessionAgentOther);
+    typed(&mut e, "aider");
+    assert_eq!(e.draft.sessions[0].run, Run::Agent("aider".into()));
+    let v = e.view(&[]).detail.unwrap().agent.unwrap();
+    assert_eq!(
+        (v.label.as_str(), v.other.as_deref()),
+        ("Other…", Some("aider"))
+    );
+    focus(&mut e, EditorField::SessionAgent);
+    press(&mut e, Key::Right);
+    assert_eq!(e.draft.sessions[0].run, Run::Agent("claude".into()));
+    press(&mut e, Key::Left);
+    assert_eq!(e.draft.sessions[0].run, Run::Agent("aider".into()));
+}
+
+// ----- sessions -----------------------------------------------------------------------------
+
+fn origins(e: &Editor) -> Vec<Option<usize>> {
+    e.draft.sessions.iter().map(|s| s.origin).collect()
+}
+
+#[test]
+fn adding_moving_and_removing_sessions_keeps_the_origin_of_the_others() {
+    let (_d, mut e) = editor();
+    e.click(&EditorHit::Field(EditorField::AddSession));
+    assert_eq!(names(&e), ["agent", "tests", "pwsh", "session"]);
+    assert_eq!(e.selected, 3);
+    assert_eq!(
+        e.focus,
+        EditorField::SessionName,
+        "the new name is ready to type"
+    );
+    e.click(&EditorHit::Field(EditorField::AddSession));
+    assert_eq!(e.draft.sessions[4].name, "session-2");
+
+    e.click(&EditorHit::Field(EditorField::RemoveSession));
+    assert_eq!(e.selected, 3, "the selection stays at the same place");
+    e.click(&EditorHit::Field(EditorField::MoveUp));
+    assert_eq!(names(&e), ["agent", "tests", "session", "pwsh"]);
+    assert_eq!(origins(&e), [Some(0), Some(1), None, Some(2)]);
+    assert_eq!(e.selected, 2);
+
+    select_session(&mut e, 0);
+    e.click(&EditorHit::Field(EditorField::MoveUp));
+    assert_eq!(names(&e)[0], "agent", "the first cannot go up");
+    e.click(&EditorHit::Field(EditorField::MoveDown));
+    assert_eq!(names(&e), ["tests", "agent", "session", "pwsh"]);
+    assert_eq!(e.selected, 1);
+
+    select_session(&mut e, 2);
+    e.click(&EditorHit::Field(EditorField::RemoveSession));
+    assert_eq!(names(&e), ["tests", "agent", "pwsh"]);
+    assert_eq!(origins(&e), [Some(1), Some(0), Some(2)]);
+}
+
+#[test]
+fn the_list_chooses_with_the_arrows_and_the_mouse() {
+    let (_d, mut e) = editor();
+    focus(&mut e, EditorField::SessionList);
+    press(&mut e, Key::Down);
+    assert_eq!(e.selected, 1);
+    press(&mut e, Key::End);
+    assert_eq!(e.selected, 2);
+    press(&mut e, Key::Down);
+    assert_eq!(e.selected, 2, "no wrap");
+    press(&mut e, Key::Home);
+    assert_eq!(e.selected, 0);
+    e.click(&EditorHit::Session(1));
+    assert_eq!((e.selected, e.focus), (1, EditorField::SessionList));
+    assert_eq!(e.view(&[]).detail.unwrap().name, "tests");
+}
+
+#[test]
+fn removing_the_last_session_leaves_an_empty_list_that_still_checks() {
+    let (_d, mut e) = editor_for("[workspace]\nname = \"w\"\n\n[[session]]\nname = \"a\"\n");
+    e.click(&EditorHit::Field(EditorField::RemoveSession));
+    let v = e.view(&[]);
+    assert!(v.sessions.is_empty() && v.detail.is_none() && v.selected.is_none());
+    assert_eq!(v.status.kind, StatusKind::Unsaved);
+    assert!(!e.order().contains(&EditorField::SessionName));
+}
+
+// ----- command lines ------------------------------------------------------------------------
+
+#[test]
+fn command_lines_split_on_spaces_and_honour_double_quotes() {
+    let s = |l: &str| split_command(l);
+    assert_eq!(s("cargo watch -x test"), ["cargo", "watch", "-x", "test"]);
+    assert_eq!(s("  a   b "), ["a", "b"]);
+    assert_eq!(s(r#"echo "two words" x"#), ["echo", "two words", "x"]);
+    assert_eq!(s(r#"say "" end"#), ["say", "", "end"]);
+    assert_eq!(s(r#"a"b c"d"#), ["ab cd"]);
+    assert_eq!(s(r#"x "unclosed arg"#), ["x", "unclosed arg"]);
+    assert_eq!(s(r"C:\tools\run.exe /f"), [r"C:\tools\run.exe", "/f"]);
+    assert!(s("   ").is_empty());
+}
+
+#[test]
+fn command_lines_round_trip_through_quoting() {
+    let args: Vec<String> = [
+        "cargo",
+        "two words",
+        "",
+        "say \"hi\"",
+        r"C:\Program Files\x\",
+        r"back\slash",
+        "tab\there",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let line = join_command(&args);
+    assert_eq!(split_command(&line), args, "{line}");
+    assert_eq!(join_command(&["a".into(), "b c".into()]), "a \"b c\"");
+}
+
+#[test]
+fn the_command_text_is_kept_as_typed_while_the_draft_follows() {
+    let (_d, mut e) = editor();
+    select_session(&mut e, 1);
+    focus(&mut e, EditorField::SessionCommand);
+    assert_eq!(
+        e.view(&[]).detail.unwrap().command.unwrap(),
+        "cargo watch -x test"
+    );
+    typed(&mut e, " \"a b");
+    assert_eq!(
+        e.view(&[]).detail.unwrap().command.unwrap(),
+        "cargo watch -x test \"a b"
+    );
+    assert_eq!(
+        e.draft.sessions[1].run,
+        Run::Command(
+            ["cargo", "watch", "-x", "test", "a b"]
+                .map(str::to_owned)
+                .to_vec()
+        )
+    );
+}
+
+// ----- environment --------------------------------------------------------------------------
+
+#[test]
+fn environment_rows_are_added_edited_and_removed() {
+    let (_d, mut e) = editor();
+    select_session(&mut e, 1);
+    assert_eq!(e.draft.sessions[1].env.len(), 2);
+    e.click(&EditorHit::Field(EditorField::AddVariable));
+    assert_eq!(e.focus, EditorField::EnvKey(2));
+    assert!(
+        e.status().text.contains("has no name"),
+        "{}",
+        e.status().text
+    );
+    typed(&mut e, "B");
+    press(&mut e, Key::Tab);
+    assert_eq!(e.focus, EditorField::EnvValue(2));
+    typed(&mut e, "two");
+    assert_eq!(e.draft.sessions[1].env[2], ("B".into(), "two".into()));
+    assert_eq!(e.status().kind, StatusKind::Unsaved);
+
+    e.click(&EditorHit::Field(EditorField::EnvRemove(0)));
+    assert_eq!(
+        e.draft.sessions[1].env,
+        [("A".into(), "1".into()), ("B".into(), "two".into())]
+    );
+    assert_eq!(e.focus, EditorField::AddVariable);
+}
+
+#[test]
+fn a_variable_set_twice_is_an_error() {
+    let (_d, mut e) = editor();
+    select_session(&mut e, 1);
+    e.click(&EditorHit::Field(EditorField::AddVariable));
+    typed(&mut e, "A");
+    let status = e.status();
+    assert_eq!(status.kind, StatusKind::Error);
+    assert!(status.text.contains("`A` is set twice"), "{}", status.text);
+    assert!(e.view(&[]).sessions[1].error);
+}
+
+// ----- dirty check and closing --------------------------------------------------------------
+
+#[test]
+fn a_clean_sheet_closes_at_once() {
+    let (_d, mut e) = editor();
+    assert!(!e.is_dirty());
+    assert!(matches!(e.key(&Key::Escape, NONE), Effect::Close));
+    assert!(matches!(e.click(&EditorHit::Close), Effect::Close));
+}
+
+#[test]
+fn closing_a_dirty_sheet_asks_and_enter_discards() {
+    let (_d, mut e) = editor();
+    typed(&mut e, "x");
+    assert!(e.is_dirty());
+    assert!(matches!(e.key(&Key::Escape, NONE), Effect::None));
+    assert!(e.view(&[]).confirm_discard);
+    typed(&mut e, "y");
+    press(&mut e, Key::Tab);
+    assert_eq!(
+        e.draft.name, "shop-apix",
+        "keys do nothing under the question"
+    );
+    assert!(matches!(e.key(&Key::Escape, NONE), Effect::None));
+    assert!(!e.view(&[]).confirm_discard, "Esc keeps editing");
+    assert!(matches!(e.key(&Key::Escape, NONE), Effect::None));
+    assert!(matches!(e.key(&Key::Enter, NONE), Effect::Close));
+}
+
+#[test]
+fn the_buttons_of_the_question_discard_or_keep_editing() {
+    let (_d, mut e) = editor();
+    typed(&mut e, "x");
+    e.click(&EditorHit::Close);
+    assert!(matches!(
+        e.click(&EditorHit::Field(EditorField::Name)),
+        Effect::None
+    ));
+    assert!(matches!(e.click(&EditorHit::KeepEditing), Effect::None));
+    assert!(!e.view(&[]).confirm_discard);
+    e.click(&EditorHit::Close);
+    assert!(matches!(e.click(&EditorHit::Discard), Effect::Close));
+}
+
+#[test]
+fn undoing_every_change_makes_the_sheet_clean_again() {
+    let (_d, mut e) = editor();
+    typed(&mut e, "x");
+    press(&mut e, Key::Backspace);
+    assert!(!e.is_dirty());
+}
+
+// ----- checking -----------------------------------------------------------------------------
+
+#[test]
+fn an_invalid_project_name_marks_the_name_field() {
+    let (_d, mut e) = editor();
+    typed(&mut e, " Bad");
+    let v = e.view(&[]);
+    assert!(v.project.name_error);
+    assert_eq!(v.status.kind, StatusKind::Error);
+    assert!(
+        v.status.text.starts_with("workspace.name `shop-api Bad`"),
+        "{}",
+        v.status.text
+    );
+    assert!(v.sessions.iter().all(|s| !s.error));
+}
+
+#[test]
+fn a_duplicate_session_name_marks_every_session_that_has_it() {
+    let (_d, mut e) = editor();
+    select_session(&mut e, 1);
+    focus(&mut e, EditorField::SessionName);
+    for _ in 0..5 {
+        press(&mut e, Key::Backspace);
+    }
+    typed(&mut e, "agent");
+    let v = e.view(&[]);
+    assert_eq!(
+        v.sessions.iter().map(|s| s.error).collect::<Vec<_>>(),
+        [true, true, false]
+    );
+    assert!(v.detail.unwrap().name_error);
+    assert!(v.status.text.contains("duplicate session name `agent`"));
+    assert!(!v.project.name_error);
+}
+
+#[test]
+fn an_invalid_session_name_marks_that_session() {
+    let (_d, mut e) = editor();
+    focus(&mut e, EditorField::SessionName);
+    typed(&mut e, " X");
+    let v = e.view(&[]);
+    assert!(v.sessions[0].error && !v.sessions[1].error);
+    assert!(v.detail.unwrap().name_error);
+}
+
+#[test]
+fn m5_keys_are_warnings_and_kept_keys_are_listed() {
+    let (_d, e) = editor_for(WITH_M5);
+    let v = e.view(&[]);
+    assert_eq!(v.status.kind, StatusKind::Warning);
+    assert!(
+        v.status.text.contains("not supported until M5"),
+        "{}",
+        v.status.text
+    );
+    assert_eq!(
+        v.kept,
+        "Kept, not editable here: attention, worktree, budget"
+    );
+    let (_d, e) = editor();
+    assert_eq!(e.view(&[]).kept, "");
+    assert_eq!(e.view(&[]).status.text, "Saved");
+}
+
+// ----- saving -------------------------------------------------------------------------------
+
+#[test]
+fn saving_writes_the_file_keeping_comments_and_makes_the_draft_the_saved_one() {
+    let (d, mut e) = editor();
+    typed(&mut e, "-v2");
+    assert_eq!(e.status().text, "Not saved");
+    let outcome = save_now(&mut e);
+    assert_eq!(
+        outcome,
+        SaveOutcome::Written {
+            path: d.0.join("menel.toml"),
+            start: false
+        }
+    );
+    let text = std::fs::read_to_string(d.0.join("menel.toml")).unwrap();
+    assert!(text.contains("name = \"shop-api-v2\"   # sessions appear as shop-api/<name>"));
+    assert!(text.contains("# The agent"));
+    assert!(!e.is_dirty());
+    assert_eq!(e.status().text, "Saved");
+    assert_eq!(origins(&e), [Some(0), Some(1), Some(2)]);
+}
+
+#[test]
+fn the_origins_follow_the_file_after_a_reorder_is_saved() {
+    let (d, mut e) = editor();
+    select_session(&mut e, 2);
+    e.click(&EditorHit::Field(EditorField::MoveUp));
+    assert_eq!(origins(&e), [Some(0), Some(2), Some(1)]);
+    save_now(&mut e);
+    assert_eq!(origins(&e), [Some(0), Some(1), Some(2)]);
+    let text = std::fs::read_to_string(d.0.join("menel.toml")).unwrap();
+    assert!(text.find("name  = \"pwsh\"").unwrap() < text.find("name    = \"tests\"").unwrap());
+    focus(&mut e, EditorField::SessionName);
+    typed(&mut e, "2");
+    let again = save_now(&mut e);
+    assert!(
+        matches!(again, SaveOutcome::Written { .. }),
+        "a second save does not conflict"
+    );
+}
+
+#[test]
+fn a_sheet_that_is_saving_takes_no_input_and_ignores_a_second_save() {
+    let (_d, mut e) = editor();
+    typed(&mut e, "x");
+    let first = e.key(&Key::Char("s".into()), CTRL);
+    assert!(matches!(first, Effect::Save(_)));
+    let v = e.view(&[]);
+    assert!(v.saving);
+    assert_eq!(v.status.text, "Saving…");
+    assert!(matches!(e.key(&Key::Char("s".into()), CTRL), Effect::None));
+    assert!(matches!(e.click(&EditorHit::Save), Effect::None));
+    typed(&mut e, "y");
+    press(&mut e, Key::Escape);
+    assert_eq!(e.draft.name, "shop-apix");
+    assert!(!e.view(&[]).confirm_discard);
+}
+
+#[test]
+fn a_changed_file_is_a_conflict_that_reload_or_overwrite_resolves() {
+    let (d, mut e) = editor();
+    typed(&mut e, "-mine");
+    let path = d.0.join("menel.toml");
+    std::fs::write(&path, FILE.replace("lilac", "lime")).unwrap();
+
+    let outcome = save_now(&mut e);
+    assert_eq!(outcome, SaveOutcome::Conflict);
+    let v = e.view(&[]);
+    assert!(v.conflict);
+    assert_eq!(v.status.text, "menel.toml changed on disk.");
+    assert_eq!(
+        e.focus,
+        EditorField::Reload,
+        "the keyboard lands on the choice"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        FILE.replace("lilac", "lime"),
+        "nothing was written"
+    );
+
+    let Effect::Reload(job) = e.click(&EditorHit::Field(EditorField::Reload)) else {
+        panic!("expected a reload");
+    };
+    let done = run_reload(job);
+    e.finish_reload(done.doc, done.result);
+    assert_eq!(e.draft.name, "shop-api", "the draft is the file's");
+    assert_eq!(e.draft.color, Some(ProjectColor::Lime));
+    assert!(!e.view(&[]).conflict && !e.is_dirty());
+
+    typed(&mut e, "-mine");
+    std::fs::write(&path, FILE.replace("lilac", "orchid")).unwrap();
+    assert_eq!(save_now(&mut e), SaveOutcome::Conflict);
+    let Effect::Save(job) = e.click(&EditorHit::Field(EditorField::Overwrite)) else {
+        panic!("expected a save");
+    };
+    assert!(job.overwrite && !job.start);
+    let done = run_save(&|_| {}, job);
+    let outcome = e.finish_save(done.doc, done.result, done.start);
+    assert!(matches!(outcome, SaveOutcome::Written { .. }));
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("shop-api-mine")
+    );
+    assert!(!e.view(&[]).conflict);
+}
+
+#[test]
+fn overwrite_after_save_and_start_starts_too() {
+    let (d, mut e) = editor();
+    typed(&mut e, "x");
+    std::fs::write(d.0.join("menel.toml"), FILE.replace("lilac", "lime")).unwrap();
+    let Effect::Save(job) = e.key(&Key::Enter, CTRL) else {
+        panic!("expected a save");
+    };
+    assert!(job.start);
+    let done = run_save(&|_| {}, job);
+    assert_eq!(
+        e.finish_save(done.doc, done.result, done.start),
+        SaveOutcome::Conflict
+    );
+    let Effect::Save(job) = e.click(&EditorHit::Field(EditorField::Overwrite)) else {
+        panic!("expected a save");
+    };
+    assert!(job.overwrite && job.start);
+}
+
+#[test]
+fn a_save_that_fails_shows_the_error_and_keeps_the_draft() {
+    let (d, mut e) = editor();
+    typed(&mut e, "x");
+    let Effect::Save(mut job) = e.key(&Key::Char("s".into()), CTRL) else {
+        panic!("expected a save");
+    };
+    std::fs::remove_dir_all(&d.0).unwrap();
+    job.overwrite = true;
+    let done = run_save(&|_| {}, job);
+    assert!(done.result.is_err());
+    assert_eq!(
+        e.finish_save(done.doc, done.result, false),
+        SaveOutcome::Failed
+    );
+    let v = e.view(&[]);
+    assert_eq!(v.status.kind, StatusKind::Error);
+    assert!(e.is_dirty() && e.doc.is_some());
+    typed(&mut e, "y");
+    assert_ne!(
+        e.status().kind,
+        StatusKind::Error,
+        "editing clears the old error"
+    );
+}
+
+#[test]
+fn save_and_start_reads_the_file_back_and_spawns_only_the_missing_sessions() {
+    let (_d, mut e) = editor();
+    typed(&mut e, "x");
+    let Effect::Save(job) = e.key(&Key::Enter, CTRL) else {
+        panic!("expected a save");
+    };
+    assert!(job.start);
+    let done = run_save(&|_| {}, job);
+    let (ws, warnings) = done.launch.expect("the workspace is read back").unwrap();
+    let outcome = e.finish_save(done.doc, done.result, done.start);
+    assert!(matches!(outcome, SaveOutcome::Written { start: true, .. }));
+
+    let existing = [
+        info(1, "shop-apix", "agent", SessionState::Running),
+        info(2, "shop-apix", "tests", SessionState::Exited(Some(0))),
+        info(3, "other", "pwsh", SessionState::Running),
+    ];
+    let launch = launch_of(&ws, warnings, &existing, "linux", Some("sh"));
+    let spawned: Vec<&str> = launch.specs.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        spawned,
+        ["tests", "pwsh"],
+        "a running session is never spawned again"
+    );
+    assert!(
+        launch
+            .specs
+            .iter()
+            .all(|s| s.group.as_deref() == Some("shop-apix"))
+    );
+
+    let all_running = [
+        info(1, "shop-apix", "agent", SessionState::Running),
+        info(2, "shop-apix", "tests", SessionState::Booting),
+        info(3, "shop-apix", "pwsh", SessionState::Running),
+    ];
+    assert!(
+        launch_of(&ws, Vec::new(), &all_running, "linux", None)
+            .specs
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_new_workspace_is_not_saved_until_it_is_and_closes_without_asking() {
+    let dir = tmp();
+    let (doc, draft) = Document::create(&dir.0, "", Some("pwsh"));
+    let mut e = Editor::loading(dir.0.clone());
+    e.opened(doc, draft, false);
+    let v = e.view(&[]);
+    assert_eq!(v.status.text, "Not saved");
+    assert!(v.path.ends_with("menel.toml"));
+    assert_eq!(v.project.shell.label, "PowerShell 7 (pwsh)");
+    assert_eq!(v.sessions[0].name, "main");
+    assert!(!dir.0.join("menel.toml").exists());
+    assert!(matches!(save_now(&mut e), SaveOutcome::Written { .. }));
+    assert!(dir.0.join("menel.toml").is_file());
+    assert_eq!(e.status().text, "Saved");
+
+    let other = tmp();
+    let (doc, draft) = Document::create(&other.0, "", None);
+    let mut e = Editor::loading(other.0.clone());
+    e.opened(doc, draft, false);
+    assert!(matches!(e.key(&Key::Escape, NONE), Effect::Close));
+}
+
+#[test]
+fn a_sheet_that_is_loading_only_closes() {
+    let mut e = Editor::loading(PathBuf::from("/w/menel.toml"));
+    assert_eq!(e.view(&[]).loading.as_deref(), Some("Loading…"));
+    assert!(matches!(e.key(&Key::Char("a".into()), NONE), Effect::None));
+    assert!(matches!(e.key(&Key::Char("s".into()), CTRL), Effect::None));
+    assert!(matches!(e.click(&EditorHit::Save), Effect::None));
+    e.insert_text("x");
+    assert_eq!(e.draft.name, "");
+    assert!(matches!(e.key(&Key::Escape, NONE), Effect::Close));
+}
+
+// ----- running sessions ---------------------------------------------------------------------
+
+fn note(e: &Editor, names: &[&str]) -> String {
+    e.view(&running(names)).note
+}
+
+#[test]
+fn running_sessions_are_marked_in_the_list() {
+    let (_d, e) = editor();
+    let v = e.view(&running(&["agent", "pwsh"]));
+    assert_eq!(
+        v.sessions.iter().map(|s| s.running).collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    assert_eq!(e.opened_name(), "shop-api");
+}
+
+#[test]
+fn the_note_counts_the_running_sessions_whose_declaration_changed() {
+    let (_d, mut e) = editor();
+    assert_eq!(note(&e, &["agent", "tests"]), "");
+
+    select_session(&mut e, 1);
+    focus(&mut e, EditorField::SessionFolder);
+    typed(&mut e, "x");
+    assert_eq!(
+        note(&e, &["agent", "tests"]),
+        "1 running session keeps its old settings until restarted."
+    );
+    assert_eq!(
+        note(&e, &["agent"]),
+        "",
+        "a stopped session has nothing to restart"
+    );
+
+    focus(&mut e, EditorField::SessionName);
+    typed(&mut e, "2");
+    assert_eq!(
+        note(&e, &["agent", "tests"]),
+        "1 running session keeps its old settings until restarted.",
+        "a renamed session keeps running under its old name"
+    );
+}
+
+#[test]
+fn project_changes_reach_every_running_session_and_a_default_shell_only_those_that_inherit_it() {
+    let (_d, mut e) = editor();
+    focus(&mut e, EditorField::DefaultShell);
+    press(&mut e, Key::Right);
+    assert_eq!(
+        note(&e, &["agent", "tests", "pwsh"]),
+        "2 running sessions keep their old settings until restarted.",
+        "pwsh has a shell of its own"
+    );
+    press(&mut e, Key::Left);
+    assert_eq!(note(&e, &["agent"]), "");
+    e.click(&EditorHit::Colour(Some(ProjectColor::Orchid)));
+    assert_eq!(
+        note(&e, &["agent", "pwsh"]),
+        "2 running sessions keep their old settings until restarted."
+    );
+}
+
+#[test]
+fn saving_does_not_clear_the_note_because_running_sessions_still_have_the_old_settings() {
+    let (_d, mut e) = editor();
+    select_session(&mut e, 1);
+    focus(&mut e, EditorField::SessionFolder);
+    typed(&mut e, "x");
+    save_now(&mut e);
+    assert!(!e.is_dirty());
+    assert_eq!(
+        note(&e, &["tests"]),
+        "1 running session keeps its old settings until restarted."
+    );
+}
