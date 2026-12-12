@@ -103,6 +103,9 @@ pub struct ProjectView {
     pub branch: Option<GitChip>,
     /// The session `branch` belongs to, where a click on the chip opens the switcher.
     pub branch_session: Option<SessionId>,
+    /// The project comes from a `menel.toml` (a declared session belongs to it): its header gets
+    /// the edit button.
+    pub declared: bool,
 }
 
 /// What the Git chip of a pane header or project block shows (ADR-0014 §5).
@@ -295,6 +298,8 @@ pub struct ViewModel {
     pub tab_insert: Option<f32>,
     /// The pane over which the split direction picker is open.
     pub picker: Option<SessionId>,
+    /// The workspace editor sheet over the centre area, below the palette.
+    pub editor: Option<EditorView>,
 }
 
 /// The version mark next to the wordmark and the update dialog (ADR-0010). The app fills it in.
@@ -407,6 +412,145 @@ pub enum SwitcherRow {
     },
 }
 
+/// A field or control of the workspace editor (ADR-0015) that can take the keyboard focus, in no
+/// particular order: `editor::Editor` decides the reading order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorField {
+    Name,
+    Colour,
+    Root,
+    DefaultShell,
+    DefaultShellOther,
+    SessionList,
+    AddSession,
+    RemoveSession,
+    MoveUp,
+    MoveDown,
+    SessionName,
+    SessionShell,
+    SessionShellOther,
+    SessionFolder,
+    SessionRuns,
+    SessionAgent,
+    SessionAgentOther,
+    SessionCommand,
+    EnvKey(usize),
+    EnvValue(usize),
+    EnvRemove(usize),
+    AddVariable,
+    Reload,
+    Overwrite,
+}
+
+/// What a click on a region of the workspace editor does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorHit {
+    /// Focus the field. A select also moves to its next value and a button acts.
+    Field(EditorField),
+    /// Set the project colour (`None` is Auto).
+    Colour(Option<ProjectColor>),
+    /// Select the session at this index of the list.
+    Session(usize),
+    Save,
+    SaveAndStart,
+    Close,
+    /// The "Discard" button of the unsaved-changes question.
+    Discard,
+    /// The "Keep editing" button of the unsaved-changes question.
+    KeepEditing,
+}
+
+/// The value of a select: the label of the chosen option and, for "Other…", the text typed next
+/// to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceView {
+    pub label: String,
+    pub other: Option<String>,
+    pub error: bool,
+}
+
+/// One session of the editor's list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionItem {
+    pub name: String,
+    /// A declared session of this name is running in the host.
+    pub running: bool,
+    pub error: bool,
+}
+
+/// The selected session's fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionForm {
+    pub name: String,
+    pub name_error: bool,
+    pub shell: ChoiceView,
+    pub folder: String,
+    /// `"Shell"`, `"Agent"` or `"Command"`.
+    pub runs: String,
+    /// The agent select, when the session runs an agent.
+    pub agent: Option<ChoiceView>,
+    /// The command line, when the session runs a command.
+    pub command: Option<String>,
+    pub command_error: bool,
+    pub env: Vec<(String, String)>,
+    pub can_move_up: bool,
+    pub can_move_down: bool,
+}
+
+/// The project part of the editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectForm {
+    pub name: String,
+    pub name_error: bool,
+    pub colour: Option<ProjectColor>,
+    pub root: String,
+    pub shell: ChoiceView,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusKind {
+    Error,
+    Warning,
+    Saved,
+    Unsaved,
+    Busy,
+}
+
+/// The line at the bottom of the editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusLine {
+    pub text: String,
+    pub kind: StatusKind,
+}
+
+/// The workspace editor sheet (ADR-0015).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorView {
+    /// While the file loads, the sheet shows this instead of the form.
+    pub loading: Option<String>,
+    /// The workspace's name as typed.
+    pub name: String,
+    pub path: String,
+    /// The note about the keys the form keeps but does not edit; empty when there are none.
+    pub kept: String,
+    pub focus: EditorField,
+    /// Caret of the focused text field, in characters.
+    pub caret: usize,
+    pub project: ProjectForm,
+    pub sessions: Vec<SessionItem>,
+    pub selected: Option<usize>,
+    pub detail: Option<SessionForm>,
+    pub status: StatusLine,
+    /// "N running sessions keep their old settings until restarted."; empty when none do.
+    pub note: String,
+    /// The file changed on disk: the status line offers Reload and Overwrite.
+    pub conflict: bool,
+    /// The unsaved-changes question is open.
+    pub confirm_discard: bool,
+    /// Saving is in progress: the sheet takes no input.
+    pub saving: bool,
+}
+
 /// One line of the palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteItem {
@@ -452,6 +596,10 @@ pub enum Hit {
     PaletteDismiss,
     /// A Git chip: open the branch switcher of this session.
     GitChip(SessionId),
+    /// The `⋯` button of a declared project's header: edit its `menel.toml`.
+    EditWorkspace(String),
+    /// A control of the workspace editor sheet.
+    Editor(EditorHit),
     /// Click on the version mark: open the update dialog.
     UpdateOpen,
     /// The dialog's Update or Retry button.

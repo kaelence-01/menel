@@ -5,12 +5,13 @@
 //! parameter says logical; text is vertically centred on `cy`; a component returns the rectangle
 //! it covered, so callers can place the next one and register hit regions.
 
+use menel_ipc::msg::ProjectColor;
 use menel_render::{Icon, Rect, Rgba};
 
 use super::canvas::{Canvas, Style, rect};
 use super::theme::{
     CYAN, DIM, DROP_FILL, FAILED, NEBULA, NEBULA_2, OBSIDIAN, SCRIM, SILVER, STAR, VOID, WAITING,
-    WORKING, project_tint, radius, size, space, status_color, status_icon, text,
+    WORKING, project_color, project_tint, radius, size, space, status_color, status_icon, text,
 };
 use super::vm::{Dot, GitChip};
 use crate::layout::Side;
@@ -554,6 +555,316 @@ pub(crate) fn error_block(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, message: &
         );
     }
     r
+}
+
+/// The value of a field clipped to `room` physical px. When `tail` the end is kept, so the caret
+/// stays visible while typing; otherwise the start is kept and the cut shows `…`.
+fn clip_value(c: &mut Canvas<'_>, value: &str, st: Style, room: f32, tail: bool) -> String {
+    if !tail || c.width(value, st) <= room {
+        return value.to_owned();
+    }
+    let chars: Vec<char> = value.chars().collect();
+    for skip in 1..chars.len() {
+        let shown: String = std::iter::once('…')
+            .chain(chars[skip..].iter().copied())
+            .collect();
+        if c.width(&shown, st) <= room {
+            return shown;
+        }
+    }
+    "…".to_owned()
+}
+
+/// The box of a field: VOID fill and `radius::CONTROL`, with a NEBULA border, CYAN when `focused`
+/// and FAILED when `error`, which wins over focus.
+fn field_box(c: &mut Canvas<'_>, r: Rect, focused: bool, error: bool) {
+    let border = if error {
+        FAILED
+    } else if focused {
+        CYAN
+    } else {
+        NEBULA
+    };
+    c.fill_bordered(r, VOID, radius::CONTROL, border);
+}
+
+/// A text input in `r`: the value in `text::BODY`, or `placeholder` in `text::META` when the value
+/// is empty, inside the box of [`field_box`]. A focused field has a CYAN caret after the value
+/// and, when the value is wider than the box, shows its end behind a `…`; an unfocused one shows
+/// its start and ends in `…`. Returns `r`.
+pub(crate) fn text_field(
+    c: &mut Canvas<'_>,
+    r: Rect,
+    value: &str,
+    placeholder: &str,
+    focused: bool,
+    error: bool,
+) -> Rect {
+    text_field_at(c, r, value, placeholder, focused, error, None)
+}
+
+/// [`text_field`] with the caret of a focused field after `caret` characters of the value
+/// (`None`: after all of it). The text before the caret keeps its end in view, the rest follows
+/// it and ends in `…` when it does not fit.
+pub(crate) fn text_field_at(
+    c: &mut Canvas<'_>,
+    r: Rect,
+    value: &str,
+    placeholder: &str,
+    focused: bool,
+    error: bool,
+    caret: Option<usize>,
+) -> Rect {
+    field_box(c, r, focused, error);
+    let pad = c.px(space::M);
+    let cy = r.y + r.h / 2.0;
+    let caret_w = c.px(size::FOCUS_RING);
+    let room = (r.w - 2.0 * pad - if focused { caret_w } else { 0.0 }).max(0.0);
+    let mut end = r.x + pad;
+    if value.is_empty() {
+        c.text(end, cy, placeholder, text::META, Some(room));
+    } else if focused {
+        let at = caret.map_or(value.len(), |k| {
+            value.char_indices().nth(k).map_or(value.len(), |(b, _)| b)
+        });
+        let (head, tail) = value.split_at(at);
+        let shown = clip_value(c, head, text::BODY, room, true);
+        end += c.text(end, cy, &shown, text::BODY, Some(room));
+        if !tail.is_empty() {
+            let left = (r.x + pad + room - end).max(0.0);
+            c.text(end, cy, tail, text::BODY, Some(left));
+        }
+    } else {
+        let shown = clip_value(c, value, text::BODY, room, false);
+        c.text(end, cy, &shown, text::BODY, Some(room));
+    }
+    if focused {
+        let ch = c.px(space::XL);
+        let x = end.min(r.x + r.w - pad);
+        c.fill(rect(x, cy - ch / 2.0, caret_w, ch), CYAN, 0.0);
+    }
+    r
+}
+
+/// A label above a field, `text::LABEL`, with its top at `y`. Returns the line.
+pub(crate) fn field_label(c: &mut Canvas<'_>, x: f32, y: f32, label: &str) -> Rect {
+    let h = c.px(size::FORM_LINE_H);
+    let w = c.text(x, y + h / 2.0, label, text::LABEL, None);
+    rect(x, y, w, h)
+}
+
+/// Text under a field with its top at `y`, `w` wide: `text::META`, wrapped to the width with
+/// [`wrap_lines`], one `size::FORM_LINE_H` per line. Returns the block.
+pub(crate) fn field_hint(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, hint: &str) -> Rect {
+    form_lines(c, x, y, w, hint, text::META)
+}
+
+/// [`field_hint`] for the message of a field in error: FAILED instead of SILVER.
+pub(crate) fn field_error(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, message: &str) -> Rect {
+    form_lines(c, x, y, w, message, text::META.color(FAILED))
+}
+
+fn form_lines(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, body: &str, st: Style) -> Rect {
+    let line = c.px(size::FORM_LINE_H);
+    let lines = wrap_lines(c, body, st, w);
+    for (i, l) in lines.iter().enumerate() {
+        c.text(x, y + (i as f32 + 0.5) * line, l, st, Some(w));
+    }
+    rect(x, y, w, lines.len() as f32 * line)
+}
+
+/// A drop-down in `r`: a field box with the value in `text::BODY` and a `▾` in SILVER at the
+/// right. It only draws the closed state; the options are the caller's. Returns `r`.
+pub(crate) fn select(c: &mut Canvas<'_>, r: Rect, value: &str, focused: bool) -> Rect {
+    field_box(c, r, focused, false);
+    let pad = c.px(space::M);
+    let cy = r.y + r.h / 2.0;
+    let arrow = text::META.color(SILVER);
+    let arrow_x = c.text_right(r.x + r.w - pad, cy, SELECT_ARROW, arrow);
+    let room = (arrow_x - c.px(space::M) - (r.x + pad)).max(0.0);
+    c.text(r.x + pad, cy, value, text::BODY, Some(room));
+    r
+}
+
+const SELECT_ARROW: &str = "▾";
+
+/// The "Auto" choice and one swatch per project colour, from `x`, `size::SWATCH` high and centred
+/// on `cy`, `space::M` apart. "Auto" is a bordered chip with its label; a colour is a square in
+/// its project colour. The `selected` one (`None` is "Auto") is ringed in CYAN, outside its
+/// rectangle by `size::FOCUS_RING`; "Auto" has a NEBULA_2 border when not selected. Returns each
+/// choice with its rectangle, for hit regions.
+pub(crate) fn swatches(
+    c: &mut Canvas<'_>,
+    x: f32,
+    cy: f32,
+    selected: Option<ProjectColor>,
+) -> Vec<(Option<ProjectColor>, Rect)> {
+    let (side, gap, ring) = (c.px(size::SWATCH), c.px(space::M), c.px(size::FOCUS_RING));
+    let top = cy - side / 2.0;
+    let mut out = Vec::with_capacity(ProjectColor::ALL.len() + 1);
+
+    let label = text::META;
+    let auto_w = c.width("Auto", label) + 2.0 * c.px(space::M);
+    let auto = rect(x, top, auto_w, side);
+    let (ink, border) = if selected.is_none() {
+        (STAR, CYAN)
+    } else {
+        (SILVER, NEBULA_2)
+    };
+    c.fill_bordered(auto, NEBULA, radius::CONTROL, border);
+    c.text_centred(auto.x, auto.w, cy, "Auto", label.color(ink));
+    out.push((None, auto));
+
+    let mut sx = auto.x + auto.w + gap;
+    for color in ProjectColor::ALL {
+        let r = rect(sx, top, side, side);
+        c.fill(r, project_color(color), radius::CONTROL);
+        if selected == Some(color) {
+            let outer = rect(r.x - ring, r.y - ring, r.w + 2.0 * ring, r.h + 2.0 * ring);
+            c.fill_bordered(outer, transparent(), radius::CONTROL, CYAN);
+        }
+        out.push((Some(color), r));
+        sx += side + gap;
+    }
+    out
+}
+
+/// An environment-variable row in `r`: two [`text_field`]s, key then value, `space::M` apart,
+/// and an `×` [`icon_button`] at the right to remove it, centred on the row. `focused_cell` is 0
+/// for the key, 1 for the value and 2 for the button, which gets a CYAN ring. Returns `(key,
+/// value, remove)`.
+pub(crate) fn key_value_row(
+    c: &mut Canvas<'_>,
+    r: Rect,
+    key: &str,
+    value: &str,
+    focused_cell: Option<u8>,
+) -> (Rect, Rect, Rect) {
+    key_value_row_at(c, r, key, value, focused_cell, None)
+}
+
+/// [`key_value_row`] with the caret of the focused field after `caret` characters, as
+/// [`text_field_at`] places it.
+pub(crate) fn key_value_row_at(
+    c: &mut Canvas<'_>,
+    r: Rect,
+    key: &str,
+    value: &str,
+    focused_cell: Option<u8>,
+    caret: Option<usize>,
+) -> (Rect, Rect, Rect) {
+    let (gap, btn) = (c.px(space::M), c.px(size::SYMBOL));
+    let cy = r.y + r.h / 2.0;
+    let remove = icon_button(c, r.x + r.w, cy, "×");
+    let fields_w = (r.w - btn - 2.0 * gap).max(0.0);
+    let field_w = ((fields_w - gap) / 2.0).max(0.0);
+    let key_r = rect(r.x, r.y, field_w, r.h);
+    let value_r = rect(r.x + field_w + gap, r.y, field_w, r.h);
+    text_field_at(c, key_r, key, "NAME", focused_cell == Some(0), false, caret);
+    text_field_at(
+        c,
+        value_r,
+        value,
+        "value",
+        focused_cell == Some(1),
+        false,
+        caret,
+    );
+    if focused_cell == Some(2) {
+        c.ring(remove, CYAN, radius::CONTROL, size::FOCUS_RING);
+    }
+    (key_r, value_r, remove)
+}
+
+/// A small button from its left edge `x`, `size::SEGMENT_H` high and centred on `cy`, for actions
+/// that sit next to a list or a form row: NEBULA fill, `text::LABEL`. The border is NEBULA_2, CYAN
+/// when `focused`; a disabled one has DIM text. Returns the button.
+pub(crate) fn text_button(
+    c: &mut Canvas<'_>,
+    x: f32,
+    cy: f32,
+    label: &str,
+    enabled: bool,
+    focused: bool,
+) -> Rect {
+    let st = chip_label_style();
+    let (pad, h) = (c.px(space::M), c.px(size::SEGMENT_H));
+    let r = rect(x, cy - h / 2.0, c.width(label, st) + 2.0 * pad, h);
+    let border = if focused { CYAN } else { NEBULA_2 };
+    c.fill_bordered(r, NEBULA, radius::CONTROL, border);
+    let ink = if enabled { STAR } else { DIM };
+    c.text_centred(r.x, r.w, cy, label, st.color(ink));
+    r
+}
+
+/// A row of a list of sessions in `r`: [`list_row`], then the status mark of a running (Shell) or
+/// stopped (Ended) session, the `name` in `text::BODY` (FAILED when `error`) and `running` or
+/// `not running` in META at the right. A `focused` list rings its selected row in CYAN.
+pub(crate) fn session_row(
+    c: &mut Canvas<'_>,
+    r: Rect,
+    name: &str,
+    running: bool,
+    selected: bool,
+    focused: bool,
+    error: bool,
+) {
+    list_row(c, r, selected);
+    if selected && focused {
+        c.ring(r, CYAN, radius::CONTROL, size::BORDER);
+    }
+    let (pad, gap, mark) = (c.px(space::L), c.px(space::S), c.px(size::STATUS_MARK));
+    let cy = r.y + r.h / 2.0;
+    let dot = if running { Dot::Shell } else { Dot::Ended };
+    status_mark(c, r.x + pad + mark / 2.0, cy, dot);
+    let state = if running { "running" } else { "not running" };
+    let left = c.text_right(r.x + r.w - pad, cy, state, text::META);
+    let ink = if error { FAILED } else { STAR };
+    let x = r.x + pad + mark + gap;
+    c.text(
+        x,
+        cy,
+        name,
+        text::BODY.color(ink),
+        Some((left - gap - x).max(0.0)),
+    );
+}
+
+/// The title of a group of fields, from `(x, y)`, `w` wide: `title` in capitals with
+/// `text::SECTION` over a NEBULA line. Returns the band, `size::FORM_LINE_H` plus the line high.
+pub(crate) fn group_title(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, title: &str) -> Rect {
+    let h = c.px(size::FORM_LINE_H);
+    let line = c.px(size::BORDER);
+    c.text(
+        x,
+        y + h / 2.0,
+        &title.to_uppercase(),
+        text::SECTION,
+        Some(w),
+    );
+    c.fill(rect(x, y + h, w, line), NEBULA, 0.0);
+    rect(x, y, w, h + line)
+}
+
+/// A sheet over `area`: a SCRIM over all of it so what is under keeps showing dimmed, and a
+/// [`card`] inset by `space::XXL`. Returns the card's content rectangle, `space::XL` inside it.
+/// Draw it in the popup layer when `area` covers terminals.
+pub(crate) fn sheet(c: &mut Canvas<'_>, area: Rect) -> Rect {
+    c.fill(area, SCRIM, 0.0);
+    let (inset, pad) = (c.px(space::XXL), c.px(space::XL));
+    let frame = rect(
+        area.x + inset,
+        area.y + inset,
+        (area.w - 2.0 * inset).max(0.0),
+        (area.h - 2.0 * inset).max(0.0),
+    );
+    card(c, frame);
+    rect(
+        frame.x + pad,
+        frame.y + pad,
+        (frame.w - 2.0 * pad).max(0.0),
+        (frame.h - 2.0 * pad).max(0.0),
+    )
 }
 
 pub(crate) use catalogue::catalogue;

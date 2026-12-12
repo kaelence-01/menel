@@ -1759,6 +1759,36 @@ impl State {
         Ok(Some(ClientMsg::Rename { session, name }))
     }
 
+    /// The project of the focused session when that session comes from a `menel.toml`.
+    pub fn focused_declared_group(&self) -> Option<String> {
+        let info = &self.sessions.get(&self.focused?)?.info;
+        info.declared.then(|| info.group.clone()).flatten()
+    }
+
+    fn has_declared_in(&self, group: &str) -> bool {
+        self.sessions
+            .values()
+            .any(|s| s.info.declared && s.info.group.as_deref() == Some(group))
+    }
+
+    /// Names of the declared sessions of project `group` that are booting or running.
+    pub fn declared_running(&self, group: &str) -> Vec<String> {
+        self.sessions
+            .values()
+            .filter(|s| {
+                s.info.declared
+                    && s.info.group.as_deref() == Some(group)
+                    && matches!(s.info.state, SessionState::Booting | SessionState::Running)
+            })
+            .map(|s| s.info.name.clone())
+            .collect()
+    }
+
+    /// The host's description of every session, as `--workspace` compares them with a plan.
+    pub fn infos(&self) -> Vec<SessionInfo> {
+        self.sessions.values().map(|s| s.info.clone()).collect()
+    }
+
     /// Display name of the focused session.
     pub fn focused_name(&self) -> Option<String> {
         let s = self.sessions.get(&self.focused?)?;
@@ -2352,6 +2382,8 @@ impl State {
             drop_preview: None,
             tab_insert: None,
             picker: None,
+            // The workspace editor belongs to the app, like the palette.
+            editor: None,
         }
     }
 
@@ -2410,6 +2442,7 @@ impl State {
                     active: false,
                     branch: grouped.then(|| self.git_chip(row.id)).flatten(),
                     branch_session: grouped.then_some(row.id),
+                    declared: grouped && self.has_declared_in(&row.group),
                 });
             }
             let view = views.last_mut().expect("a block was just pushed");

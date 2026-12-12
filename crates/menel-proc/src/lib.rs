@@ -15,7 +15,9 @@ pub mod exec;
 pub mod platform;
 
 pub use exec::{ExecOutput, git_command, run_limited};
-pub use platform::{attach_parent_console, detach_background, hide_console_window, open_url};
+pub use platform::{
+    attach_parent_console, detach_background, hide_console_window, open_url, wsl_distros,
+};
 
 /// Operating-system process identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

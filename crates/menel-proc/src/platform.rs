@@ -44,6 +44,52 @@ pub fn hide_console_window(cmd: &mut std::process::Command) {
     }
 }
 
+/// Names of the installed WSL distros, in the order `wsl.exe -l -q` prints them. That list does
+/// not mark the default distro, so this cannot tell which one it is. Empty when WSL is missing,
+/// the call fails or times out, and on every platform but Windows.
+pub fn wsl_distros() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        use std::time::Duration;
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        const MAX_OUTPUT: usize = 64 * 1024;
+        let mut cmd = std::process::Command::new("wsl.exe");
+        cmd.args(["-l", "-q"]);
+        match crate::exec::run_limited(&mut cmd, TIMEOUT, MAX_OUTPUT) {
+            Ok(out) if out.code == Some(0) && !out.timed_out => parse_wsl_list(&out.stdout),
+            _ => Vec::new(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// The distro names in the raw output of `wsl.exe -l -q`: UTF-16LE with an optional BOM, one name
+/// per line. Blank lines are dropped.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_wsl_list(raw: &[u8]) -> Vec<String> {
+    decode_utf16le(raw)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Decodes UTF-16LE bytes: strips a BOM, NULs and `\r`, and ignores a
+/// dangling odd byte. Invalid surrogates become U+FFFD.
+fn decode_utf16le(raw: &[u8]) -> String {
+    let units = raw
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]));
+    char::decode_utf16(units)
+        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .filter(|&c| !matches!(c, '\u{feff}' | '\0' | '\r'))
+        .collect()
+}
+
 /// The user's `Path` (`HKCU\Environment\Path`) as stored, without expanding `%VAR%` entries.
 /// `Ok(None)` when the value does not exist. `Unsupported` outside Windows.
 pub fn user_path() -> io::Result<Option<String>> {
@@ -243,6 +289,50 @@ pub(crate) fn sample(pid: u32) -> io::Result<ProcSample> {
 
 #[cfg(test)]
 mod tests {
+    use super::{decode_utf16le, parse_wsl_list};
+
+    fn utf16(text: &str, bom: bool) -> Vec<u8> {
+        let units = bom
+            .then_some(0xfeff_u16)
+            .into_iter()
+            .chain(text.encode_utf16());
+        units.flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn wsl_list_strips_bom_and_crlf() {
+        let raw = utf16("Ubuntu\r\nDebian\r\n", true);
+        assert_eq!(parse_wsl_list(&raw), ["Ubuntu", "Debian"]);
+    }
+
+    #[test]
+    fn wsl_list_without_bom_and_with_trailing_nuls() {
+        let mut raw = utf16("Ubuntu-22.04\nkali-linux\n", false);
+        raw.extend([0, 0, 0, 0]);
+        assert_eq!(parse_wsl_list(&raw), ["Ubuntu-22.04", "kali-linux"]);
+    }
+
+    #[test]
+    fn wsl_list_drops_blank_lines_and_empty_input() {
+        assert!(parse_wsl_list(b"").is_empty());
+        assert!(parse_wsl_list(&utf16("\r\n\r\n", true)).is_empty());
+        assert_eq!(parse_wsl_list(&utf16("\r\nA\r\n\r\nB", true)), ["A", "B"]);
+    }
+
+    #[test]
+    fn utf16_decoding_survives_an_odd_byte_and_bad_surrogates() {
+        let mut raw = utf16("ok", false);
+        raw.push(0x41);
+        assert_eq!(decode_utf16le(&raw), "ok");
+        assert_eq!(decode_utf16le(&[0x00, 0xd8, 0x41, 0x00]), "\u{fffd}A");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn wsl_distros_is_empty_off_windows() {
+        assert!(super::wsl_distros().is_empty());
+    }
+
     #[test]
     fn open_url_rejects_empty_and_nul() {
         for bad in ["", "http://a/\0b"] {

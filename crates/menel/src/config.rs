@@ -83,13 +83,13 @@ pub struct Profile {
     pub cwd: Option<String>,
 }
 
-/// Where the remembered zoom is kept: `ui-state.toml` next to the config file. A separate file,
-/// so the app never rewrites the user's `config.toml`.
+/// Where the UI state is kept (the zoom and the known workspaces): `ui-state.toml` next to the
+/// config file. A separate file, so the app never rewrites the user's `config.toml`.
 pub fn zoom_path(os: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     Some(path(os, env)?.with_file_name("ui-state.toml"))
 }
 
-/// Where the project layouts are kept: `layouts.json` in the same folder as the zoom.
+/// Where the project layouts are kept: `layouts.json` in the same folder as the UI state.
 pub fn layouts_path(os: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     Some(zoom_path(os, env)?.with_file_name("layouts.json"))
 }
@@ -113,7 +113,8 @@ pub fn load_zoom(os: &str) -> Option<f32> {
     load_zoom_at(&zoom_path(os, &|k| std::env::var(k).ok())?)
 }
 
-/// Writes the remembered zoom, or removes the file for `None` (back to the config's size).
+/// Writes the remembered zoom, or drops it for `None` (back to the config's size). The known
+/// workspaces are kept.
 pub fn save_zoom(os: &str, zoom: Option<f32>) -> std::io::Result<()> {
     match zoom_path(os, &|k| std::env::var(k).ok()) {
         Some(path) => save_zoom_at(&path, zoom),
@@ -125,19 +126,156 @@ fn load_zoom_at(path: &Path) -> Option<f32> {
     parse_zoom(&std::fs::read_to_string(path).ok()?)
 }
 
-/// Writes through a temp file and a rename, so a crash never leaves a half-written file.
 fn save_zoom_at(path: &Path, zoom: Option<f32>) -> std::io::Result<()> {
-    let Some(zoom) = zoom else {
+    update_state(path, |root| match zoom {
+        // Through the shortest decimal form: an f32 widened to f64 would print as 14.100000381.
+        Some(z) => {
+            let value = z.to_string().parse().unwrap_or(f64::from(z));
+            root.insert("zoom".into(), toml::Value::Float(value));
+        }
+        None => {
+            root.remove("zoom");
+        }
+    })
+}
+
+/// Most workspace files `ui-state.toml` remembers.
+pub const MAX_KNOWN_WORKSPACES: usize = 20;
+
+/// The `workspaces` list of a `ui-state.toml`: absolute paths of `menel.toml` files, most recent
+/// first. Empty when the text is broken or the key is missing; entries that are not strings are
+/// skipped.
+pub fn parse_workspaces(text: &str) -> Vec<PathBuf> {
+    let Ok(root) = text.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    let Some(toml::Value::Array(items)) = root.get("workspaces") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Whether two workspace paths name the same file: Windows paths ignore case and the kind of
+/// slash.
+fn same_workspace(os: &str, a: &Path, b: &Path) -> bool {
+    if os == "windows" {
+        let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+        norm(a) == norm(b)
+    } else {
+        a == b
+    }
+}
+
+/// `list` with `path` moved to the front: no duplicates, at most [`MAX_KNOWN_WORKSPACES`].
+fn with_workspace_first(os: &str, list: &[PathBuf], path: &Path) -> Vec<PathBuf> {
+    let mut out = vec![path.to_path_buf()];
+    for p in list {
+        if !same_workspace(os, p, path) && !out.iter().any(|q| same_workspace(os, q, p)) {
+            out.push(p.clone());
+        }
+    }
+    out.truncate(MAX_KNOWN_WORKSPACES);
+    out
+}
+
+/// `list` without `path`.
+fn without_workspace(os: &str, list: &[PathBuf], path: &Path) -> Vec<PathBuf> {
+    list.iter()
+        .filter(|p| !same_workspace(os, p, path))
+        .cloned()
+        .collect()
+}
+
+fn set_workspaces(root: &mut toml::Table, list: &[PathBuf]) {
+    if list.is_empty() {
+        root.remove("workspaces");
+    } else {
+        let items = list
+            .iter()
+            .map(|p| toml::Value::String(p.to_string_lossy().into_owned()))
+            .collect();
+        root.insert("workspaces".into(), toml::Value::Array(items));
+    }
+}
+
+fn state_path() -> Option<PathBuf> {
+    zoom_path(std::env::consts::OS, &|k| std::env::var(k).ok())
+}
+
+/// The workspace files the UI opened or created, most recent first. Missing files are still
+/// listed: the caller drops them when it opens one.
+pub fn load_known_workspaces(os: &str) -> Vec<PathBuf> {
+    let Some(path) = zoom_path(os, &|k| std::env::var(k).ok()) else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(path)
+        .map(|t| parse_workspaces(&t))
+        .unwrap_or_default()
+}
+
+/// Moves `path` to the front of the known workspaces (at most [`MAX_KNOWN_WORKSPACES`]).
+pub fn remember_workspace(os: &str, path: &Path) -> std::io::Result<()> {
+    match state_path() {
+        Some(file) => remember_workspace_at(os, &file, path),
+        None => Ok(()),
+    }
+}
+
+/// Removes `path` from the known workspaces.
+pub fn forget_workspace(os: &str, path: &Path) -> std::io::Result<()> {
+    match state_path() {
+        Some(file) => forget_workspace_at(os, &file, path),
+        None => Ok(()),
+    }
+}
+
+fn remember_workspace_at(os: &str, file: &Path, path: &Path) -> std::io::Result<()> {
+    update_state(file, |root| {
+        let now = std::fs::read_to_string(file)
+            .map(|t| parse_workspaces(&t))
+            .unwrap_or_default();
+        set_workspaces(root, &with_workspace_first(os, &now, path));
+    })
+}
+
+fn forget_workspace_at(os: &str, file: &Path, path: &Path) -> std::io::Result<()> {
+    update_state(file, |root| {
+        let now = std::fs::read_to_string(file)
+            .map(|t| parse_workspaces(&t))
+            .unwrap_or_default();
+        set_workspaces(root, &without_workspace(os, &now, path));
+    })
+}
+
+/// Applies `change` to the table of `ui-state.toml` and writes it back, so one key never drops
+/// the others. A missing or broken file starts as an empty table; the file is removed when no key
+/// is left. The write goes through a temp file and a rename, so a crash never leaves a
+/// half-written file.
+fn update_state(path: &Path, change: impl FnOnce(&mut toml::Table)) -> std::io::Result<()> {
+    let mut root = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+        .unwrap_or_default();
+    change(&mut root);
+    if root.is_empty() {
         return match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
-    };
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    let body = toml::to_string(&root).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("toml.tmp");
-    let text = format!("# Written by MENEL: the last zoom. Ctrl+0 removes it.\nzoom = {zoom}\n");
+    let text = format!(
+        "# Written by MENEL: the last zoom (Ctrl+0 removes it) and known workspaces.\n{body}"
+    );
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -461,6 +599,93 @@ mod tests {
         assert!(!file.exists());
         save_zoom_at(&file, None).unwrap();
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn temp_state(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("menel-state-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (dir.clone(), dir.join("ui-state.toml"))
+    }
+
+    fn paths(list: &[&str]) -> Vec<PathBuf> {
+        list.iter().map(PathBuf::from).collect()
+    }
+
+    fn read_workspaces(file: &Path) -> Vec<PathBuf> {
+        parse_workspaces(&std::fs::read_to_string(file).unwrap())
+    }
+
+    #[test]
+    fn zoom_and_workspaces_keep_each_other() {
+        let (dir, file) = temp_state("both");
+        remember_workspace_at("linux", &file, Path::new("/a/menel.toml")).unwrap();
+        save_zoom_at(&file, Some(18.5)).unwrap();
+        assert_eq!(load_zoom_at(&file), Some(18.5));
+        assert_eq!(read_workspaces(&file), paths(&["/a/menel.toml"]));
+
+        remember_workspace_at("linux", &file, Path::new("/b/menel.toml")).unwrap();
+        assert_eq!(load_zoom_at(&file), Some(18.5));
+
+        save_zoom_at(&file, None).unwrap();
+        assert_eq!(load_zoom_at(&file), None);
+        assert_eq!(
+            read_workspaces(&file),
+            paths(&["/b/menel.toml", "/a/menel.toml"])
+        );
+
+        forget_workspace_at("linux", &file, Path::new("/a/menel.toml")).unwrap();
+        forget_workspace_at("linux", &file, Path::new("/b/menel.toml")).unwrap();
+        assert!(!file.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remembering_moves_to_the_front_without_duplicates() {
+        let list = paths(&["/a", "/b", "/c"]);
+        let out = with_workspace_first("linux", &list, Path::new("/b"));
+        assert_eq!(out, paths(&["/b", "/a", "/c"]));
+        assert_eq!(
+            without_workspace("linux", &out, Path::new("/a")),
+            paths(&["/b", "/c"])
+        );
+    }
+
+    #[test]
+    fn known_workspaces_are_capped() {
+        let mut list = Vec::new();
+        for i in 0..30 {
+            list = with_workspace_first("linux", &list, Path::new(&format!("/w{i}")));
+        }
+        assert_eq!(list.len(), MAX_KNOWN_WORKSPACES);
+        assert_eq!(list[0], PathBuf::from("/w29"));
+        assert_eq!(list[MAX_KNOWN_WORKSPACES - 1], PathBuf::from("/w10"));
+    }
+
+    #[test]
+    fn windows_workspace_paths_compare_without_case_or_slash_kind() {
+        let list = paths(&["C:\\Work\\App\\menel.toml"]);
+        let out = with_workspace_first("windows", &list, Path::new("c:/work/app/MENEL.toml"));
+        assert_eq!(out, paths(&["c:/work/app/MENEL.toml"]));
+        let out = with_workspace_first("linux", &list, Path::new("c:/work/app/MENEL.toml"));
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn a_broken_state_file_gives_no_workspaces_and_is_replaced_on_save() {
+        assert!(parse_workspaces("workspaces = [[[").is_empty());
+        assert!(parse_workspaces("workspaces = 3\n").is_empty());
+        assert!(parse_workspaces("").is_empty());
+        assert_eq!(
+            parse_workspaces("workspaces = [\"/a\", 4, \"\"]\n"),
+            paths(&["/a"])
+        );
+
+        let (dir, file) = temp_state("broken");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, "zoom = [[[\n").unwrap();
+        remember_workspace_at("linux", &file, Path::new("/a")).unwrap();
+        assert_eq!(read_workspaces(&file), paths(&["/a"]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
