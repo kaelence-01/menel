@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude
 pr: pending
-version: unreleased
+version: v0.2.1
 ---
 
 # Workspace editor for `menel.toml` (ADR)

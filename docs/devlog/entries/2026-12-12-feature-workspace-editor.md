@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude (orchestrator)
 pr: pending
-version: unreleased
+version: v0.2.1
 ---
 
 # Workspace editor in the window (ADR-0015)
