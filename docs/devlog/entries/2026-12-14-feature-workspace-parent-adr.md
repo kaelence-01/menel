@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude
 pr: pending
-version: unreleased
+version: v0.2.2
 ---
 
 # Workspace trees, a home for workspaces, adopting open sessions, and a Settings tab (ADRs)
