@@ -1,6 +1,6 @@
 # ADR-0015 — Workspace editor: edit and create `menel.toml` from the UI
 
-- **Status:** Proposed
+- **Status:** Proposed; §4 (the sheet) superseded by [ADR-0017](0017-settings-tab.md)
 - **Date:** 2026-12-11
 
 ## Context
