@@ -452,7 +452,9 @@ fn children_inherit_shell_and_cwd_but_not_env_or_agent() {
     }
     assert_eq!(by("top").spec.env.len(), 1);
     assert_eq!(by("own").spec.program, "pwsh");
-    assert_eq!(by("own").spec.cwd.as_deref(), Some("/p/code/other"));
+    // A native session joins with the platform separator.
+    let other = w.root.join("other").to_string_lossy().into_owned();
+    assert_eq!(by("own").spec.cwd.as_deref(), Some(other.as_str()));
 }
 
 #[test]

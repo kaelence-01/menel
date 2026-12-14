@@ -88,4 +88,7 @@ open sessions into a workspace meant killing them, along with the agents' conver
     id;
   - `ui::select` has no error state, so the editor draws the ring itself;
   - the gallery has no scene for a form filled from open sessions.
+- CI on Windows failed in `children_inherit_shell_and_cwd_but_not_env_or_agent`: the expected
+  folder of a native session was written with `/`, while Windows joins with `\`. The test now
+  builds it with `Path::join`.
 - Next: ADR-0017 (Settings tab with the live TOML, update chip).
