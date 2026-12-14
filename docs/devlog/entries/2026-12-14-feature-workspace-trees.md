@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude, sonnet (T1, T2, T3, T4a, T4b)
 pr: pending
-version: unreleased
+version: v0.2.2
 ---
 
 # Workspace trees, a workspaces folder, and adopting open sessions
