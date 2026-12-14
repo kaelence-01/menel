@@ -487,3 +487,76 @@ fn suggested_names() {
         assert!(valid_name(&n(p)));
     }
 }
+
+// ----- parent (ADR-0016) ---------------------------------------------------------------------
+
+const TREE: &str = r#"[workspace]
+name = "tree"
+
+[[session]]
+name = "top"   # the parent
+
+[[session]]
+name   = "kid"
+parent = "top" # child
+"#;
+
+#[test]
+fn parent_round_trips_with_comments() {
+    let (_t, doc, draft) = open(TREE);
+    assert_eq!(draft.sessions[0].parent, None);
+    assert_eq!(draft.sessions[1].parent.as_deref(), Some("top"));
+    assert_eq!(doc.render(&draft).unwrap(), TREE);
+}
+
+#[test]
+fn parent_can_be_set_and_cleared() {
+    let (_t, doc, base) = open(TREE);
+    let mut d = base.clone();
+    d.sessions[1].parent = None;
+    let out = doc.render(&d).unwrap();
+    assert!(!out.contains("parent ="), "{out}");
+    assert!(out.contains("# the parent"));
+
+    let mut d = base.clone();
+    d.sessions[1].parent = Some("top".into());
+    d.sessions.push(DraftSession::new("third"));
+    d.sessions[0].parent = None;
+    d.sessions[2].parent = Some("kid".into());
+    let out = doc.render(&d).unwrap();
+    assert!(
+        out.contains("[[session]]\nname = \"third\"\nparent = \"kid\"\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn new_session_gets_parent_right_after_name() {
+    let (_t, doc, base) = open(TREE);
+    let mut d = base.clone();
+    let mut n = DraftSession::new("extra");
+    n.shell = Some("cmd".into());
+    n.parent = Some("top".into());
+    d.sessions.push(n);
+    let out = doc.render(&d).unwrap();
+    assert!(
+        out.contains("name = \"extra\"\nparent = \"top\"\nshell = \"cmd\"\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn draft_with_a_cycle_or_unknown_parent_is_refused() {
+    let (_t, mut doc, base) = open(TREE);
+    let mut d = base.clone();
+    d.sessions[0].parent = Some("kid".into());
+    let e = doc.save(&d, true).unwrap_err().to_string();
+    assert!(e.ends_with("sessions form a cycle: top → kid → top"), "{e}");
+    let mut d = base.clone();
+    d.sessions[1].parent = Some("ghost".into());
+    let e = doc.render(&d).unwrap_err().to_string();
+    assert!(
+        e.ends_with("session `kid`: parent `ghost` is not a session of this file"),
+        "{e}"
+    );
+}

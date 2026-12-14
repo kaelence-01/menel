@@ -5,7 +5,7 @@
 use menel_render::Rect;
 
 use super::canvas::{Canvas, rect};
-use super::theme::{CYAN, DIM, FAILED, NEBULA, SCRIM, SILVER, WAITING, size, space, text};
+use super::theme::{CYAN, DIM, FAILED, NEBULA, SCRIM, SILVER, WAITING, radius, size, space, text};
 use super::ui::{self, ButtonKind};
 use super::vm::{
     ChoiceView, Dot, EditorField, EditorHit, EditorView, Hit, SessionForm, StatusKind,
@@ -260,7 +260,7 @@ fn session_list(c: &mut Canvas<'_>, f: &Form<'_>, x: f32, y: f32, w: f32, bottom
         ui::session_row(
             c,
             row,
-            &s.name,
+            &s.label,
             s.running,
             e.selected == Some(i),
             focused,
@@ -309,7 +309,14 @@ fn detail(c: &mut Canvas<'_>, f: &Form<'_>, d: &SessionForm, x: f32, y: f32, w: 
         "name",
         d.name_error,
     );
-    let r = f.labelled(c, right, y, col_w, "Shell");
+    let r = f.labelled(c, right, y, col_w, "Parent");
+    f.select(c, r, EditorField::SessionParent, &d.parent.label);
+    if d.parent.error {
+        c.ring(r, FAILED, radius::CONTROL, size::BORDER);
+    }
+
+    let y = y + row;
+    let r = f.labelled(c, x, y, col_w, "Shell");
     f.choice(
         c,
         r,
@@ -317,16 +324,21 @@ fn detail(c: &mut Canvas<'_>, f: &Form<'_>, d: &SessionForm, x: f32, y: f32, w: 
         EditorField::SessionShell,
         EditorField::SessionShellOther,
     );
+    let r = f.labelled(c, right, y, col_w, "Folder");
+    f.text(
+        c,
+        r,
+        EditorField::SessionFolder,
+        &d.folder,
+        &d.folder_hint,
+        false,
+    );
 
     let y = y + row;
-    let r = f.labelled(c, x, y, col_w, "Folder");
-    f.text(c, r, EditorField::SessionFolder, &d.folder, "root", false);
-    let r = f.labelled(c, right, y, col_w, "Runs");
+    let r = f.labelled(c, x, y, col_w, "Runs");
     f.select(c, r, EditorField::SessionRuns, &d.runs);
-
-    let y = y + row;
     if let Some(agent) = &d.agent {
-        let r = f.labelled(c, x, y, col_w, "Agent");
+        let r = f.labelled(c, right, y, col_w, "Agent");
         f.choice(
             c,
             r,
@@ -334,7 +346,9 @@ fn detail(c: &mut Canvas<'_>, f: &Form<'_>, d: &SessionForm, x: f32, y: f32, w: 
             EditorField::SessionAgent,
             EditorField::SessionAgentOther,
         );
-    } else if let Some(command) = &d.command {
+    }
+    let mut y = y + row;
+    if let Some(command) = &d.command {
         let r = f.labelled(c, x, y, w, "Command");
         f.text(
             c,
@@ -344,8 +358,8 @@ fn detail(c: &mut Canvas<'_>, f: &Form<'_>, d: &SessionForm, x: f32, y: f32, w: 
             "program \"argument with spaces\"",
             d.command_error,
         );
+        y += row;
     }
-    let y = if d.runs == "Shell" { y } else { y + row };
     environment(c, f, d, x, y, w, bottom);
 }
 
@@ -549,11 +563,13 @@ mod tests {
             sessions: vec![
                 SessionItem {
                     name: "agent".into(),
+                    label: "agent".into(),
                     running: true,
                     error: false,
                 },
                 SessionItem {
                     name: "api".into(),
+                    label: "↳ api".into(),
                     running: false,
                     error: false,
                 },
@@ -562,7 +578,9 @@ mod tests {
             detail: Some(SessionForm {
                 name: "api".into(),
                 name_error: false,
+                parent: choice("agent", None),
                 shell: choice("Default", None),
+                folder_hint: "root".into(),
                 folder: "services/api".into(),
                 runs: "Command".into(),
                 agent: None,
@@ -623,6 +641,7 @@ mod tests {
             f(EditorField::RemoveSession),
             f(EditorField::MoveUp),
             f(EditorField::SessionName),
+            f(EditorField::SessionParent),
             f(EditorField::SessionShell),
             f(EditorField::SessionFolder),
             f(EditorField::SessionRuns),

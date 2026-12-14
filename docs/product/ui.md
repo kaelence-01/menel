@@ -195,8 +195,19 @@ it does nothing.
   - *New workspace in folder…* asks for a folder: its `menel.toml` opens, or a new form starts
     there, named after the folder, with the focused tab's shell (or the default) as its default
     shell.
+  - *New workspace…* asks only for a name and starts `<name>.toml` in the workspaces folder
+    ([ADR-0016](../adr/0016-workspace-trees-and-home.md)), with the focused tab's folder as root.
+    Nothing is written until the first save, which creates the folder.
+  - *Save as workspace…* asks for a name and fills a new form from the open sessions: every
+    running session of the focused tab's project, or the focused ungrouped tab and its running
+    sub-agents. Names, folders, WSL shells and parents come from the sessions. Saving adopts
+    them (`Adopt`, feature `adopt`) without restarting them; a host without the feature gets
+    *Saved. This host cannot adopt open sessions: …*. A file that already exists is refused.
+  - *Add to workspace…* picks a workspace and opens it with the focused tab appended as a new
+    session; saving adopts it.
   - The `⋯` of a declared project's header opens that project's workspace.
-  - Known files that are gone are forgotten, with a banner. The file is read on a worker
+  - The workspace list shows the files of the workspaces folder first, then the other known
+    files. Known files that are gone are forgotten, with a banner. The file is read on a worker
     thread; the sheet shows *Loading…* until it arrives.
 - **Header:** *Workspace* in TITLE, the name, the shortcuts on the right, the file's path in
   DATA, and *Kept, not editable here: …* when the file has keys the form does not edit (the M5
@@ -204,14 +215,19 @@ it does nothing.
 - **Project:** Name, Colour (Auto and the project swatches), Root folder (placeholder `.`) and
   Default shell.
 - **Sessions:** the list on the left marks each session *running* or *not running* in the host,
-  with *+ Add session*, *Remove* and `↑`/`↓`. The selected session's detail on the right has
-  Name, Shell, Folder (placeholder `root`), Runs (Shell, Agent or Command), the agent (claude,
-  codex, Other…) or the command line, and Environment as key/value rows with *+ Add variable*.
+  children with `↳` indented by depth, with *+ Add session*, *Remove* and `↑`/`↓`. The selected
+  session's detail on the right has Name and Parent (a select of `— (root)` and the sessions
+  that would not make a cycle), Shell and Folder (placeholder `root`; *Inherit from <parent>*
+  for a child), Runs (Shell, Agent or Command) and the agent (claude, codex, Other…), the command
+  line, and Environment as key/value rows with *+ Add variable*. Renaming a session renames it in
+  its children; removing one moves its children up to its parent.
 - **Shell selects:** Default, WSL, one `wsl:<Distro>` per installed distro (listed in the
   background on Windows), PowerShell 7, PowerShell, Command Prompt and Other…, which shows a text
   field beside the select.
-- **Footer:** the first validation error in FAILED, its field drawn in the error state; else the
-  warnings in WAITING, else *Saved* or *Not saved*. Above it, *N running sessions keep their old
+- **Footer:** the first validation error in FAILED, its field drawn in the error state (a parent
+  error marks Parent and every session of a cycle); else the warnings in WAITING, else *Saved* or
+  *Not saved*. A form filled from open sessions adds *Environment variables and agents of open
+  sessions are not known: check them.* until its first save. Above it, *N running sessions keep their old
   settings until restarted.* when the edit touches running sessions. Buttons Save, Save and
   start (CYAN) and Close.
 - **Keys:** `Tab`/`Shift+Tab` move the focus. Text fields edit in place; `←`/`→` cycle selects
@@ -227,6 +243,8 @@ it does nothing.
   **Reload** and **Overwrite**.
 - **Save and start** writes, then spawns the declared sessions that are not booting or running,
   like `--workspace`, shows a banner and closes the sheet. Running sessions are never restarted.
+  Parents are spawned first; a child is sent when its parent's `SessionCreated` arrives. Adopted
+  sessions count as running.
 
 ## Form components
 

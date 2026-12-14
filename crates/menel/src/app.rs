@@ -20,7 +20,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use menel_client::{Client, HostLaunch, Recv, ensure_host};
-use menel_ipc::msg::{ClientMsg, FEATURE_GIT, HostMsg, SessionId, SessionInfo, Size};
+use menel_ipc::msg::{
+    ClientMsg, FEATURE_ADOPT, FEATURE_GIT, HostMsg, SessionId, SessionInfo, Size,
+};
 use menel_render::{Rect, Renderer};
 use menel_update::{Applied, Progress, Release, UpdateError};
 use winit::application::ApplicationHandler;
@@ -31,7 +33,7 @@ use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::config::{self, Config, MAX_FONT_SIZE, MIN_FONT_SIZE};
-use crate::editor::{self, Editor, SaveOutcome};
+use crate::editor::{self, Adoption, Editor, SaveOutcome};
 use crate::editor_io::{self, KnownList, Opened, ReloadDone, SaveDone};
 use crate::input::{self, Key, Mods, MouseBtn, MouseEvent};
 use crate::keys::{self, KillConfirm, Shortcut};
@@ -46,6 +48,8 @@ use crate::update::Updater;
 use crate::view;
 use crate::view::vm::{Hit, HitRegion, ViewConfig};
 use crate::workspace;
+use crate::workspace::Seed;
+use menel_workspace::DraftSession;
 
 /// Client name announced to the host. It does not start with `tty:`: the host answers terminal
 /// queries on behalf of this UI.
@@ -227,6 +231,25 @@ enum OpenWhat {
         home: Option<String>,
         shell: String,
     },
+    /// A new workspace `name` at `file`, in the home folder.
+    Home {
+        file: PathBuf,
+        name: String,
+        shell: String,
+        /// The root folder of the new workspace: the focused tab's folder.
+        root: Option<String>,
+    },
+    /// A new workspace at `file` made of open sessions (ADR-0016).
+    SaveAs {
+        file: PathBuf,
+        seed: Box<Seed>,
+    },
+    /// The known workspace `path` with the open session `source` appended.
+    Add {
+        path: PathBuf,
+        session: Box<DraftSession>,
+        source: SessionId,
+    },
 }
 
 impl OpenWhat {
@@ -235,6 +258,8 @@ impl OpenWhat {
         match self {
             Self::File(path) => path.clone(),
             Self::Dir { dir, .. } => Path::new(dir).join(menel_workspace::FILE_NAME),
+            Self::Home { file, .. } | Self::SaveAs { file, .. } => file.clone(),
+            Self::Add { path, .. } => path.clone(),
         }
     }
 }
@@ -244,8 +269,8 @@ fn spawn_editor_open(ticket: u64, what: OpenWhat, proxy: EventLoopProxy<UserEven
     thread::spawn(move || {
         let os = std::env::consts::OS;
         let remember = |p: &Path| editor_io::remember(os, p);
-        let result = match &what {
-            OpenWhat::File(path) => editor_io::open_file(&remember, path).map_err(|e| {
+        let open_known = |path: &Path| {
+            editor_io::open_file(&remember, path).map_err(|e| {
                 if path.is_file() {
                     return e;
                 }
@@ -253,10 +278,28 @@ fn spawn_editor_open(ticket: u64, what: OpenWhat, proxy: EventLoopProxy<UserEven
                     eprintln!("menel: cannot forget the workspace: {e}");
                 }
                 format!("{} no longer exists", path.display())
+            })
+        };
+        let result = match &what {
+            OpenWhat::File(path) => open_known(path),
+            OpenWhat::Add {
+                path,
+                session,
+                source,
+            } => open_known(path).map(|mut o| {
+                o.added = Some(((**session).clone(), *source));
+                o
             }),
+            OpenWhat::SaveAs { file, seed } => editor_io::open_seeded(file, seed),
             OpenWhat::Dir { dir, home, shell } => {
                 editor_io::open_dir(&remember, dir, home.as_deref(), shell)
             }
+            OpenWhat::Home {
+                file,
+                name,
+                shell,
+                root,
+            } => editor_io::open_home_file(&remember, file, name, shell, root.as_deref()),
         };
         let opened = result.is_ok();
         let event = UserEvent::EditorOpened {
@@ -354,6 +397,8 @@ const LAYOUTS_SAVE_EVERY: Duration = Duration::from_secs(1);
 
 struct App {
     host: String,
+    /// Children of a launch that wait for their parent's `SessionCreated`.
+    pending: workspace::PendingChildren,
     /// `--workspace` still to start (taken once, with the first session list).
     workspace: Option<PathBuf>,
     clicks: ClickTracker,
@@ -380,6 +425,8 @@ struct App {
     /// The host connection dropped while an update was installing; the reconnect request is
     /// held back so the connector does not relaunch the old host before it is replaced.
     retry_pending: bool,
+    /// The host answers `Adopt` (feature `adopt`).
+    adopt_enabled: bool,
     updater: Updater,
     /// Manual checks for the background checker; `None` when `[updates] check = false`.
     update_check_tx: Option<Sender<()>>,
@@ -434,6 +481,7 @@ impl App {
         Self {
             host,
             workspace,
+            pending: workspace::PendingChildren::default(),
             clicks: ClickTracker::default(),
             held: None,
             picker: None,
@@ -450,6 +498,7 @@ impl App {
             client: None,
             retry_tx: None,
             retry_pending: false,
+            adopt_enabled: false,
             updater: Updater::new(menel_update::CURRENT),
             update_check_tx: None,
             hits: Vec::new(),
@@ -585,6 +634,9 @@ impl App {
             while let Some(r) = c.try_recv() {
                 match r {
                     Recv::Msg((at, m)) => {
+                        if let HostMsg::SessionCreated(info) = &m {
+                            out.extend(self.pending.ready(info).into_iter().map(ClientMsg::Spawn));
+                        }
                         got_list |= matches!(m, HostMsg::Sessions(_));
                         out.extend(self.state.apply_at(m, at));
                     }
@@ -668,10 +720,11 @@ impl App {
         match workspace::prepare(&path, &existing, std::env::consts::OS, shell.as_deref()) {
             Ok(l) => {
                 self.remember_workspace_file(&path);
-                self.state.set_workspace(l.name, l.first);
+                self.state.set_workspace(l.name.clone(), l.first);
                 if !l.warnings.is_empty() {
                     self.banner(format!("menel.toml: {}", l.warnings.join("; ")));
                 }
+                self.pending.replace(&l.name, l.pending);
                 l.specs.into_iter().map(ClientMsg::Spawn).collect()
             }
             Err(e) => {
@@ -1136,22 +1189,133 @@ impl App {
             Action::EditWorkspace => self.edit_workspace(self.state.focused_declared_group()),
             Action::OpenWorkspaceFile { path } => self.open_editor(OpenWhat::File(path)),
             Action::OpenWorkspaceDir { dir } => {
-                let env_shell = std::env::var("SHELL").ok();
-                let default = self.default_shell();
-                let shell = self
-                    .state
-                    .here(&default, env_shell.as_deref(), std::env::consts::OS)
-                    .map_or(default, |h| h.shell);
+                let shell = self.new_workspace_shell();
                 self.open_editor(OpenWhat::Dir {
                     dir,
                     home: user_home(),
                     shell,
                 });
             }
+            Action::SaveAsWorkspace => self.save_as_workspace(),
+            Action::SaveAsNamed { name } => self.save_as_named(name),
+            Action::AddToWorkspace => self.add_to_workspace(),
+            Action::AddToWorkspaceFile { path } => self.add_to_workspace_file(path),
+            Action::NewWorkspace { name } => {
+                let os = std::env::consts::OS;
+                match menel_workspace::home(os, &|k| std::env::var(k).ok()) {
+                    Some(home) => {
+                        let shell = self.new_workspace_shell();
+                        let root = self.new_workspace_root();
+                        self.open_editor(OpenWhat::Home {
+                            file: home.join(format!("{name}.toml")),
+                            name,
+                            shell,
+                            root,
+                        });
+                    }
+                    None => self.banner(NO_HOME.to_owned()),
+                }
+            }
         }
     }
 
     // ----- workspace editor ------------------------------------------------------------------
+
+    /// The default shell of a new workspace: the focused tab's, else the configured one.
+    fn new_workspace_shell(&self) -> String {
+        let env_shell = std::env::var("SHELL").ok();
+        let default = self.default_shell();
+        self.state
+            .here(&default, env_shell.as_deref(), std::env::consts::OS)
+            .map_or(default, |h| h.shell)
+    }
+
+    /// The root folder of a new home workspace: the focused tab's folder, when it has reported one.
+    fn new_workspace_root(&self) -> Option<String> {
+        let env_shell = std::env::var("SHELL").ok();
+        self.state
+            .here(
+                &self.default_shell(),
+                env_shell.as_deref(),
+                std::env::consts::OS,
+            )
+            .and_then(|h| h.cwd)
+    }
+
+    /// "Save as workspace…": asks for the name, suggesting the project's or the tab's.
+    fn save_as_workspace(&mut self) {
+        let infos = self.state.infos();
+        let Some(focused) = self.state.focused else {
+            return self.banner("No session to save as a workspace".to_owned());
+        };
+        if workspace::save_as_sources(&infos, focused).is_empty() {
+            return self.banner("No running sessions to save as a workspace".to_owned());
+        }
+        let suggested = workspace::suggested_name(&infos, focused);
+        self.palette = Some(Palette::save_as_name(&suggested));
+    }
+
+    fn save_as_named(&mut self, name: String) {
+        let infos = self.state.infos();
+        let sources = self
+            .state
+            .focused
+            .map(|f| workspace::save_as_sources(&infos, f))
+            .unwrap_or_default();
+        if sources.is_empty() {
+            return self.banner("No running sessions to save as a workspace".to_owned());
+        }
+        let Some(home) = menel_workspace::home(std::env::consts::OS, &|k| std::env::var(k).ok())
+        else {
+            return self.banner(NO_HOME.to_owned());
+        };
+        let seed = workspace::save_as_seed(&sources, &name);
+        self.open_editor(OpenWhat::SaveAs {
+            file: home.join(format!("{name}.toml")),
+            seed: Box::new(seed),
+        });
+    }
+
+    /// "Add to workspace…": the focused tab must be running and not in a workspace yet.
+    fn add_to_workspace(&mut self) {
+        let Some(info) = self.focused_info() else {
+            return self.banner("No session to add to a workspace".to_owned());
+        };
+        if !matches!(
+            info.state,
+            menel_ipc::msg::SessionState::Booting | menel_ipc::msg::SessionState::Running
+        ) {
+            return self.banner("Only a running session can be added to a workspace".to_owned());
+        }
+        if info.declared {
+            return self.banner("This session already belongs to a workspace".to_owned());
+        }
+        self.state.close_search();
+        self.picker = None;
+        self.palette = Some(Palette::workspaces_to_add());
+        self.cancel_held();
+        self.last_motion = None;
+        self.update_hover();
+        spawn_known_workspaces(None, self.proxy.clone());
+        self.redraw();
+    }
+
+    fn add_to_workspace_file(&mut self, path: PathBuf) {
+        let Some(info) = self.focused_info() else {
+            return;
+        };
+        let session = workspace::session_draft(&info, workspace::valid_from(&info.name));
+        self.open_editor(OpenWhat::Add {
+            path,
+            session: Box::new(session),
+            source: info.id,
+        });
+    }
+
+    fn focused_info(&self) -> Option<SessionInfo> {
+        let id = self.state.focused?;
+        self.state.infos().into_iter().find(|i| i.id == id)
+    }
 
     /// "Edit workspace…" and the `⋯` of a project: the palette lists the known workspaces while
     /// a worker reads them, and the one named `want` opens straight away when it is listed.
@@ -1219,8 +1383,20 @@ impl App {
         };
         match result {
             Ok(o) => {
-                let Opened { doc, draft, exists } = *o;
+                let Opened {
+                    doc,
+                    draft,
+                    exists,
+                    sources,
+                    added,
+                } = *o;
                 ed.opened(doc, draft, exists);
+                if !sources.is_empty() {
+                    ed.set_sources(sources);
+                }
+                if let Some((session, source)) = added {
+                    ed.add_open_session(session, source);
+                }
             }
             Err(e) => {
                 self.editor = None;
@@ -1280,10 +1456,14 @@ impl App {
             return;
         };
         match ed.finish_save(doc, result, start) {
-            SaveOutcome::Written { path, start: false } => {
-                self.banner(format!("Saved {}", path.display()));
+            SaveOutcome::Written { path, start, adopt } => {
+                let adopted = self.adopt(&adopt);
+                match (start, adopted) {
+                    (false, Adopted::Unsupported) => self.banner(CANNOT_ADOPT.to_owned()),
+                    (false, _) => self.banner(format!("Saved {}", path.display())),
+                    (true, adopted) => self.start_saved(&path, launch, adopted, &adopt),
+                }
             }
-            SaveOutcome::Written { path, start: true } => self.start_saved(&path, launch),
             SaveOutcome::Conflict | SaveOutcome::Failed => {}
         }
         self.redraw();
@@ -1295,6 +1475,8 @@ impl App {
         &mut self,
         path: &Path,
         launch: Option<Result<(menel_workspace::Workspace, Vec<String>), String>>,
+        adopted: Adopted,
+        adoption: &Adoption,
     ) {
         let ws = match launch {
             Some(Ok(ws)) => ws,
@@ -1302,17 +1484,44 @@ impl App {
             None => return self.banner(format!("Saved {}", path.display())),
         };
         let env_shell = std::env::var("SHELL").ok();
-        let l = editor_launch(
-            ws,
-            &self.state.infos(),
-            std::env::consts::OS,
-            env_shell.as_deref(),
-        );
-        let text = started_banner(path, l.specs.len(), &l.warnings);
-        self.state.set_workspace(l.name, l.first);
+        let mut infos = self.state.infos();
+        if adopted == Adopted::Sent {
+            infos = workspace::patched_infos(&infos, adoption);
+        }
+        let l = editor_launch(ws, &infos, std::env::consts::OS, env_shell.as_deref());
+        let text = if adopted == Adopted::Unsupported {
+            CANNOT_ADOPT.to_owned()
+        } else {
+            started_banner(path, l.spawned(), &l.warnings)
+        };
+        self.state.set_workspace(l.name.clone(), l.first);
+        self.pending.replace(&l.name, l.pending);
         self.send(l.specs.into_iter().map(ClientMsg::Spawn).collect());
         self.editor = None;
         self.banner(text);
+    }
+
+    /// Sends the `Adopt` of a saved workspace, parents first, when the host can handle them.
+    fn adopt(&mut self, adoption: &Adoption) -> Adopted {
+        if adoption.items.is_empty() {
+            return Adopted::Nothing;
+        }
+        if !self.adopt_enabled {
+            return Adopted::Unsupported;
+        }
+        let msgs = adoption
+            .items
+            .iter()
+            .map(|i| ClientMsg::Adopt {
+                session: i.session,
+                group: adoption.group.clone(),
+                name: i.name.clone(),
+                parent: i.parent,
+                color: adoption.color,
+            })
+            .collect();
+        self.send(msgs);
+        Adopted::Sent
     }
 
     fn editor_reloaded(&mut self, ticket: u64, done: ReloadDone) {
@@ -2512,6 +2721,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = client.send(ClientMsg::List);
                 self.state
                     .set_git_enabled(client.features().iter().any(|f| f == FEATURE_GIT));
+                self.adopt_enabled = client.features().iter().any(|f| f == FEATURE_ADOPT);
                 self.client = Some(client);
                 self.after_change(Vec::new());
             }
@@ -2716,6 +2926,21 @@ fn editor_launch(
     env_shell: Option<&str>,
 ) -> workspace::Launch {
     workspace::launch_of(&ws, warnings, existing, os, env_shell)
+}
+
+const NO_HOME: &str =
+    "No config folder to keep workspaces in: set APPDATA, XDG_CONFIG_HOME, HOME or MENEL_CONFIG";
+
+const CANNOT_ADOPT: &str = "Saved. This host cannot adopt open sessions: restart them with Save and start or menel-cli up.";
+
+/// What became of the open sessions of a saved workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Adopted {
+    /// The draft had none.
+    Nothing,
+    Sent,
+    /// The host does not know `Adopt`.
+    Unsupported,
 }
 
 fn started_banner(path: &Path, spawned: usize, warnings: &[String]) -> String {

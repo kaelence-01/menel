@@ -84,6 +84,33 @@ name  = "pwsh"
 shell = "pwsh"
 ```
 
+### Session trees and the workspaces folder
+
+A session can be the child of another session of the same file with `parent`. It then opens as a
+sub-tab (`↳`) of its parent. A child without its own `shell` or `cwd` uses its parent's.
+
+```toml
+[workspace]
+name  = "echo"
+root  = '\\wsl.localhost\Ubuntu-24.04\home\me\tyt'
+
+[[session]]
+name = "tyt"                 # parent: runs in the root
+
+[[session]]
+name   = "api"
+parent = "tyt"               # child of tyt
+cwd    = "api-service"       # relative to the root
+```
+
+`up` starts parents before their children. If a parent fails, its children are reported as
+`skipped: parent failed`. Order in the file does not matter. An unknown parent or a cycle is an
+error.
+
+Workspaces that belong to you rather than to a repository go in the **workspaces folder**,
+`%APPDATA%\menel\workspaces\<name>.toml` on Windows (`~/.config/menel/workspaces/` elsewhere).
+Commands and the window then find them by name: `menel-cli up echo` works from any folder.
+
 Keys planned for M5 (`worktree`, `budget`, `[[service]]`, `[attention]`, `[agent_template.*]`)
 are accepted with a warning and ignored. Any other unknown key is an error. In WSL sessions,
 Windows paths are converted (`C:\x` becomes `/mnt/c/x`, and `\\wsl.localhost\<Distro>\home\x`
@@ -91,9 +118,9 @@ becomes `/home/x`).
 
 | Command | What it does |
 | --- | --- |
-| `menel-cli up [dir]` | Starts the host if needed and the declared sessions that are not running |
-| `menel-cli status [dir]` | Shows declared and undeclared sessions and their states |
-| `menel-cli down [dir] [--forget]` | Kills the workspace's sessions; `--forget` also removes them from the host |
+| `menel-cli up [dir\|name]` | Starts the host if needed and the declared sessions that are not running, parents first |
+| `menel-cli status [dir\|name]` | Shows the declared sessions as a tree, then the undeclared ones, with their states |
+| `menel-cli down [dir\|name] [--forget]` | Kills the workspace's sessions, children first; `--forget` also removes them from the host |
 | `menel-cli git <id> [--json]` | Shows the Git state (branch, upstream, ahead/behind, changes) of a session's folder |
 
 ### Edit a workspace from the window
@@ -101,7 +128,8 @@ becomes `/home/x`).
 **Edit workspace…** in the palette (`Ctrl+Shift+P`), or the `⋯` on a project's header in the
 sidebar, opens a form over the panes with the project (name, colour, root, default shell) and
 its sessions (name, shell, folder, shell/agent/command, environment). **New workspace in
-folder…** opens the folder's `menel.toml`, or starts a new one there. The form checks the file as
+folder…** opens the folder's `menel.toml`, or starts a new one there. **New workspace…** asks
+only for a name and starts `<name>.toml` in the workspaces folder. The form checks the file as
 you type and shows the first error at the bottom.
 
 - `Ctrl+S` saves. Comments, order and the M5 keys of the file are kept. If the file changed on

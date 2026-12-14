@@ -39,6 +39,8 @@ pub struct DraftSession {
     pub shell: Option<String>,
     /// `cwd` as written.
     pub cwd: Option<String>,
+    /// `parent`: name of another session of the file; `None` is a root session.
+    pub parent: Option<String>,
     /// What the session runs.
     pub run: Run,
     /// Environment variables, in file order.
@@ -56,6 +58,7 @@ impl DraftSession {
             name: name.to_string(),
             shell: None,
             cwd: None,
+            parent: None,
             run: Run::Shell,
             env: Vec::new(),
             origin: None,
@@ -130,12 +133,19 @@ impl Document {
     /// A new, empty workspace for `<dir>/menel.toml`: named after the folder, with one session
     /// `main` running the shell. Nothing is written until [`Document::save`].
     pub fn create(dir: &Path, name: &str, default_shell: Option<&str>) -> (Document, Draft) {
+        let name = if name.is_empty() {
+            suggest_name(dir)
+        } else {
+            name.to_string()
+        };
+        Self::create_at(&dir.join(FILE_NAME), &name, default_shell)
+    }
+
+    /// Like [`Document::create`] for any file path, such as `<home>/<name>.toml` (ADR-0016).
+    /// Nothing is written until [`Document::save`], which also creates the missing folders.
+    pub fn create_at(file: &Path, name: &str, default_shell: Option<&str>) -> (Document, Draft) {
         let draft = Draft {
-            name: if name.is_empty() {
-                suggest_name(dir)
-            } else {
-                name.to_string()
-            },
+            name: name.to_string(),
             root: None,
             color: None,
             default_shell: default_shell.map(str::to_string),
@@ -148,7 +158,7 @@ impl Document {
         (
             Document {
                 doc,
-                path: dir.join(FILE_NAME),
+                path: file.to_path_buf(),
                 stamp: None,
             },
             draft,
@@ -217,6 +227,9 @@ impl Document {
         let tmp = self
             .path
             .with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(io)?;
+        }
         std::fs::write(&tmp, &text).map_err(io)?;
         if let Err(e) = std::fs::rename(&tmp, &self.path) {
             let _ = std::fs::remove_file(&tmp);
@@ -346,6 +359,7 @@ fn read_draft(doc: &DocumentMut) -> Draft {
                 name: str_key(s, "name").unwrap_or_default(),
                 shell: str_key(s, "shell"),
                 cwd: str_key(s, "cwd"),
+                parent: str_key(s, "parent"),
                 run,
                 env: env_of(s),
                 origin: Some(i),
@@ -467,6 +481,7 @@ fn set_run(t: &mut dyn TableLike, run: &Run) {
 
 fn apply_session(t: &mut Table, s: &DraftSession) {
     set_value(t, "name", Value::from(s.name.as_str()));
+    set_opt(t, "parent", s.parent.as_deref());
     set_opt(t, "shell", s.shell.as_deref());
     set_opt(t, "cwd", s.cwd.as_deref());
     set_run(t, &s.run);

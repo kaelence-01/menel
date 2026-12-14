@@ -427,6 +427,7 @@ pub enum EditorField {
     MoveUp,
     MoveDown,
     SessionName,
+    SessionParent,
     SessionShell,
     SessionShellOther,
     SessionFolder,
@@ -473,6 +474,8 @@ pub struct ChoiceView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionItem {
     pub name: String,
+    /// What the list shows: `name`, behind `↳ ` for a child.
+    pub label: String,
     /// A declared session of this name is running in the host.
     pub running: bool,
     pub error: bool,
@@ -483,8 +486,12 @@ pub struct SessionItem {
 pub struct SessionForm {
     pub name: String,
     pub name_error: bool,
+    /// The parent select: `— (root)` or the parent's name.
+    pub parent: ChoiceView,
     pub shell: ChoiceView,
     pub folder: String,
+    /// What the empty folder field says: `root`, or `Inherit from <parent>`.
+    pub folder_hint: String,
     /// `"Shell"`, `"Agent"` or `"Command"`.
     pub runs: String,
     /// The agent select, when the session runs an agent.

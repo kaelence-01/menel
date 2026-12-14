@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use menel_ipc::msg::ProjectColor;
+use menel_ipc::msg::{ProjectColor, SessionId};
 use menel_workspace::{Document, Draft, DraftSession, Run, Saved, WorkspaceError};
 
 use crate::input::{Key, Mods};
@@ -16,6 +16,7 @@ use crate::view::vm::{
     ChoiceView, EditorField, EditorHit, EditorView, ProjectForm, SessionForm, SessionItem,
     StatusKind, StatusLine,
 };
+use crate::workspace::unique_name;
 
 const AGENTS: [&str; 2] = ["claude", "codex"];
 
@@ -26,6 +27,13 @@ const NATIVE: [(&str, &str); 3] = [
     ("powershell", "PowerShell"),
     ("cmd", "Command Prompt"),
 ];
+
+/// Said while a draft made from open sessions waits to be saved.
+const OPEN_NOTE: &str =
+    "Environment variables and agents of open sessions are not known: check them.";
+
+/// The parent select's value for a root session.
+const ROOT_LABEL: &str = "— (root)";
 
 /// `(value, label)` of each choice of a select; the "Default" and "Other…" slots are implied.
 type Items = Vec<(String, String)>;
@@ -69,11 +77,74 @@ pub enum SaveOutcome {
     Written {
         path: PathBuf,
         start: bool,
+        /// The open sessions the saved file now declares; empty for a draft that did not come
+        /// from open sessions.
+        adopt: Adoption,
     },
     /// The sheet shows the conflict and its buttons.
     Conflict,
     /// The sheet shows the error in its status line.
     Failed,
+}
+
+/// The open sessions a saved workspace takes over (ADR-0016): the app sends one `Adopt` per item,
+/// in this order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Adoption {
+    /// The workspace's name, which is the group of its sessions.
+    pub group: String,
+    pub color: Option<ProjectColor>,
+    /// Parents come before their children, so the host knows a parent when its child arrives.
+    pub items: Vec<AdoptItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptItem {
+    pub session: SessionId,
+    pub name: String,
+    /// The open session of the draft parent; `None` when the session is a root or its parent
+    /// did not come from an open session.
+    pub parent: Option<SessionId>,
+}
+
+/// What [`Adoption`] needs from a draft and the open session behind each of its sessions.
+pub fn adoption_of(draft: &Draft, sources: &[Option<SessionId>]) -> Adoption {
+    let source_of = |name: &str| {
+        let at = draft.sessions.iter().position(|s| s.name == name)?;
+        sources.get(at).copied().flatten()
+    };
+    let mut todo: Vec<(&DraftSession, SessionId)> = draft
+        .sessions
+        .iter()
+        .zip(sources)
+        .filter_map(|(s, src)| Some((s, (*src)?)))
+        .collect();
+    let mut items = Vec::new();
+    while !todo.is_empty() {
+        let waiting: Vec<&str> = todo.iter().map(|(s, _)| s.name.as_str()).collect();
+        let (ready, rest): (Vec<_>, Vec<_>) = todo.iter().copied().partition(|(s, _)| {
+            s.parent
+                .as_deref()
+                .is_none_or(|p| !waiting.contains(&p) || p == s.name)
+        });
+        // A cycle cannot be saved; this only keeps a stuck draft from looping.
+        let (ready, rest) = if ready.is_empty() {
+            (rest, Vec::new())
+        } else {
+            (ready, rest)
+        };
+        items.extend(ready.into_iter().map(|(s, session)| AdoptItem {
+            session,
+            name: s.name.clone(),
+            parent: s.parent.as_deref().and_then(source_of),
+        }));
+        todo = rest;
+    }
+    Adoption {
+        group: draft.name.clone(),
+        color: draft.color,
+        items,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +165,7 @@ struct Marks {
 struct SessionMarks {
     any: bool,
     name: bool,
+    parent: bool,
     shell: bool,
     command: bool,
 }
@@ -118,6 +190,11 @@ pub struct Editor {
     /// Caret of the focused text field, in characters.
     caret: usize,
     selected: usize,
+    /// The open session behind each draft session, aligned with `draft.sessions`: set when the
+    /// draft came from open sessions (ADR-0016) and followed by every add, remove and move.
+    sources: Vec<Option<SessionId>>,
+    /// The draft came from open sessions that have not been adopted yet.
+    from_open: bool,
     /// The command line as typed, for the selected session. Splitting and joining it on every
     /// key would reformat what the user is still typing.
     command_raw: Option<(usize, String)>,
@@ -158,6 +235,8 @@ impl Editor {
             focus: EditorField::Name,
             caret: 0,
             selected: 0,
+            sources: Vec::new(),
+            from_open: false,
             command_raw: None,
             distros: Vec::new(),
             memo: String::new(),
@@ -180,9 +259,35 @@ impl Editor {
         self.exists = exists;
         self.phase = Phase::Ready;
         self.selected = 0;
+        self.sources = vec![None; self.draft.sessions.len()];
+        self.from_open = false;
         self.command_raw = None;
         self.set_focus(EditorField::Name);
         self.recheck();
+    }
+
+    /// Marks the opened draft as made from open sessions: `sources[i]` is the one behind session
+    /// `i`. Saving then adopts them.
+    pub fn set_sources(&mut self, sources: Vec<Option<SessionId>>) {
+        if sources.len() == self.draft.sessions.len() {
+            self.sources = sources;
+            self.from_open = true;
+        }
+    }
+
+    /// Appends a session made from the open session `source` and selects it. Its name is made
+    /// unique among the draft's.
+    pub fn add_open_session(&mut self, mut session: DraftSession, source: SessionId) {
+        let taken: Vec<String> = self.draft.sessions.iter().map(|s| s.name.clone()).collect();
+        session.name = unique_name(&session.name, &taken);
+        self.draft.sessions.push(session);
+        self.sources.resize(self.draft.sessions.len() - 1, None);
+        self.sources.push(Some(source));
+        self.from_open = true;
+        self.selected = self.draft.sessions.len() - 1;
+        self.command_raw = None;
+        self.changed();
+        self.set_focus(EditorField::SessionList);
     }
 
     /// The WSL distros, for the shell selects.
@@ -360,7 +465,14 @@ impl Editor {
         }
         v.extend([SessionList, AddSession]);
         if let Some(s) = self.session() {
-            v.extend([RemoveSession, MoveUp, MoveDown, SessionName, SessionShell]);
+            v.extend([
+                RemoveSession,
+                MoveUp,
+                MoveDown,
+                SessionName,
+                SessionParent,
+                SessionShell,
+            ]);
             if is_other(s.shell.as_deref(), &shells) {
                 v.push(SessionShellOther);
             }
@@ -476,6 +588,7 @@ impl Editor {
         let nonempty = |t: String| (!t.is_empty()).then_some(t);
         match f {
             Name => self.draft.name = t,
+            SessionName => self.rename_selected(t),
             Root => self.draft.root = nonempty(t),
             DefaultShellOther => self.draft.default_shell = Some(t),
             SessionCommand => {
@@ -489,7 +602,6 @@ impl Editor {
                     return;
                 };
                 match f {
-                    SessionName => s.name = t,
                     SessionFolder => s.cwd = nonempty(t),
                     SessionShellOther => s.shell = Some(t),
                     SessionAgentOther => s.run = Run::Agent(t),
@@ -507,6 +619,59 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// Renames the selected session; its children follow it.
+    fn rename_selected(&mut self, new: String) {
+        let Some(s) = self.session_mut() else {
+            return;
+        };
+        let old = std::mem::replace(&mut s.name, new.clone());
+        if old == new {
+            return;
+        }
+        for other in &mut self.draft.sessions {
+            if other.parent.as_deref() == Some(old.as_str()) {
+                other.parent = Some(new.clone());
+            }
+        }
+    }
+
+    /// Indices of the sessions below session `of`, at any depth.
+    fn descendants(&self, of: usize) -> Vec<usize> {
+        let mut names = vec![self.draft.sessions[of].name.as_str()];
+        let mut out: Vec<usize> = Vec::new();
+        loop {
+            let before = out.len();
+            for (i, s) in self.draft.sessions.iter().enumerate() {
+                if i != of
+                    && !out.contains(&i)
+                    && s.parent.as_deref().is_some_and(|p| names.contains(&p))
+                {
+                    out.push(i);
+                    names.push(s.name.as_str());
+                }
+            }
+            if out.len() == before {
+                return out;
+            }
+        }
+    }
+
+    /// The sessions the selected one may have as its parent: every other session except its own
+    /// descendants, which would make a cycle.
+    fn parent_choices(&self) -> Vec<String> {
+        if self.selected >= self.draft.sessions.len() {
+            return Vec::new();
+        }
+        let below = self.descendants(self.selected);
+        self.draft
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != self.selected && !below.contains(i))
+            .map(|(_, s)| s.name.clone())
+            .collect()
     }
 
     fn edit(&mut self, op: TextOp<'_>) {
@@ -573,6 +738,21 @@ impl Editor {
                 let next = self.cycle_value(current, &items, true, dir);
                 if let Some(s) = self.session_mut() {
                     s.shell = next;
+                }
+            }
+            SessionParent => {
+                let choices = self.parent_choices();
+                let current = self.session().and_then(|s| s.parent.clone());
+                let at = current
+                    .as_ref()
+                    .and_then(|p| choices.iter().position(|c| c == p))
+                    .map_or(0, |i| i + 1);
+                let next = match step(at, choices.len() + 1, dir) {
+                    0 => None,
+                    n => Some(choices[n - 1].clone()),
+                };
+                if let Some(s) = self.session_mut() {
+                    s.parent = next;
                 }
             }
             SessionAgent => {
@@ -652,6 +832,7 @@ impl Editor {
             n += 1;
         }
         self.draft.sessions.push(DraftSession::new(&name));
+        self.sources.resize(self.draft.sessions.len(), None);
         self.selected = self.draft.sessions.len() - 1;
         self.command_raw = None;
         self.changed();
@@ -660,7 +841,15 @@ impl Editor {
 
     fn remove_session(&mut self) {
         if self.selected < self.draft.sessions.len() {
-            self.draft.sessions.remove(self.selected);
+            let gone = self.draft.sessions.remove(self.selected);
+            if self.selected < self.sources.len() {
+                self.sources.remove(self.selected);
+            }
+            for child in &mut self.draft.sessions {
+                if child.parent.as_deref() == Some(gone.name.as_str()) {
+                    child.parent = gone.parent.clone();
+                }
+            }
             self.command_raw = None;
         }
         self.changed();
@@ -673,6 +862,9 @@ impl Editor {
             return;
         }
         self.draft.sessions.swap(self.selected, to as usize);
+        if self.sources.len() == self.draft.sessions.len() {
+            self.sources.swap(self.selected, to as usize);
+        }
         self.selected = to as usize;
         self.command_raw = None;
         self.changed();
@@ -764,6 +956,9 @@ impl Editor {
                 for (i, s) in self.draft.sessions.iter_mut().enumerate() {
                     s.origin = Some(i);
                 }
+                let adopt = adoption_of(&self.draft, &self.sources);
+                self.sources = vec![None; self.draft.sessions.len()];
+                self.from_open = false;
                 self.saved = self.draft.clone();
                 self.exists = true;
                 self.conflict = false;
@@ -775,6 +970,7 @@ impl Editor {
                 SaveOutcome::Written {
                     path: self.path.clone(),
                     start,
+                    adopt,
                 }
             }
             Ok(Saved::Conflict) => {
@@ -803,6 +999,8 @@ impl Editor {
                 self.exists = true;
                 self.conflict = false;
                 self.io_error = None;
+                self.sources = vec![None; self.draft.sessions.len()];
+                self.from_open = false;
                 self.command_raw = None;
                 self.kept = self
                     .doc
@@ -864,10 +1062,35 @@ impl Editor {
         if !warnings.is_empty() {
             return line(warnings.join("; "), StatusKind::Warning);
         }
+        if self.from_open {
+            return line(OPEN_NOTE.into(), StatusKind::Warning);
+        }
         if self.is_dirty() || !self.exists {
             line("Not saved".into(), StatusKind::Unsaved)
         } else {
             line("Saved".into(), StatusKind::Saved)
+        }
+    }
+
+    /// The list label of session `i`: its name, behind `↳ ` and two spaces per level above the
+    /// first, as the sidebar marks children.
+    fn list_label(&self, i: usize) -> String {
+        let mut depth = 0;
+        let mut at = &self.draft.sessions[i];
+        while let Some(parent) = at
+            .parent
+            .as_deref()
+            .and_then(|p| self.draft.sessions.iter().find(|s| s.name == p))
+        {
+            depth += 1;
+            if depth > self.draft.sessions.len() {
+                break;
+            }
+            at = parent;
+        }
+        match depth {
+            0 => self.draft.sessions[i].name.clone(),
+            n => format!("{}↳ {}", "  ".repeat(n - 1), self.draft.sessions[i].name),
         }
     }
 
@@ -933,10 +1156,25 @@ impl Editor {
                 ),
                 Run::Command(_) => (None, self.command_text()),
             };
+            let mut shell = self.choice(s.shell.as_deref(), &shells, true, marks.shell);
+            let mut folder_hint = "root".to_owned();
+            if let Some(parent) = &s.parent {
+                let inherit = format!("Inherit from {parent}");
+                if s.shell.is_none() {
+                    shell.label.clone_from(&inherit);
+                }
+                folder_hint = inherit;
+            }
             SessionForm {
                 name: s.name.clone(),
                 name_error: marks.name,
-                shell: self.choice(s.shell.as_deref(), &shells, true, marks.shell),
+                parent: ChoiceView {
+                    label: s.parent.clone().unwrap_or_else(|| ROOT_LABEL.to_owned()),
+                    other: None,
+                    error: marks.parent,
+                },
+                shell,
+                folder_hint,
                 folder: s.cwd.clone().unwrap_or_default(),
                 runs: match s.run {
                     Run::Shell => "Shell",
@@ -978,6 +1216,7 @@ impl Editor {
                 .enumerate()
                 .map(|(i, s)| SessionItem {
                     name: s.name.clone(),
+                    label: self.list_label(i),
                     running: running.contains(&s.name),
                     error: self.marks.sessions.get(i).is_some_and(|m| m.any),
                 })
@@ -1015,7 +1254,7 @@ fn is_select(f: EditorField) -> bool {
     use EditorField::*;
     matches!(
         f,
-        Colour | DefaultShell | SessionShell | SessionRuns | SessionAgent
+        Colour | DefaultShell | SessionParent | SessionShell | SessionRuns | SessionAgent
     )
 }
 
@@ -1233,12 +1472,24 @@ fn marks_for(msg: &str, draft: &Draft) -> Marks {
     };
     if msg.starts_with("workspace.name") {
         marks.name = true;
+    } else if let Some(cycle) = msg.strip_prefix("sessions form a cycle: ") {
+        for (i, s) in draft.sessions.iter().enumerate() {
+            if cycle.split(" → ").any(|n| n == s.name) {
+                marks.sessions[i] = SessionMarks {
+                    any: true,
+                    parent: true,
+                    ..SessionMarks::default()
+                };
+            }
+        }
     } else if let Some(name) = first_backticked(msg) {
         for (i, s) in draft.sessions.iter().enumerate() {
             if s.name == name {
+                let about_parent = about_parent(msg);
                 marks.sessions[i] = SessionMarks {
                     any: true,
                     name: msg.contains("session name"),
+                    parent: about_parent,
                     shell: false,
                     command: msg.contains("`command`"),
                 };
@@ -1246,6 +1497,10 @@ fn marks_for(msg: &str, draft: &Draft) -> Marks {
         }
     }
     marks
+}
+
+fn about_parent(msg: &str) -> bool {
+    msg.contains("its own parent") || msg.contains(": parent `")
 }
 
 /// The rules the form adds to the file's: an empty shell ("Other…" left blank) and environment
