@@ -3,7 +3,8 @@
 //! Responsibility: parse and validate the M4 subset of `menel.toml` (ADR-005 section 8), turn the
 //! declared sessions into [`SessionSpec`]s (shell, working directory and WSL path resolution)
 //! and compare them with the sessions a host reports ([`plan`]). No I/O besides reading the file
-//! in [`Workspace::load`] and the editing layer ([`Document`], ADR-0015), which rewrites the file
+//! in [`Workspace::load`], listing the home folder of workspaces ([`list_home`], ADR-0016) and
+//! the editing layer ([`Document`], ADR-0015), which rewrites the file
 //! keeping the user's comments and formatting; the CLI drives the host.
 //!
 //! Declared sessions keep their plain name and join the project named after the workspace through
@@ -28,6 +29,9 @@ use serde::Deserialize;
 
 /// File name looked up by [`Workspace::find`] in a directory.
 pub const FILE_NAME: &str = "menel.toml";
+
+/// Folder next to MENEL's `config.toml` that holds the user's workspaces (ADR-0016).
+pub const HOME_DIR: &str = "workspaces";
 
 /// Initial terminal size of declared sessions.
 const SIZE: Size = Size {
@@ -113,6 +117,7 @@ struct RawSession {
     name: String,
     shell: Option<String>,
     cwd: Option<String>,
+    parent: Option<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     command: Option<Vec<String>>,
@@ -129,6 +134,8 @@ struct SessionDef {
     name: String,
     shell: Option<String>,
     cwd: Option<String>,
+    /// Name of the parent session, validated to exist in the same file.
+    parent: Option<String>,
     env: Vec<(String, String)>,
     /// Program and arguments replacing the shell (`agent` becomes `[agent]`).
     command: Option<Vec<String>>,
@@ -153,6 +160,9 @@ pub struct Workspace {
 pub struct DeclaredSession {
     /// Name inside the workspace; also `spec.name`.
     pub name: String,
+    /// Name of the parent session. `spec.parent` stays `None`: spawners set it to the parent's
+    /// id once it is known.
+    pub parent: Option<String>,
     /// Spawn request with `group` set to the workspace name and `declared` set.
     pub spec: SessionSpec,
 }
@@ -171,6 +181,8 @@ pub enum Action {
 pub struct PlanItem {
     /// Session name inside the workspace.
     pub name: String,
+    /// Name of the parent session, if any.
+    pub parent: Option<String>,
     /// What to do.
     pub action: Action,
 }
@@ -206,6 +218,26 @@ impl Workspace {
         } else {
             Err(WorkspaceError::NotFound(file))
         }
+    }
+
+    /// Resolves what a user typed to a workspace file: an existing path first (as
+    /// [`Workspace::find`]), otherwise a workspace name looked up as `<home>/<name>.toml`.
+    /// [`WorkspaceError::NotFound`] names the path that was tried last.
+    pub fn locate(arg: &str, home: Option<&Path>) -> Result<PathBuf, WorkspaceError> {
+        if Path::new(arg).exists() {
+            return Self::find(Path::new(arg));
+        }
+        if valid_name(arg)
+            && let Some(home) = home
+        {
+            let file = home.join(format!("{arg}.toml"));
+            return if file.is_file() {
+                Ok(file)
+            } else {
+                Err(WorkspaceError::NotFound(file))
+            };
+        }
+        Err(WorkspaceError::NotFound(PathBuf::from(arg)))
     }
 
     /// Reads and validates the file at `path`. Returns the workspace and warnings (keys that are
@@ -301,10 +333,12 @@ impl Workspace {
                 name: s.name,
                 shell: s.shell,
                 cwd: s.cwd,
+                parent: s.parent,
                 env: s.env.into_iter().collect(),
                 command,
             });
         }
+        check_parents(&sessions).map_err(invalid)?;
         Ok((
             Workspace {
                 name,
@@ -321,13 +355,16 @@ impl Workspace {
     /// `default_shell` applies to sessions without `shell` when `defaults.shell` is absent too
     /// (see [`default_shell_for`]). Size is 120x32; each spec carries the workspace as `group`,
     /// `declared` and the workspace colour.
+    ///
+    /// Parents come before their children; otherwise file order is kept. A session without
+    /// `shell` or `cwd` takes the nearest ancestor's own value (the `cwd` as written, resolved
+    /// against the child's kind); `command`, `agent` and `env` are never inherited.
     pub fn sessions(&self, os: &str, default_shell: &str) -> Vec<DeclaredSession> {
-        self.sessions
-            .iter()
+        self.ordered()
+            .into_iter()
             .map(|s| {
-                let shell = s
-                    .shell
-                    .as_deref()
+                let shell = self
+                    .inherited(s, |d| d.shell.as_deref())
                     .or(self.default_shell.as_deref())
                     .unwrap_or(default_shell);
                 let (kind, mut program, mut args) = resolve_shell(shell, os);
@@ -335,9 +372,10 @@ impl Workspace {
                     program = p.clone();
                     args = a.to_vec();
                 }
-                let cwd = resolve_cwd(&self.root, s.cwd.as_deref(), &kind);
+                let cwd = resolve_cwd(&self.root, self.inherited(s, |d| d.cwd.as_deref()), &kind);
                 DeclaredSession {
                     name: s.name.clone(),
+                    parent: s.parent.clone(),
                     spec: SessionSpec {
                         name: s.name.clone(),
                         kind,
@@ -355,6 +393,121 @@ impl Workspace {
             })
             .collect()
     }
+
+    fn def(&self, name: &str) -> Option<&SessionDef> {
+        self.sessions.iter().find(|d| d.name == name)
+    }
+
+    /// `field` of `s`, else of its nearest ancestor that sets it. Terminates because parse
+    /// rejects cycles.
+    fn inherited<'a>(
+        &'a self,
+        s: &'a SessionDef,
+        field: impl Fn(&'a SessionDef) -> Option<&'a str>,
+    ) -> Option<&'a str> {
+        let mut cur = s;
+        loop {
+            if let Some(v) = field(cur) {
+                return Some(v);
+            }
+            cur = self.def(cur.parent.as_deref()?)?;
+        }
+    }
+
+    /// Stable topological order: file order, but a session waits for its parent.
+    fn ordered(&self) -> Vec<&SessionDef> {
+        let mut out: Vec<&SessionDef> = Vec::with_capacity(self.sessions.len());
+        while out.len() < self.sessions.len() {
+            for s in &self.sessions {
+                let ready = s
+                    .parent
+                    .as_ref()
+                    .is_none_or(|p| out.iter().any(|o| &o.name == p));
+                if ready && !out.iter().any(|o| o.name == s.name) {
+                    out.push(s);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Parent rules: no self parent, parents exist, no cycles.
+fn check_parents(sessions: &[SessionDef]) -> Result<(), String> {
+    let parent_of = |name: &str| {
+        sessions
+            .iter()
+            .find(|d| d.name == name)
+            .and_then(|d| d.parent.as_deref())
+    };
+    for s in sessions {
+        let Some(p) = s.parent.as_deref() else {
+            continue;
+        };
+        if p == s.name {
+            return Err(format!("session `{}`: cannot be its own parent", s.name));
+        }
+        if !sessions.iter().any(|d| d.name == p) {
+            return Err(format!(
+                "session `{}`: parent `{p}` is not a session of this file",
+                s.name
+            ));
+        }
+    }
+    for s in sessions {
+        let mut chain = vec![s.name.as_str()];
+        let mut cur = s.name.as_str();
+        while let Some(p) = parent_of(cur) {
+            if p == s.name {
+                chain.push(p);
+                return Err(format!("sessions form a cycle: {}", chain.join(" → ")));
+            }
+            if chain.contains(&p) {
+                break;
+            }
+            chain.push(p);
+            cur = p;
+        }
+    }
+    Ok(())
+}
+
+/// The folder for workspaces: `workspaces` next to MENEL's `config.toml`, found with the same
+/// rules as the config file (`MENEL_CONFIG`, `%APPDATA%`, `$XDG_CONFIG_HOME`, `$HOME/.config`;
+/// empty values count as absent). `None` when no variable gives a location.
+pub fn home(os: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let var = |k: &str| env(k).filter(|v| !v.is_empty());
+    if let Some(p) = var("MENEL_CONFIG") {
+        return Some(
+            Path::new(&p)
+                .parent()
+                .map(|d| d.join(HOME_DIR))
+                .unwrap_or_else(|| PathBuf::from(HOME_DIR)),
+        );
+    }
+    let base = if os == "windows" {
+        PathBuf::from(var("APPDATA")?)
+    } else if let Some(xdg) = var("XDG_CONFIG_HOME") {
+        PathBuf::from(xdg)
+    } else {
+        PathBuf::from(var("HOME")?).join(".config")
+    };
+    Some(base.join("menel").join(HOME_DIR))
+}
+
+/// The `*.toml` files directly inside `home`, sorted by file name. A missing or unreadable
+/// folder gives an empty list.
+pub fn list_home(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "toml"))
+        .collect();
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    files
 }
 
 /// Shell used when neither the session nor `defaults.shell` names one: `powershell` on Windows,
@@ -464,6 +617,7 @@ pub fn resolve_cwd(root: &Path, cwd: Option<&str>, kind: &SessionKind) -> Option
 /// Compares declared sessions with the host's sessions. A declared session is `Running` when a
 /// declared session of the same group and name is `Booting` or `Running` (the lowest id wins);
 /// otherwise, including when only finished sessions of that name exist, it must be spawned.
+/// Items keep the order of `declared`, so parents stay before their children.
 pub fn plan(declared: &[DeclaredSession], existing: &[SessionInfo]) -> Vec<PlanItem> {
     declared
         .iter()
@@ -480,6 +634,7 @@ pub fn plan(declared: &[DeclaredSession], existing: &[SessionInfo]) -> Vec<PlanI
                 .min();
             PlanItem {
                 name: d.name.clone(),
+                parent: d.parent.clone(),
                 action: match live {
                     Some(id) => Action::Running(id),
                     None => Action::Spawn(d.spec.clone()),

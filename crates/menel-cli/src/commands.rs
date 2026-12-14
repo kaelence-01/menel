@@ -57,9 +57,10 @@ Commands:
   notify [--session ID] TEXT       raise a notification (default session: MENEL_SESSION_ID)
   watch [--seconds S] [--json] [--metrics]
                                    live event feed
-  up [PATH] [--json]               start the sessions declared in menel.toml (and the host)
-  down [PATH] [--forget] [--json]  stop the sessions of a workspace
-  status [PATH] [--json]           declared vs running sessions of a workspace
+  up [PATH|NAME] [--json]          start the sessions declared in menel.toml (and the host)
+  down [PATH|NAME] [--forget] [--json]
+                                   stop the sessions of a workspace
+  status [PATH|NAME] [--json]      declared vs running sessions of a workspace
   update [--check] [--yes] [--json]
                                    check for a new MENEL release and install it
   setup path add|remove DIR | setup guest FILE
@@ -125,13 +126,13 @@ session is a declared one (started by `menel-cli up`, named by menel.toml).
             "Usage: menel-cli watch [--seconds S] [--json] [--metrics]\n\nPrints one line per event until S seconds pass (default: until the host closes).\n--json prints NDJSON; --metrics also prints Metrics samples.\n"
         }
         "up" => {
-            "Usage: menel-cli up [PATH] [--json]\n\nPATH is a directory holding menel.toml or the file itself (default: .). Starts the host\nif it is not running and spawns every declared session that is not already running; the\nsessions join the project `<workspace>`. Prints SESSION ACTION ID with ACTION started,\nrunning or failed: <message>, preceded by `host started (pid N)` when it started the host.\n--json prints {\"host_started\":bool,\"sessions\":[{\"name\",\"action\",\"id\",\"error\"}]}.\nExit 0 if nothing failed, 1 if a session failed, 2 for a usage or menel.toml error.\n"
+            "Usage: menel-cli up [PATH|NAME] [--json]\n\nPATH is a directory holding menel.toml or the file itself (default: .) or NAME\n(a workspace in <config>/workspaces/). Starts the host if it is not running and spawns every\ndeclared session that is not already running, parents first (a child opens as a sub-agent tab\nof its parent); the sessions join the project `<workspace>`. Prints SESSION ACTION ID with\nACTION started, running, failed: <message> or skipped: parent failed, preceded by `host started (pid N)` when it started the host.\n--json prints {\"host_started\":bool,\"sessions\":[{\"name\",\"action\",\"id\",\"error\"}]}.\nExit 0 if nothing failed, 1 if a session failed or was skipped, 2 for a usage or menel.toml error.\n"
         }
         "down" => {
-            "Usage: menel-cli down [PATH] [--forget] [--json]\n\nKills the running sessions of the project `<workspace>` (waits up to 5 s for them to end). With\n--forget also removes the finished ones of that workspace from the host. Never starts the\nhost: exit 3 when it is not running. Prints SESSION RESULT.\n"
+            "Usage: menel-cli down [PATH|NAME] [--forget] [--json]\n\nPATH or NAME (a workspace in <config>/workspaces/). Kills the running sessions of the\nproject `<workspace>`, children before parents (waits up to 5 s for them to end). With\n--forget also removes the finished ones of that workspace from the host. Never starts the\nhost: exit 3 when it is not running. Prints SESSION RESULT.\n"
         }
         "status" => {
-            "Usage: menel-cli status [PATH] [--json]\n\nPrints SESSION STATE ID AGENT for every session declared in menel.toml (`not running` when\nthe host has none) and for the other sessions of the project `<workspace>` that are not declared\n(marked `(undeclared)`). Without a host every session is `not running` (exit 0).\n"
+            "Usage: menel-cli status [PATH|NAME] [--json]\n\nPATH or NAME (a workspace in <config>/workspaces/). Prints SESSION STATE ID AGENT for every\nsession declared in menel.toml (`not running` when\nthe host has none; children are indented with `↳`) and for the other sessions of the project `<workspace>` that are not declared\n(marked `(undeclared)`). Without a host every session is `not running` (exit 0).\n"
         }
         "update" => {
             "Usage: menel-cli update [--check] [--yes] [--json]\n\nLooks for a newer MENEL release on GitHub and installs it into the folder of this\nmenel-cli. It stops the session host first only when the new release speaks another\nprotocol, which ends the running sessions; it says so and asks before doing it.\n  --check   only report whether a newer release exists\n  --yes     install without asking\n  --json    with --check: print {\"current\",\"latest\",\"restarts_host\",\"notes\"}\n"

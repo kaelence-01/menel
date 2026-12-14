@@ -595,6 +595,12 @@ impl State {
                     s.info.name = name;
                 }
             }
+            HostMsg::SessionUpdated(info) => match self.sessions.get_mut(&info.id) {
+                Some(s) => s.info = info,
+                None => {
+                    self.sessions.insert(info.id, Sess::new(info));
+                }
+            },
             HostMsg::Snapshot {
                 session,
                 seq,
@@ -3968,6 +3974,19 @@ mod tests {
             name: "ghost".into(),
         });
         assert_eq!(st.sessions.len(), 2);
+    }
+
+    #[test]
+    fn session_updated_replaces_the_stored_info() {
+        let mut st = with_sessions(2);
+        let mut updated = st.sessions[&sid(2)].info.clone();
+        updated.group = Some("demo".into());
+        updated.declared = true;
+        st.apply(HostMsg::SessionUpdated(updated));
+        assert_eq!(st.sessions[&sid(2)].info.group.as_deref(), Some("demo"));
+        assert!(st.sessions[&sid(2)].info.declared);
+        st.apply(HostMsg::SessionUpdated(info(7, "new")));
+        assert_eq!(st.sessions.len(), 3);
     }
 
     #[test]

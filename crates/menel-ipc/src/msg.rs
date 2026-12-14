@@ -15,12 +15,18 @@ pub use git::{GitBranch, GitError, GitErrorKind, GitInfo, GitWorktree};
 /// Version 2 added `SessionInfo::cwd`, which changes the wire encoding of `SessionInfo`.
 /// Version 3 added `group`, `parent`, `declared` and `color` to `SessionSpec` and `SessionInfo`
 /// (ADR-0012).
-/// Version 4 made decoding tolerant and added `HostMsg::Hello::features` (ADR-0014).
+/// Version 4 made decoding tolerant and added `HostMsg::Hello::features` (ADR-0014). Later
+/// additions are gated by a feature instead of a new version: [`FEATURE_GIT`] and
+/// [`FEATURE_ADOPT`] (ADR-0016).
 pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Host feature: it answers the Git requests of ADR-0014 (`GitStatus`, `GitBranches`,
 /// `GitSwitch`, `GitWorktree`). A client sends them only when `Hello::features` lists it.
 pub const FEATURE_GIT: &str = "git";
+
+/// Host feature: it answers `ClientMsg::Adopt` and announces changes with
+/// `HostMsg::SessionUpdated` (ADR-0016).
+pub const FEATURE_ADOPT: &str = "adopt";
 
 /// Identifier of a terminal session, unique within a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -388,6 +394,16 @@ pub enum ClientMsg {
     /// Create, or find, the worktree of `branch`. Answered by `HostMsg::GitDone` with its path.
     /// Feature [`FEATURE_GIT`].
     GitWorktree { session: SessionId, branch: String },
+    /// Mark a running session as declared in project `group` under `name`, with `parent` and
+    /// `color`, without restarting it. Checked like `Spawn` and `Rename`. Answered by a
+    /// broadcast `HostMsg::SessionUpdated`. Feature [`FEATURE_ADOPT`].
+    Adopt {
+        session: SessionId,
+        group: String,
+        name: String,
+        parent: Option<SessionId>,
+        color: Option<ProjectColor>,
+    },
 }
 
 /// Error category in [`HostMsg::Error`].
@@ -519,6 +535,9 @@ pub enum HostMsg {
         session: SessionId,
         result: Result<String, GitError>,
     },
+    /// The full new metadata of a session whose group, name, parent, declared flag or colour
+    /// changed. Older clients skip it as an unknown frame.
+    SessionUpdated(SessionInfo),
 }
 
 /// Shortest time between two [`HostMsg::Bell`] of the same session, in milliseconds.
@@ -926,6 +945,37 @@ mod tests {
             host_pid: 7,
             features: vec![FEATURE_GIT.into()],
         };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+    }
+
+    #[test]
+    fn adopt_messages_round_trip() {
+        let m = ClientMsg::Adopt {
+            session: SessionId(3),
+            group: "web".into(),
+            name: "api".into(),
+            parent: Some(SessionId(2)),
+            color: Some(ProjectColor::Lime),
+        };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(postcard::from_bytes::<ClientMsg>(&bytes).unwrap(), m);
+        let info = SessionInfo {
+            id: SessionId(3),
+            name: "api".into(),
+            kind: SessionKind::Native,
+            state: SessionState::Running,
+            size: Size { cols: 80, rows: 24 },
+            created_ms: 1,
+            pid: Some(9),
+            last_seq: 4,
+            cwd: None,
+            group: Some("web".into()),
+            parent: Some(SessionId(2)),
+            declared: true,
+            color: Some(ProjectColor::Lime),
+        };
+        let m = HostMsg::SessionUpdated(info);
         let bytes = postcard::to_stdvec(&m).unwrap();
         assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
     }
