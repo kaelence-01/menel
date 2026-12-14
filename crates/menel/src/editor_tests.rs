@@ -173,6 +173,7 @@ fn the_focus_order_is_the_reading_order() {
             MoveUp,
             MoveDown,
             SessionName,
+            SessionParent,
             SessionShell,
             SessionFolder,
             SessionRuns,
@@ -740,13 +741,11 @@ fn saving_writes_the_file_keeping_comments_and_makes_the_draft_the_saved_one() {
     typed(&mut e, "-v2");
     assert_eq!(e.status().text, "Not saved");
     let outcome = save_now(&mut e);
-    assert_eq!(
-        outcome,
-        SaveOutcome::Written {
-            path: d.0.join("menel.toml"),
-            start: false
-        }
-    );
+    let SaveOutcome::Written { path, start, adopt } = outcome else {
+        panic!("expected a write, got {outcome:?}");
+    };
+    assert_eq!((path, start), (d.0.join("menel.toml"), false));
+    assert!(adopt.items.is_empty(), "nothing came from open sessions");
     let text = std::fs::read_to_string(d.0.join("menel.toml")).unwrap();
     assert!(text.contains("name = \"shop-api-v2\"   # sessions appear as shop-api/<name>"));
     assert!(text.contains("# The agent"));
@@ -868,9 +867,12 @@ fn a_save_that_fails_shows_the_error_and_keeps_the_draft() {
     let Effect::Save(mut job) = e.key(&Key::Char("s".into()), CTRL) else {
         panic!("expected a save");
     };
+    // A file where the folder was: saving cannot recreate the folder.
     std::fs::remove_dir_all(&d.0).unwrap();
+    std::fs::write(&d.0, "").unwrap();
     job.overwrite = true;
     let done = run_save(&|_| {}, job);
+    let _ = std::fs::remove_file(&d.0);
     assert!(done.result.is_err());
     assert_eq!(
         e.finish_save(done.doc, done.result, false),
@@ -1041,4 +1043,288 @@ fn saving_does_not_clear_the_note_because_running_sessions_still_have_the_old_se
         note(&e, &["tests"]),
         "1 running session keeps its old settings until restarted."
     );
+}
+
+// ----- trees --------------------------------------------------------------------------------
+
+const TREE: &str = r#"[workspace]
+name = "tree"
+
+[[session]]
+name = "root"
+
+[[session]]
+name = "kid"
+parent = "root"
+
+[[session]]
+name = "grandkid"
+parent = "kid"
+
+[[session]]
+name = "other"
+"#;
+
+fn parent_of(e: &Editor, i: usize) -> Option<&str> {
+    e.draft.sessions[i].parent.as_deref()
+}
+
+#[test]
+fn the_parent_choices_leave_out_the_session_and_its_descendants() {
+    let (_d, mut e) = editor_for(TREE);
+    assert_eq!(
+        e.parent_choices(),
+        ["other"],
+        "root: kid and grandkid are below it"
+    );
+    select_session(&mut e, 1);
+    assert_eq!(e.parent_choices(), ["root", "other"]);
+    select_session(&mut e, 3);
+    assert_eq!(e.parent_choices(), ["root", "kid", "grandkid"]);
+}
+
+#[test]
+fn the_parent_select_cycles_through_root_and_the_choices() {
+    let (_d, mut e) = editor_for(TREE);
+    select_session(&mut e, 3);
+    focus(&mut e, EditorField::SessionParent);
+    assert_eq!(e.view(&[]).detail.unwrap().parent.label, "— (root)");
+    press(&mut e, Key::Right);
+    assert_eq!(parent_of(&e, 3), Some("root"));
+    press(&mut e, Key::Right);
+    press(&mut e, Key::Right);
+    press(&mut e, Key::Right);
+    assert_eq!(parent_of(&e, 3), None, "wraps back to the root slot");
+    press(&mut e, Key::Left);
+    assert_eq!(parent_of(&e, 3), Some("grandkid"));
+    assert_eq!(e.view(&[]).detail.unwrap().parent.label, "grandkid");
+    e.click(&EditorHit::Field(EditorField::SessionParent));
+    assert_eq!(
+        parent_of(&e, 3),
+        None,
+        "a click advances like the other selects"
+    );
+}
+
+#[test]
+fn tab_reaches_the_parent_right_after_the_name() {
+    let (_d, mut e) = editor();
+    focus(&mut e, EditorField::SessionName);
+    press(&mut e, Key::Tab);
+    assert_eq!(e.focus, EditorField::SessionParent);
+    press(&mut e, Key::Tab);
+    assert_eq!(e.focus, EditorField::SessionShell);
+}
+
+#[test]
+fn a_child_shows_inherit_placeholders_until_it_sets_its_own() {
+    let (_d, mut e) = editor_for(TREE);
+    select_session(&mut e, 1);
+    let d = e.view(&[]).detail.unwrap();
+    assert_eq!(d.shell.label, "Inherit from root");
+    assert_eq!(d.folder_hint, "Inherit from root");
+    focus(&mut e, EditorField::SessionShell);
+    press(&mut e, Key::Right);
+    let d = e.view(&[]).detail.unwrap();
+    assert_eq!(d.shell.label, "WSL (default distro)");
+    assert_eq!(d.folder_hint, "Inherit from root");
+    select_session(&mut e, 0);
+    let d = e.view(&[]).detail.unwrap();
+    assert_eq!(
+        (d.shell.label.as_str(), d.folder_hint.as_str()),
+        ("Default", "root")
+    );
+}
+
+#[test]
+fn the_list_indents_children_by_depth() {
+    let (_d, e) = editor_for(TREE);
+    let labels: Vec<String> = e.view(&[]).sessions.into_iter().map(|s| s.label).collect();
+    assert_eq!(labels, ["root", "↳ kid", "  ↳ grandkid", "other"]);
+    assert_eq!(
+        names(&e),
+        ["root", "kid", "grandkid", "other"],
+        "file order"
+    );
+}
+
+#[test]
+fn renaming_a_session_moves_its_children_with_it() {
+    let (_d, mut e) = editor_for(TREE);
+    focus(&mut e, EditorField::SessionName);
+    typed(&mut e, "x");
+    assert_eq!(names(&e)[0], "rootx");
+    assert_eq!(parent_of(&e, 1), Some("rootx"));
+    assert_eq!(parent_of(&e, 2), Some("kid"));
+    assert!(matches!(e.check, Check::Ok(_)), "{:?}", e.check);
+}
+
+#[test]
+fn removing_a_session_moves_its_children_up() {
+    let (_d, mut e) = editor_for(TREE);
+    select_session(&mut e, 1);
+    focus(&mut e, EditorField::RemoveSession);
+    press(&mut e, Key::Enter);
+    assert_eq!(names(&e), ["root", "grandkid", "other"]);
+    assert_eq!(parent_of(&e, 1), Some("root"));
+    select_session(&mut e, 0);
+    focus(&mut e, EditorField::RemoveSession);
+    press(&mut e, Key::Enter);
+    assert_eq!(parent_of(&e, 0), None, "the grandchild became a root");
+}
+
+#[test]
+fn a_parent_error_marks_the_parent_field() {
+    let (_d, mut e) = editor_for(TREE);
+    e.draft.sessions[1].parent = Some("ghost".into());
+    e.recheck();
+    assert!(matches!(e.check, Check::Failed(_)));
+    let v = e.view(&[]);
+    assert!(v.sessions[1].error);
+    select_session(&mut e, 1);
+    let d = e.view(&[]).detail.unwrap();
+    assert!(d.parent.error && !d.name_error);
+    assert_eq!(d.parent.label, "ghost");
+
+    let (_d, mut e) = editor_for(TREE);
+    e.draft.sessions[0].parent = Some("grandkid".into());
+    e.recheck();
+    let Check::Failed(text) = &e.check else {
+        panic!("a cycle is an error");
+    };
+    assert!(text.contains("cycle"), "{text}");
+    assert_eq!(
+        e.marks
+            .sessions
+            .iter()
+            .map(|m| m.parent)
+            .collect::<Vec<_>>(),
+        [true, true, true, false]
+    );
+}
+
+// ----- open sessions ------------------------------------------------------------------------
+
+fn from_open() -> (Tmp, Editor) {
+    let dir = tmp();
+    let path = dir.0.join("echo.toml");
+    let (doc, mut draft) = Document::create_at(&path, "echo", None);
+    draft.sessions = vec![
+        DraftSession::new("tyt"),
+        DraftSession::new("api"),
+        DraftSession::new("worker"),
+    ];
+    draft.sessions[1].parent = Some("tyt".into());
+    draft.sessions[2].parent = Some("tyt".into());
+    let mut e = Editor::loading(path);
+    e.opened(doc, draft, false);
+    e.set_sources(vec![
+        Some(SessionId(10)),
+        Some(SessionId(11)),
+        Some(SessionId(12)),
+    ]);
+    (dir, e)
+}
+
+fn sources(e: &Editor) -> Vec<Option<u64>> {
+    e.sources.iter().map(|s| s.map(|s| s.0)).collect()
+}
+
+#[test]
+fn a_draft_from_open_sessions_says_what_is_not_known() {
+    let (_d, e) = from_open();
+    let s = e.view(&[]).status;
+    assert_eq!(
+        s.text,
+        "Environment variables and agents of open sessions are not known: check them."
+    );
+    let (_d, e) = editor();
+    assert_eq!(e.view(&[]).status.text, "Saved");
+}
+
+#[test]
+fn the_source_of_a_session_follows_renames_moves_and_removals() {
+    let (_d, mut e) = from_open();
+    select_session(&mut e, 1);
+    focus(&mut e, EditorField::SessionName);
+    typed(&mut e, "2");
+    assert_eq!(sources(&e), [Some(10), Some(11), Some(12)]);
+    focus(&mut e, EditorField::MoveUp);
+    press(&mut e, Key::Enter);
+    assert_eq!(names(&e), ["api2", "tyt", "worker"]);
+    assert_eq!(sources(&e), [Some(11), Some(10), Some(12)]);
+    focus(&mut e, EditorField::AddSession);
+    press(&mut e, Key::Enter);
+    assert_eq!(sources(&e), [Some(11), Some(10), Some(12), None]);
+    select_session(&mut e, 1);
+    focus(&mut e, EditorField::RemoveSession);
+    press(&mut e, Key::Enter);
+    assert_eq!(names(&e), ["api2", "worker", "session"]);
+    assert_eq!(sources(&e), [Some(11), Some(12), None]);
+}
+
+#[test]
+fn an_open_session_is_appended_with_a_unique_name_and_selected() {
+    let (_d, mut e) = editor();
+    let mut s = DraftSession::new("tests");
+    s.cwd = Some("/work/api".into());
+    e.add_open_session(s, SessionId(7));
+    assert_eq!(names(&e), ["agent", "tests", "pwsh", "tests-2"]);
+    assert_eq!(e.selected, 3);
+    assert_eq!(sources(&e), [None, None, None, Some(7)]);
+    assert_eq!(e.draft.sessions[3].cwd.as_deref(), Some("/work/api"));
+    assert!(e.is_dirty());
+    assert!(e.view(&[]).status.text.starts_with("Environment variables"));
+}
+
+#[test]
+fn the_adoption_lists_parents_before_children_with_the_draft_names() {
+    let (_d, mut e) = from_open();
+    // Children first in the file: the batch still starts with their parent.
+    e.draft.sessions.reverse();
+    e.sources.reverse();
+    let a = adoption_of(&e.draft, &e.sources);
+    assert_eq!(a.group, "echo");
+    let order: Vec<(&str, u64, Option<u64>)> = a
+        .items
+        .iter()
+        .map(|i| (i.name.as_str(), i.session.0, i.parent.map(|p| p.0)))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("tyt", 10, None),
+            ("worker", 12, Some(10)),
+            ("api", 11, Some(10))
+        ]
+    );
+}
+
+#[test]
+fn only_sessions_with_a_source_are_adopted_and_a_new_parent_is_not_one() {
+    let (_d, mut e) = from_open();
+    e.draft.sessions.push(DraftSession::new("fresh"));
+    e.sources.push(None);
+    e.draft.sessions[1].parent = Some("fresh".into());
+    let a = adoption_of(&e.draft, &e.sources);
+    let names: Vec<&str> = a.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, ["tyt", "api", "worker"]);
+    assert_eq!(a.items[1].parent, None, "`fresh` is not an open session");
+}
+
+#[test]
+fn saving_reports_the_adoption_once_and_forgets_the_sources() {
+    let (d, mut e) = from_open();
+    let outcome = save_now(&mut e);
+    let SaveOutcome::Written { adopt, .. } = outcome else {
+        panic!("expected a write, got {outcome:?}");
+    };
+    assert_eq!(adopt.items.len(), 3);
+    assert!(d.0.join("echo.toml").is_file());
+    assert_eq!(sources(&e), [None, None, None]);
+    assert_eq!(e.view(&[]).status.text, "Saved");
+    let SaveOutcome::Written { adopt, .. } = save_now(&mut e) else {
+        panic!("expected a write");
+    };
+    assert!(adopt.items.is_empty(), "the second save adopts nothing");
 }

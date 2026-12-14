@@ -27,9 +27,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
 use menel_ipc::msg::git::{GitError, GitErrorKind};
 use menel_ipc::msg::{
-    BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_GIT, HostMsg, MetricsScope,
-    PROTOCOL_VERSION, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
-    check_group_name, check_session_name,
+    BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, HostMsg, MetricsScope,
+    PROTOCOL_VERSION, ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState,
+    Size, check_group_name, check_session_name,
 };
 use menel_ipc::transport::Connection;
 
@@ -556,7 +556,7 @@ impl Core {
                     HostMsg::Hello {
                         version: PROTOCOL_VERSION,
                         host_pid: std::process::id(),
-                        features: vec![FEATURE_GIT.into()],
+                        features: vec![FEATURE_GIT.into(), FEATURE_ADOPT.into()],
                     },
                 );
                 self.send_state(id);
@@ -617,6 +617,13 @@ impl Core {
             }
             ClientMsg::Forget { session } => self.forget(id, session),
             ClientMsg::Rename { session, name } => self.rename(id, session, name),
+            ClientMsg::Adopt {
+                session,
+                group,
+                name,
+                parent,
+                color,
+            } => self.adopt(id, session, group, name, parent, color),
             ClientMsg::GitStatus { session } => self.git_status(id, session),
             ClientMsg::GitBranches { session } => self.git_branches(id, session),
             ClientMsg::GitSwitch { session, branch } => {
@@ -715,6 +722,96 @@ impl Core {
         }
         self.dirty = true;
         self.broadcast(HostMsg::SessionRenamed { session: id, name });
+    }
+
+    /// Declares a running session in a project without restarting it; see `ClientMsg::Adopt`.
+    fn adopt(
+        &mut self,
+        client: ClientId,
+        id: SessionId,
+        group: String,
+        name: String,
+        parent: Option<SessionId>,
+        color: Option<ProjectColor>,
+    ) {
+        match self.sessions.get(&id) {
+            None => {
+                return self.deliver(
+                    client,
+                    err(ErrorCode::UnknownSession, format!("no session {}", id.0)),
+                );
+            }
+            Some(s) if !s.is_active() => {
+                return self.deliver(
+                    client,
+                    err(
+                        ErrorCode::BadRequest,
+                        "only a running session can be adopted",
+                    ),
+                );
+            }
+            Some(_) => {}
+        }
+        let group = match check_group_name(&group) {
+            Ok(g) => g,
+            Err(e) => return self.deliver(client, err(ErrorCode::BadRequest, e)),
+        };
+        let name = match check_session_name(&name) {
+            Ok(n) => n,
+            Err(e) => return self.deliver(client, err(ErrorCode::BadRequest, e)),
+        };
+        if self.sessions.values().any(|s| {
+            s.info.id != id
+                && s.is_active()
+                && s.info.group.as_ref() == Some(&group)
+                && s.info.name == name
+        }) {
+            return self.deliver(client, err(ErrorCode::BadRequest, "name already in use"));
+        }
+        if let Some(p) = parent {
+            let Some(parent_session) = self.sessions.get(&p) else {
+                return self.deliver(
+                    client,
+                    err(ErrorCode::UnknownSession, format!("no session {}", p.0)),
+                );
+            };
+            if p == id {
+                return self.deliver(
+                    client,
+                    err(ErrorCode::BadRequest, "a session cannot be its own parent"),
+                );
+            }
+            if parent_session.info.group.as_ref() != Some(&group) {
+                return self.deliver(
+                    client,
+                    err(
+                        ErrorCode::BadRequest,
+                        "a child session belongs to its parent's project",
+                    ),
+                );
+            }
+            let mut up = Some(p);
+            while let Some(cur) = up {
+                if cur == id {
+                    return self.deliver(
+                        client,
+                        err(ErrorCode::BadRequest, "parent would form a cycle"),
+                    );
+                }
+                up = self.sessions.get(&cur).and_then(|s| s.info.parent);
+            }
+        }
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        s.info.group = Some(group);
+        s.info.name = name;
+        s.info.parent = parent;
+        s.info.declared = true;
+        s.info.color = color;
+        let info = s.info.clone();
+        self.dirty = true;
+        self.broadcast(HostMsg::SessionUpdated(info));
     }
 
     // ----- requests ---------------------------------------------------------------------

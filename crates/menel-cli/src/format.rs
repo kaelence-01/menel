@@ -94,6 +94,40 @@ pub fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     out
 }
 
+/// Depth-first order of `(name, parent)` entries: `(index, depth)` with each child right after its
+/// parent and siblings in input order. A parent that is not listed makes the entry a root, and
+/// entries on a parent cycle are left out.
+pub fn tree_order(items: &[(&str, Option<&str>)]) -> Vec<(usize, usize)> {
+    fn visit(
+        items: &[(&str, Option<&str>)],
+        i: usize,
+        depth: usize,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        out.push((i, depth));
+        for (j, (_, parent)) in items.iter().enumerate() {
+            if *parent == Some(items[i].0) && !out.iter().any(|(k, _)| *k == j) {
+                visit(items, j, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (i, (_, parent)) in items.iter().enumerate() {
+        if parent.is_none_or(|p| !items.iter().any(|(n, _)| *n == p)) {
+            visit(items, i, 0, &mut out);
+        }
+    }
+    out
+}
+
+/// `name` prefixed with `↳ ` for a child, plus two spaces of indent per extra level.
+pub fn tree_label(name: &str, depth: usize) -> String {
+    match depth {
+        0 => name.to_string(),
+        d => format!("{}↳ {name}", "  ".repeat(d - 1)),
+    }
+}
+
 /// Human age such as `5s`, `3m`, `2h`, `1d`.
 pub fn age(ms: u64) -> String {
     let s = ms / 1000;
@@ -252,6 +286,45 @@ pub fn git_json(g: Option<&GitInfo>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tree_order_is_depth_first_with_child_listed_before_parent() {
+        let items = [
+            ("grand", Some("child")),
+            ("child", Some("root")),
+            ("other", None),
+            ("root", None),
+            ("child2", Some("root")),
+        ];
+        let got: Vec<(&str, usize)> = tree_order(&items)
+            .into_iter()
+            .map(|(i, d)| (items[i].0, d))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("other", 0),
+                ("root", 0),
+                ("child", 1),
+                ("grand", 2),
+                ("child2", 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_order_roots_unknown_parents_and_drops_cycles() {
+        let items = [("a", Some("ghost")), ("b", Some("c")), ("c", Some("b"))];
+        assert_eq!(tree_order(&items), [(0, 0)]);
+    }
+
+    #[test]
+    fn tree_label_indents_per_level() {
+        assert_eq!(tree_label("a", 0), "a");
+        assert_eq!(tree_label("a", 1), "↳ a");
+        assert_eq!(tree_label("a", 2), "  ↳ a");
+        assert_eq!(tree_label("a", 3), "    ↳ a");
+    }
+
     use super::*;
     use std::time::Duration;
 

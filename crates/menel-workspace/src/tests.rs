@@ -376,3 +376,223 @@ fn of_workspace_filters_by_group_and_sorts() {
     let ids: Vec<u64> = of_workspace("w", &all).iter().map(|s| s.id.0).collect();
     assert_eq!(ids, [3, 9]);
 }
+
+// ----- parent, inheritance, home (ADR-0016) --------------------------------------------------
+
+const HEAD: &str = "[workspace]\nname = \"w\"\nroot = \"code\"\n";
+
+fn names(w: &Workspace) -> Vec<String> {
+    w.sessions("linux", "sh")
+        .into_iter()
+        .map(|s| s.name)
+        .collect()
+}
+
+#[test]
+fn child_before_parent_loads_and_parents_come_first() {
+    let (w, _) = parse(&format!(
+        "{HEAD}[[session]]\nname = \"c\"\nparent = \"b\"\n[[session]]\nname = \"a\"\n[[session]]\nname = \"b\"\nparent = \"a\"\n[[session]]\nname = \"d\"\n"
+    ))
+    .unwrap();
+    assert_eq!(names(&w), ["a", "b", "d", "c"]);
+    let s = w.sessions("linux", "sh");
+    assert_eq!(s[1].parent.as_deref(), Some("a"));
+    assert_eq!(s[0].parent, None);
+    assert!(s.iter().all(|d| d.spec.parent.is_none()));
+}
+
+#[test]
+fn parent_errors() {
+    let two = |a: &str, b: &str| {
+        err(&format!(
+            "{HEAD}[[session]]\nname = \"a\"\n{a}[[session]]\nname = \"b\"\n{b}"
+        ))
+    };
+    assert!(
+        two("parent = \"a\"\n", "").ends_with("session `a`: cannot be its own parent"),
+        "{}",
+        two("parent = \"a\"\n", "")
+    );
+    assert!(
+        two("parent = \"zz\"\n", "")
+            .ends_with("session `a`: parent `zz` is not a session of this file")
+    );
+    assert!(
+        two("parent = \"b\"\n", "parent = \"a\"\n").ends_with("sessions form a cycle: a → b → a")
+    );
+    let three = err(&format!(
+        "{HEAD}[[session]]\nname = \"x\"\n[[session]]\nname = \"a\"\nparent = \"c\"\n[[session]]\nname = \"b\"\nparent = \"a\"\n[[session]]\nname = \"c\"\nparent = \"b\"\n[[session]]\nname = \"y\"\nparent = \"a\"\n"
+    ));
+    assert!(
+        three.ends_with("sessions form a cycle: a → c → b → a"),
+        "{three}"
+    );
+}
+
+#[test]
+fn children_inherit_shell_and_cwd_but_not_env_or_agent() {
+    let (w, _) = parse(&format!(
+        "{HEAD}[defaults]\nshell = \"cmd\"\n\
+[[session]]\nname = \"top\"\nshell = \"wsl:Debian\"\ncwd = \"repo\"\nenv = {{ A = \"1\" }}\nagent = \"claude\"\n\
+[[session]]\nname = \"mid\"\nparent = \"top\"\n\
+[[session]]\nname = \"leaf\"\nparent = \"mid\"\n\
+[[session]]\nname = \"own\"\nparent = \"top\"\nshell = \"pwsh\"\ncwd = \"other\"\n"
+    ))
+    .unwrap();
+    let s = w.sessions("linux", "sh");
+    let by = |n: &str| s.iter().find(|d| d.name == n).unwrap();
+    let wsl = SessionKind::Wsl {
+        distro: "Debian".into(),
+    };
+    for n in ["mid", "leaf"] {
+        assert_eq!(by(n).spec.kind, wsl, "{n}");
+        assert_eq!(by(n).spec.cwd.as_deref(), Some("/p/code/repo"), "{n}");
+        assert!(by(n).spec.env.is_empty());
+        assert_ne!(by(n).spec.program, "claude");
+    }
+    assert_eq!(by("top").spec.env.len(), 1);
+    assert_eq!(by("own").spec.program, "pwsh");
+    // A native session joins with the platform separator.
+    let other = w.root.join("other").to_string_lossy().into_owned();
+    assert_eq!(by("own").spec.cwd.as_deref(), Some(other.as_str()));
+}
+
+#[test]
+fn child_cwd_is_resolved_with_its_own_kind() {
+    let (w, _) = parse(&format!(
+        "{HEAD}[[session]]\nname = \"top\"\ncwd = \"C:\\\\proj\"\n[[session]]\nname = \"kid\"\nparent = \"top\"\nshell = \"wsl\"\n"
+    ))
+    .unwrap();
+    let s = w.sessions("windows", "powershell");
+    assert_eq!(s[0].spec.cwd.as_deref(), Some("C:\\proj"));
+    assert_eq!(s[1].spec.cwd.as_deref(), Some("/mnt/c/proj"));
+}
+
+#[test]
+fn plan_copies_parent_and_keeps_order() {
+    let (w, _) = parse(&format!(
+        "{HEAD}[[session]]\nname = \"kid\"\nparent = \"top\"\n[[session]]\nname = \"top\"\n"
+    ))
+    .unwrap();
+    let p = plan(&w.sessions("linux", "sh"), &[]);
+    assert_eq!(p[0].name, "top");
+    assert_eq!(p[0].parent, None);
+    assert_eq!(p[1].name, "kid");
+    assert_eq!(p[1].parent.as_deref(), Some("top"));
+}
+
+fn env_of<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    move |k| {
+        pairs
+            .iter()
+            .find(|(n, _)| *n == k)
+            .map(|(_, v)| v.to_string())
+    }
+}
+
+#[test]
+fn home_follows_config_rules() {
+    let cfg = env_of(&[("MENEL_CONFIG", "/x/c.toml"), ("APPDATA", "/a")]);
+    assert_eq!(
+        home("windows", &cfg),
+        Some(PathBuf::from("/x").join("workspaces"))
+    );
+    let win = env_of(&[("APPDATA", "/a"), ("HOME", "/h")]);
+    assert_eq!(
+        home("windows", &win),
+        Some(PathBuf::from("/a").join("menel").join("workspaces"))
+    );
+    assert_eq!(home("windows", &env_of(&[("HOME", "/h")])), None);
+    let xdg = env_of(&[("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/h")]);
+    assert_eq!(
+        home("linux", &xdg),
+        Some(PathBuf::from("/xdg").join("menel").join("workspaces"))
+    );
+    let h = env_of(&[("HOME", "/h")]);
+    assert_eq!(
+        home("linux", &h),
+        Some(
+            PathBuf::from("/h")
+                .join(".config")
+                .join("menel")
+                .join("workspaces")
+        )
+    );
+    let empty = env_of(&[
+        ("MENEL_CONFIG", ""),
+        ("XDG_CONFIG_HOME", ""),
+        ("HOME", "/h"),
+    ]);
+    assert_eq!(home("linux", &empty), home("linux", &h));
+    assert_eq!(home("linux", &env_of(&[("HOME", "")])), None);
+}
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Dir {
+        let p = std::env::temp_dir().join(format!("menel-ws-home-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Dir(p)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn locate_path_first_then_name_in_home() {
+    let d = Dir::new("locate");
+    let home_dir = d.0.join("workspaces");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::write(home_dir.join("echo.toml"), "").unwrap();
+    let local = d.0.join("echo");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join(FILE_NAME), "").unwrap();
+
+    // A path that exists wins over the name; a directory resolves to its menel.toml.
+    let arg = local.to_string_lossy().into_owned();
+    assert_eq!(
+        Workspace::locate(&arg, Some(&home_dir)).unwrap(),
+        local.join(FILE_NAME)
+    );
+    // A name that is not a path goes to the home folder.
+    assert_eq!(
+        Workspace::locate("echo", Some(&home_dir)).unwrap(),
+        home_dir.join("echo.toml")
+    );
+    // Missing file in home names the tried path.
+    assert_eq!(
+        Workspace::locate("nope", Some(&home_dir)),
+        Err(WorkspaceError::NotFound(home_dir.join("nope.toml")))
+    );
+    // Not a valid name: the argument itself is reported.
+    assert_eq!(
+        Workspace::locate("Bad Name", Some(&home_dir)),
+        Err(WorkspaceError::NotFound(PathBuf::from("Bad Name")))
+    );
+    // No home known.
+    assert_eq!(
+        Workspace::locate("echo", None),
+        Err(WorkspaceError::NotFound(PathBuf::from("echo")))
+    );
+}
+
+#[test]
+fn list_home_is_sorted_and_only_toml() {
+    let d = Dir::new("list");
+    for f in ["b.toml", "a.toml", "c.txt", "d.toml.bak"] {
+        std::fs::write(d.0.join(f), "").unwrap();
+    }
+    std::fs::create_dir_all(d.0.join("sub.toml")).unwrap();
+    let got: Vec<String> = list_home(&d.0)
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(got, ["a.toml", "b.toml"]);
+    assert!(list_home(&d.0.join("missing")).is_empty());
+}

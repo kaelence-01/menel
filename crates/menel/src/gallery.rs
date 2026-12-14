@@ -596,14 +596,18 @@ fn workspace_scene(
 ) -> ViewModel {
     let item = |name: &str, running: bool| SessionItem {
         name: name.into(),
+        label: name.into(),
         running,
         error: false,
     };
     let mut sessions = vec![item("agent", true), item("api", true), item("pwsh", false)];
+    sessions[1].label = "↳ api".into();
     let mut detail = SessionForm {
         name: "api".into(),
         name_error: false,
-        shell: choice("Default"),
+        parent: choice("agent"),
+        shell: choice("Inherit from agent"),
+        folder_hint: "Inherit from agent".into(),
         folder: "services/api".into(),
         runs: "Command".into(),
         agent: None,
@@ -619,6 +623,7 @@ fn workspace_scene(
         sessions[0].error = true;
         sessions[1].error = true;
         sessions[1].name = "agent".into();
+        sessions[1].label = "↳ agent".into();
         let status = StatusLine {
             text: "duplicate session name `agent`".into(),
             kind: StatusKind::Error,

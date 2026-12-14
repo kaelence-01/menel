@@ -18,8 +18,8 @@ use menel_ipc::SeqTracker;
 use menel_ipc::codec::{read_frame, write_frame};
 use menel_ipc::msg::git::{GitErrorKind, GitInfo};
 use menel_ipc::msg::{
-    ClientMsg, ErrorCode, FEATURE_GIT, HostMsg, PROTOCOL_VERSION, SeqCheck, SessionId, SessionInfo,
-    SessionKind, SessionSpec, SessionState, Size,
+    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, HostMsg, PROTOCOL_VERSION, ProjectColor,
+    SeqCheck, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
 };
 use menel_ipc::transport::Connection;
 
@@ -305,7 +305,7 @@ fn hello_and_version_mismatch() {
             features,
         } => {
             assert_eq!(version, PROTOCOL_VERSION);
-            assert_eq!(features, [FEATURE_GIT]);
+            assert_eq!(features, [FEATURE_GIT, FEATURE_ADOPT]);
             assert_eq!(host_pid, std::process::id());
         }
         m => panic!("unexpected {m:?}"),
@@ -874,6 +874,179 @@ fn rename_broadcasts_and_updates_the_list() {
         name: "after".into(),
     });
     assert!(a.list().iter().any(|s| s.name == "after"));
+}
+
+fn adopt(session: SessionId, group: &str, name: &str, parent: Option<SessionId>) -> ClientMsg {
+    ClientMsg::Adopt {
+        session,
+        group: group.into(),
+        name: name.into(),
+        parent,
+        color: Some(ProjectColor::Lime),
+    }
+}
+
+fn expect_error(c: &mut Client) -> ErrorCode {
+    c.expect(|m| match m {
+        HostMsg::Error { code, .. } => Some(*code),
+        HostMsg::SessionUpdated(_) => panic!("adopt was accepted"),
+        _ => None,
+    })
+}
+
+#[test]
+fn adopt_updates_and_broadcasts_without_restarting() {
+    let host = Host::start("adopt");
+    let mut a = host.client("a");
+    let b = host.client("b");
+    let info = a.spawn_shell("loose");
+    a.send(adopt(info.id, " web ", " api ", None));
+    for c in [&a, &b] {
+        let got = c.expect(|m| match m {
+            HostMsg::SessionUpdated(i) if i.id == info.id => Some(i.clone()),
+            _ => None,
+        });
+        assert_eq!(got.group.as_deref(), Some("web"));
+        assert_eq!(got.name, "api");
+        assert!(got.declared);
+        assert_eq!(got.color, Some(ProjectColor::Lime));
+        assert_eq!(got.parent, None);
+        assert_eq!(got.state, SessionState::Running);
+        assert_eq!(got.pid, info.pid);
+        assert!(got.last_seq >= info.last_seq);
+    }
+    let listed = a.list();
+    let s = listed.iter().find(|s| s.id == info.id).unwrap();
+    assert!(s.declared && s.group.as_deref() == Some("web") && s.name == "api");
+    assert_eq!(s.state, SessionState::Running);
+}
+
+#[test]
+fn adopt_refusals_answer_errors() {
+    let host = Host::start("adopt-bad");
+    let mut a = host.client("a");
+    let one = a.spawn_shell("one");
+    let taken = a
+        .try_spawn(SessionSpec {
+            group: Some("web".into()),
+            ..shell_spec("api")
+        })
+        .unwrap();
+    let other = a
+        .try_spawn(SessionSpec {
+            group: Some("other".into()),
+            ..shell_spec("o")
+        })
+        .unwrap();
+    let done = a.spawn_shell("done");
+    kill_and_forget_keep(&mut a, done.id);
+    let cases = [
+        (
+            adopt(SessionId(9999), "web", "x", None),
+            ErrorCode::UnknownSession,
+        ),
+        (adopt(done.id, "web", "x", None), ErrorCode::BadRequest),
+        (adopt(one.id, "a/b", "x", None), ErrorCode::BadRequest),
+        (adopt(one.id, "web", "  ", None), ErrorCode::BadRequest),
+        (adopt(one.id, "web", "api", None), ErrorCode::BadRequest),
+        (
+            adopt(one.id, "web", "x", Some(SessionId(9999))),
+            ErrorCode::UnknownSession,
+        ),
+        (
+            adopt(one.id, "web", "x", Some(one.id)),
+            ErrorCode::BadRequest,
+        ),
+        (
+            adopt(one.id, "web", "x", Some(other.id)),
+            ErrorCode::BadRequest,
+        ),
+    ];
+    for (msg, want) in cases {
+        a.send(msg.clone());
+        assert_eq!(expect_error(&mut a), want, "{msg:?}");
+    }
+    let _ = taken;
+    let listed = a.list();
+    let s = listed.iter().find(|s| s.id == one.id).unwrap();
+    assert!(!s.declared && s.group.is_none() && s.name == "one");
+}
+
+/// Kills a session and waits until it is no longer active, without forgetting it.
+fn kill_and_forget_keep(c: &mut Client, id: SessionId) {
+    c.send(ClientMsg::Kill { session: id });
+    c.expect(|m| match m {
+        HostMsg::SessionState { session, state }
+            if *session == id
+                && matches!(state, SessionState::Killed | SessionState::Exited(_)) =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+}
+
+#[test]
+fn adopt_name_clash_ignores_finished_sessions() {
+    let host = Host::start("adopt-finished");
+    let mut a = host.client("a");
+    let old = a
+        .try_spawn(SessionSpec {
+            group: Some("web".into()),
+            ..shell_spec("api")
+        })
+        .unwrap();
+    kill_and_forget_keep(&mut a, old.id);
+    let one = a.spawn_shell("one");
+    a.send(adopt(one.id, "web", "api", None));
+    a.expect(|m| match m {
+        HostMsg::SessionUpdated(i) if i.id == one.id => Some(()),
+        HostMsg::Error { .. } => panic!("refused"),
+        _ => None,
+    });
+}
+
+#[test]
+fn adopt_rejects_a_parent_cycle() {
+    let host = Host::start("adopt-cycle");
+    let mut a = host.client("a");
+    let root = a.spawn_shell("root");
+    let leaf = a.spawn_shell("leaf");
+    a.send(adopt(root.id, "web", "root", None));
+    a.send(adopt(leaf.id, "web", "leaf", Some(root.id)));
+    for want in [root.id, leaf.id] {
+        a.expect(|m| match m {
+            HostMsg::SessionUpdated(i) if i.id == want => Some(()),
+            HostMsg::Error { .. } => panic!("refused"),
+            _ => None,
+        });
+    }
+    a.send(adopt(root.id, "web", "root", Some(leaf.id)));
+    assert_eq!(expect_error(&mut a), ErrorCode::BadRequest);
+    let listed = a.list();
+    let r = listed.iter().find(|s| s.id == root.id).unwrap();
+    assert_eq!(r.parent, None);
+}
+
+#[test]
+fn adopting_a_tree_parent_first_keeps_the_links() {
+    let host = Host::start("adopt-tree");
+    let mut a = host.client("a");
+    let root = a.spawn_shell("root");
+    let kid = a.spawn_shell("kid");
+    a.send(adopt(root.id, "web", "root", None));
+    a.send(adopt(kid.id, "web", "kid", Some(root.id)));
+    for want in [root.id, kid.id] {
+        a.expect(|m| match m {
+            HostMsg::SessionUpdated(i) if i.id == want => Some(()),
+            HostMsg::Error { .. } => panic!("refused"),
+            _ => None,
+        });
+    }
+    let listed = a.list();
+    let k = listed.iter().find(|s| s.id == kid.id).unwrap();
+    assert_eq!(k.parent, Some(root.id));
+    assert_eq!(k.group.as_deref(), Some("web"));
 }
 
 fn kill_and_forget(c: &mut Client, id: SessionId) {
