@@ -641,7 +641,7 @@ fn select_shows_the_value_and_an_arrow_at_the_right() {
     let mut m = measure;
     let mut c = Canvas::new(1.0, VOID, &mut m);
     let r = rect(0.0, 0.0, 200.0, size::FIELD_H);
-    select(&mut c, r, "wsl:Ubuntu", true);
+    select(&mut c, r, "wsl:Ubuntu", true, false);
     assert_eq!(border_of(&c, 0), Some(CYAN));
     assert_eq!(c.frame.texts[0].text, "▾");
     let arrow = &c.frame.texts[0];
@@ -653,7 +653,7 @@ fn select_shows_the_value_and_an_arrow_at_the_right() {
 
     let mut m = measure;
     let mut c = Canvas::new(1.0, VOID, &mut m);
-    select(&mut c, r, "pwsh", false);
+    select(&mut c, r, "pwsh", false, false);
     assert_eq!(border_of(&c, 0), Some(NEBULA));
 }
 
@@ -821,4 +821,387 @@ fn catalogue_has_a_form_card() {
             .iter()
             .any(|r| r.border.map(|b| b.color) == Some(FAILED) && r.color == VOID)
     );
+}
+
+const ROW_H: f32 = 28.0;
+
+fn tree_at(c: &mut Canvas<'_>, label: &str, depth: u8, drop: TreeDrop) -> TreeRowRects {
+    let r = rect(10.0, 100.0, 300.0, ROW_H);
+    tree_row(c, r, label, depth, Some(Dot::Working), false, false, drop)
+}
+
+fn text_of<'a>(c: &'a Canvas<'_>, s: &str) -> &'a menel_render::TextRun {
+    c.frame.texts.iter().find(|t| t.text.contains(s)).unwrap()
+}
+
+#[test]
+fn tree_row_has_a_dim_handle_and_indents_by_depth() {
+    let mut xs = Vec::new();
+    for depth in 0..3 {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, VOID, &mut m);
+        let rects = tree_at(&mut c, "api", depth, TreeDrop::None);
+        assert_eq!(rects.handle.x, 10.0);
+        assert_eq!(rects.handle.w, size::TREE_HANDLE_W);
+        let dots: Vec<_> = c.frame.rects.iter().filter(|p| p.color == DIM).collect();
+        assert_eq!(dots.len(), 6);
+        for d in dots {
+            let (r, h) = (d.rect, rects.handle);
+            assert!(r.x >= h.x && r.x + r.w <= h.x + h.w);
+            assert!(r.y >= h.y && r.y + r.h <= h.y + h.h);
+        }
+        xs.push(c.frame.icons[0].rect.x);
+    }
+    assert_eq!(xs[1] - xs[0], size::TREE_INDENT);
+    assert_eq!(xs[2] - xs[1], size::TREE_INDENT);
+}
+
+#[test]
+fn tree_row_shows_the_arrow_only_below_the_root() {
+    for depth in 0..3 {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, VOID, &mut m);
+        tree_at(&mut c, "api", depth, TreeDrop::None);
+        let label = c
+            .frame
+            .texts
+            .iter()
+            .find(|t| t.text.contains("api"))
+            .unwrap();
+        assert_eq!(label.text.starts_with("↳ "), depth > 0, "depth {depth}");
+    }
+}
+
+#[test]
+fn tree_row_without_a_dot_has_no_mark_and_a_selected_one_has_the_edge() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = rect(0.0, 0.0, 200.0, ROW_H);
+    tree_row(&mut c, r, "docs", 0, None, true, true, TreeDrop::None);
+    assert!(c.frame.icons.is_empty());
+    assert!(
+        c.frame
+            .rects
+            .iter()
+            .any(|p| p.color == CYAN && p.rect.w == size::ROW_EDGE)
+    );
+    assert_eq!(c.frame.overlay.len(), 1);
+}
+
+#[test]
+fn tree_drop_into_uses_the_drop_preview_style() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    tree_at(&mut c, "api", 1, TreeDrop::Into);
+    assert!(c.frame.rects.iter().any(|p| p.color == theme::DROP_FILL));
+    assert_eq!(c.frame.overlay[0].border.map(|b| b.color), Some(CYAN));
+}
+
+#[test]
+fn tree_drop_lines_sit_on_the_edges_from_the_row_indent() {
+    for (drop, bottom) in [(TreeDrop::Before, false), (TreeDrop::After, true)] {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, VOID, &mut m);
+        let rects = tree_at(&mut c, "api", 2, drop);
+        let line = c.frame.rects.iter().find(|p| p.color == CYAN).unwrap().rect;
+        assert_eq!(line.h, size::FOCUS_RING);
+        let top = if bottom {
+            rects.row.y + rects.row.h - size::FOCUS_RING
+        } else {
+            rects.row.y
+        };
+        assert_eq!(line.y, top);
+        let indent = rects.handle.x + rects.handle.w + 2.0 * size::TREE_INDENT;
+        assert_eq!(line.x, indent);
+        assert_eq!(line.x + line.w, rects.row.x + rects.row.w);
+    }
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    tree_at(&mut c, "api", 2, TreeDrop::None);
+    assert!(c.frame.rects.iter().all(|p| p.color != CYAN));
+}
+
+#[test]
+fn chip_button_colours_follow_the_kind() {
+    let cases = [
+        (ChipKind::Accent, CYAN, VOID),
+        (ChipKind::Warning, theme::WAITING_FILL, WAITING),
+        (ChipKind::Progress, NEBULA, CYAN),
+        (ChipKind::Done, theme::DONE_FILL, DONE),
+        (ChipKind::Failed, theme::FAILED_FILL, FAILED),
+    ];
+    for (kind, fill, ink) in cases {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, VOID, &mut m);
+        let r = chip_button(&mut c, 400.0, 15.0, "v0.2.2 ready", kind);
+        assert_eq!(c.frame.rects[0].color, fill, "{kind:?}");
+        assert_eq!(c.frame.texts[0].color, ink, "{kind:?}");
+        assert_eq!(c.frame.rects[0].radius, size::CHIP_H / 2.0);
+        assert_eq!((r.x + r.w, r.h), (400.0, size::CHIP_H));
+        assert_eq!(r.w, chip_button_width(&mut c, "v0.2.2 ready"));
+    }
+}
+
+#[test]
+fn popover_sits_above_the_anchor_right_aligned_on_the_popup_layer() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let anchor = rect(600.0, 570.0, 90.0, size::CHIP_H);
+    let bounds = area(800.0, 600.0);
+    let content = popover(&mut c, anchor, 320.0, 150.0, bounds);
+    assert!(c.frame.rects.is_empty());
+    let card = &c.frame.popup.rects[0];
+    assert_eq!(card.color, OBSIDIAN);
+    assert_eq!(card.border.map(|b| b.color), Some(NEBULA_2));
+    assert_eq!(card.rect.x + card.rect.w, anchor.x + anchor.w);
+    assert!(card.rect.y + card.rect.h <= anchor.y);
+    assert_eq!(content.x, card.rect.x + space::XL);
+    assert_eq!(content.w, card.rect.w - 2.0 * space::XL);
+}
+
+#[test]
+fn popover_is_clamped_inside_its_bounds() {
+    let bounds = rect(100.0, 50.0, 400.0, 300.0);
+    for anchor in [
+        rect(110.0, 60.0, 40.0, 18.0),
+        rect(480.0, 340.0, 40.0, 18.0),
+        rect(0.0, 0.0, 10.0, 10.0),
+    ] {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, VOID, &mut m);
+        popover_bordered(&mut c, anchor, 320.0, 150.0, bounds, WAITING);
+        let r = c.frame.popup.rects[0].rect;
+        assert!(r.x >= bounds.x && r.x + r.w <= bounds.x + bounds.w, "{r:?}");
+        assert!(r.y >= bounds.y && r.y + r.h <= bounds.y + bounds.h, "{r:?}");
+        assert_eq!(
+            c.frame.popup.rects[0].border.map(|b| b.color),
+            Some(WAITING)
+        );
+    }
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    popover(&mut c, rect(0.0, 0.0, 10.0, 10.0), 900.0, 900.0, bounds);
+    let r = c.frame.popup.rects[0].rect;
+    assert!(r.w <= bounds.w && r.h <= bounds.h);
+}
+
+#[test]
+fn popover_leaves_later_drawing_on_the_main_layer() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    popover(
+        &mut c,
+        rect(50.0, 100.0, 40.0, 18.0),
+        100.0,
+        60.0,
+        area(300.0, 300.0),
+    );
+    c.fill(area(5.0, 5.0), CYAN, 0.0);
+    assert_eq!(c.frame.rects.len(), 1);
+}
+
+#[test]
+fn switch_colours_and_knob_follow_the_state() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let on = switch(&mut c, 10.0, 50.0, true, false);
+    let off = switch(&mut c, 100.0, 50.0, false, false);
+    assert_eq!((on.w, on.h), (size::SWITCH_W, size::SWITCH_H));
+    assert_eq!(c.frame.rects[0].color, CYAN);
+    assert_eq!(c.frame.rects[1].color, VOID);
+    assert_eq!(c.frame.rects[2].color, NEBULA_2);
+    assert_eq!(c.frame.rects[3].color, STAR);
+    assert!(c.frame.rects[1].rect.x > on.x + on.w / 2.0);
+    assert!(c.frame.rects[3].rect.x < off.x + off.w / 2.0);
+    assert!(c.frame.overlay.is_empty());
+}
+
+#[test]
+fn focused_switch_has_a_cyan_ring_around_the_track() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = switch(&mut c, 10.0, 50.0, true, true);
+    let ring = &c.frame.overlay[0];
+    assert_eq!(ring.border.map(|b| b.color), Some(CYAN));
+    assert!(ring.rect.x < r.x && ring.rect.x + ring.rect.w > r.x + r.w);
+}
+
+fn kinds(line: &TomlLine) -> Vec<(&str, TomlTok)> {
+    line.iter().map(|(t, k)| (t.as_str(), *k)).collect()
+}
+
+fn has(line: &TomlLine, text: &str, tok: TomlTok) -> bool {
+    line.iter().any(|(t, k)| t == text && *k == tok)
+}
+
+#[test]
+fn highlight_keeps_every_character() {
+    let src = "[a.b]\nk = \"v\" # c\nn = { x = 'y', z = [1, 2] }\n  \"q\" = 1.5\n";
+    for (line, hl) in src.lines().zip(highlight_toml(src)) {
+        let joined: String = hl.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(joined, line);
+    }
+}
+
+#[test]
+fn highlight_comments_tables_keys_and_strings() {
+    let hl = highlight_toml("# top\n[workspace]\n[[session]]\nname = \"api\"\nlit = 'raw' # tail");
+    assert_eq!(kinds(&hl[0]), [("# top", TomlTok::Comment)]);
+    assert_eq!(kinds(&hl[1]), [("[workspace]", TomlTok::Table)]);
+    assert_eq!(kinds(&hl[2]), [("[[session]]", TomlTok::Table)]);
+    assert!(has(&hl[3], "name", TomlTok::Key));
+    assert!(has(&hl[3], "=", TomlTok::Punct));
+    assert!(has(&hl[3], "\"api\"", TomlTok::Str));
+    assert!(has(&hl[4], "'raw'", TomlTok::Str));
+    assert!(has(&hl[4], "# tail", TomlTok::Comment));
+}
+
+#[test]
+fn highlight_does_not_start_a_comment_inside_a_string() {
+    let hl = highlight_toml("url = \"http://x/#frag\" # real");
+    assert!(has(&hl[0], "\"http://x/#frag\"", TomlTok::Str));
+    assert!(has(&hl[0], "# real", TomlTok::Comment));
+    let hl = highlight_toml("s = \"a \\\" # b\"");
+    assert!(has(&hl[0], "\"a \\\" # b\"", TomlTok::Str));
+}
+
+#[test]
+fn highlight_numbers_and_booleans_are_other() {
+    let hl = highlight_toml("a = 8080\nb = true\nc = 1.5\nd = 10:30:00");
+    for (i, v) in ["8080", "true", "1.5", "10:30:00"].into_iter().enumerate() {
+        assert!(has(&hl[i], v, TomlTok::Other), "{v}");
+    }
+}
+
+#[test]
+fn highlight_inline_tables_and_arrays() {
+    let hl = highlight_toml("env = { A = \"1\", B = 2, \"C\" = 'x' }\nl = [\"a\", 3]");
+    assert!(has(&hl[0], "A", TomlTok::Key));
+    assert!(has(&hl[0], "\"1\"", TomlTok::Str));
+    assert!(has(&hl[0], "B", TomlTok::Key));
+    assert!(has(&hl[0], "2", TomlTok::Other));
+    assert!(has(&hl[0], "\"C\"", TomlTok::Key));
+    assert!(has(&hl[0], "'x'", TomlTok::Str));
+    assert!(has(&hl[1], "\"a\"", TomlTok::Str));
+    assert!(has(&hl[1], "3", TomlTok::Other));
+    assert!(!has(&hl[1], "3", TomlTok::Key));
+}
+
+#[test]
+fn highlight_multiline_strings_run_until_closed() {
+    let hl = highlight_toml(
+        "a = \"\"\"\n[not.a.table] # x\nend\"\"\" # c\nb = 1\nc = '''one'''\nd = '''\nx\n'''",
+    );
+    assert!(has(&hl[0], "\"\"\"", TomlTok::Str));
+    assert_eq!(kinds(&hl[1]), [("[not.a.table] # x", TomlTok::Str)]);
+    assert!(has(&hl[2], "end\"\"\"", TomlTok::Str));
+    assert!(has(&hl[2], "# c", TomlTok::Comment));
+    assert!(has(&hl[3], "b", TomlTok::Key));
+    assert!(has(&hl[4], "'''one'''", TomlTok::Str));
+    assert_eq!(kinds(&hl[6]), [("x", TomlTok::Str)]);
+    assert!(has(&hl[7], "'''", TomlTok::Str));
+}
+
+#[test]
+fn highlight_dotted_keys_and_a_header_with_a_comment() {
+    let hl = highlight_toml("a.b = 1\n[x.y] # why");
+    assert!(has(&hl[0], "a", TomlTok::Key));
+    assert!(has(&hl[0], ".", TomlTok::Punct));
+    assert!(has(&hl[0], "b", TomlTok::Key));
+    assert!(has(&hl[1], "[x.y]", TomlTok::Table));
+    assert!(has(&hl[1], "# why", TomlTok::Comment));
+}
+
+fn sample_lines(n: usize) -> Vec<TomlLine> {
+    highlight_toml(
+        &(1..=n)
+            .map(|i| format!("k{i} = \"v\"\n"))
+            .collect::<String>(),
+    )
+}
+
+#[test]
+fn toml_view_numbers_lines_from_the_scroll_offset() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = rect(0.0, 0.0, 300.0, 4.0 * size::FORM_LINE_H + 2.0 * space::S);
+    toml_view(&mut c, r, &sample_lines(20), 5, None, None);
+    let numbers: Vec<_> = c
+        .frame
+        .texts
+        .iter()
+        .filter(|t| t.color == DIM && t.text.chars().all(|ch| ch.is_ascii_digit()))
+        .map(|t| t.text.clone())
+        .collect();
+    assert_eq!(numbers, ["6", "7", "8", "9"]);
+    assert!(
+        c.frame
+            .texts
+            .iter()
+            .all(|t| t.text != "k1" && t.text != "k20")
+    );
+}
+
+#[test]
+fn toml_view_colours_runs_by_token() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let lines = highlight_toml("# c\n[t]\nk = \"s\"");
+    toml_view(&mut c, rect(0.0, 0.0, 300.0, 100.0), &lines, 0, None, None);
+    assert_eq!(text_of(&c, "# c").color, DIM);
+    assert_eq!(text_of(&c, "[t]").color, STAR);
+    assert_eq!(text_of(&c, "k").color, SILVER);
+    assert_eq!(text_of(&c, "\"s\"").color, theme::PROJECT_LIME);
+}
+
+#[test]
+fn toml_view_marks_a_block_with_a_cyan_edge_and_an_error_in_failed() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = rect(0.0, 0.0, 300.0, 200.0);
+    toml_view(&mut c, r, &sample_lines(8), 0, Some((1, 3)), Some(6));
+    let edges: Vec<_> = c.frame.rects.iter().filter(|p| p.color == CYAN).collect();
+    assert_eq!(edges.len(), 3);
+    assert!(edges.iter().all(|p| p.rect.w == size::ACCENT_BAR));
+    let bands = c
+        .frame
+        .rects
+        .iter()
+        .filter(|p| p.color == NEBULA && p.border.is_none())
+        .count();
+    assert_eq!(bands, 3);
+    let failed: Vec<_> = c.frame.rects.iter().filter(|p| p.color == FAILED).collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].rect.y, size::FORM_LINE_H * 6.0 + space::S);
+    assert!(c.frame.rects.iter().any(|p| p.color == theme::FAILED_FILL));
+}
+
+#[test]
+fn toml_view_clips_long_lines_at_the_right_edge() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let r = rect(0.0, 0.0, 150.0, 40.0);
+    let lines = highlight_toml(&format!("key = \"{}\"", "x".repeat(200)));
+    toml_view(&mut c, r, &lines, 0, None, None);
+    for t in c
+        .frame
+        .texts
+        .iter()
+        .filter(|t| t.color != DIM || t.text.len() > 4)
+    {
+        let end = t.x + t.max_width.unwrap_or(0.0);
+        assert!(end <= r.x + r.w, "{} ends at {end}", t.text);
+    }
+    assert!(c.frame.texts.iter().any(|t| t.text.starts_with("key")));
+}
+
+#[test]
+fn select_in_error_has_a_failed_border_that_wins_over_focus() {
+    let r = rect(0.0, 0.0, 200.0, size::FIELD_H);
+    for focused in [false, true] {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, VOID, &mut m);
+        select(&mut c, r, "ghost", focused, true);
+        assert_eq!(border_of(&c, 0), Some(FAILED));
+    }
 }

@@ -595,7 +595,7 @@ mod tests {
             drop_preview: None,
             tab_insert: None,
             picker: None,
-            editor: None,
+            settings: None,
         }
     }
 

@@ -104,7 +104,12 @@ fn typed(e: &mut Editor, text: &str) {
     }
 }
 
+/// Tabs to `field`. A session field needs a session row: the one last selected is selected
+/// again when the workspace row is.
 fn focus(e: &mut Editor, field: EditorField) {
+    if e.header && !e.order().contains(&field) {
+        e.click(&EditorHit::Session(e.selected));
+    }
     for _ in 0..80 {
         if e.focus == field {
             return;
@@ -157,16 +162,18 @@ fn running(names: &[&str]) -> Vec<String> {
 // ----- focus --------------------------------------------------------------------------------
 
 #[test]
-fn the_focus_order_is_the_reading_order() {
+fn the_focus_order_is_the_reading_order_of_what_is_visible() {
     use EditorField::*;
     let (_d, mut e) = editor();
+    assert!(e.view(&[]).header, "a workspace opens on its own row");
+    assert_eq!(
+        e.order(),
+        [SessionList, AddSession, Name, Colour, Root, DefaultShell]
+    );
+    select_session(&mut e, 0);
     assert_eq!(
         e.order(),
         [
-            Name,
-            Colour,
-            Root,
-            DefaultShell,
             SessionList,
             AddSession,
             RemoveSession,
@@ -196,6 +203,87 @@ fn the_focus_order_is_the_reading_order() {
             AddVariable
         ]
     );
+    e.click(&EditorHit::Header);
+    assert_eq!(e.order().len(), 6, "the session fields are not visible");
+}
+
+#[test]
+fn tab_cycles_only_the_visible_fields_and_wraps() {
+    use EditorField::*;
+    let (_d, mut e) = editor();
+    let mut seen = vec![e.focus];
+    for _ in 0..5 {
+        press(&mut e, Key::Tab);
+        seen.push(e.focus);
+    }
+    assert_eq!(
+        seen,
+        [Name, Colour, Root, DefaultShell, SessionList, AddSession]
+    );
+    press(&mut e, Key::Tab);
+    assert_eq!(e.focus, Name, "wraps past the last visible field");
+    e.key(&Key::Tab, SHIFT);
+    assert_eq!(e.focus, AddSession);
+}
+
+#[test]
+fn the_tree_keys_walk_the_workspace_row_then_its_sessions() {
+    let (_d, mut e) = editor();
+    focus(&mut e, EditorField::SessionList);
+    assert!(e.view(&[]).header);
+    press(&mut e, Key::Down);
+    let v = e.view(&[]);
+    assert!(!v.header && v.selected == Some(0));
+    press(&mut e, Key::End);
+    assert_eq!(e.view(&[]).selected, Some(2));
+    press(&mut e, Key::Up);
+    press(&mut e, Key::Up);
+    press(&mut e, Key::Up);
+    let v = e.view(&[]);
+    assert!(v.header && v.selected.is_none() && v.detail.is_none());
+}
+
+#[test]
+fn the_form_shows_the_project_for_the_header_and_the_session_otherwise() {
+    let (_d, mut e) = editor();
+    assert!(e.view(&[]).detail.is_none());
+    assert_eq!(e.selected_session(), None);
+    select_session(&mut e, 1);
+    assert!(e.view(&[]).detail.is_some());
+    assert_eq!(e.selected_session(), Some("tests"));
+}
+
+#[test]
+fn the_toml_follows_the_draft_and_keeps_the_last_good_text() {
+    let (_d, mut e) = editor();
+    let (text, line) = e.toml();
+    assert!(text.contains("name = \"shop-api\""));
+    assert_eq!(line, None);
+    focus(&mut e, EditorField::Name);
+    typed(&mut e, "x");
+    assert!(e.toml().0.contains("name = \"shop-apix\""));
+    for _ in 0..9 {
+        press(&mut e, Key::Backspace);
+    }
+    assert_eq!(e.draft.name, "");
+    assert!(
+        matches!(e.check, Check::Failed(_)),
+        "an empty name is refused"
+    );
+    assert!(
+        e.toml().0.contains("name = \"s\""),
+        "the last text that rendered stays: {}",
+        e.toml().0
+    );
+}
+
+#[test]
+fn an_error_names_its_line_only_when_the_message_does() {
+    assert_eq!(error_line("TOML parse error at line 3, column 5"), Some(2));
+    assert_eq!(error_line("line 1"), Some(0));
+    assert_eq!(error_line("duplicate session name `a`"), None);
+    assert_eq!(error_line("line x"), None);
+    assert_eq!(error_line("line 0"), None);
 }
 
 #[test]
@@ -208,12 +296,16 @@ fn tab_and_shift_tab_walk_the_fields_and_wrap() {
     e.key(&Key::Tab, SHIFT);
     assert_eq!(e.focus, Name);
     e.key(&Key::Tab, SHIFT);
+    assert_eq!(e.focus, AddSession);
+    e.key(&Key::Tab, SHIFT);
+    assert_eq!(e.focus, SessionList);
+    e.key(&Key::Tab, SHIFT);
     assert_eq!(
-        e.focus, AddVariable,
-        "backwards from the first wraps to the last"
+        e.focus, DefaultShell,
+        "backwards from the first wraps to the last visible"
     );
     press(&mut e, Key::Tab);
-    assert_eq!(e.focus, Name);
+    assert_eq!(e.focus, SessionList);
 }
 
 #[test]
@@ -495,13 +587,15 @@ fn the_list_chooses_with_the_arrows_and_the_mouse() {
     let (_d, mut e) = editor();
     focus(&mut e, EditorField::SessionList);
     press(&mut e, Key::Down);
+    assert_eq!(e.selected, 0, "the first Down leaves the workspace row");
+    press(&mut e, Key::Down);
     assert_eq!(e.selected, 1);
     press(&mut e, Key::End);
     assert_eq!(e.selected, 2);
     press(&mut e, Key::Down);
     assert_eq!(e.selected, 2, "no wrap");
     press(&mut e, Key::Home);
-    assert_eq!(e.selected, 0);
+    assert!(e.view(&[]).header, "Home goes to the workspace row");
     e.click(&EditorHit::Session(1));
     assert_eq!((e.selected, e.focus), (1, EditorField::SessionList));
     assert_eq!(e.view(&[]).detail.unwrap().name, "tests");
@@ -616,48 +710,22 @@ fn a_variable_set_twice_is_an_error() {
     assert!(e.view(&[]).sessions[1].error);
 }
 
-// ----- dirty check and closing --------------------------------------------------------------
+// ----- dirty check --------------------------------------------------------------------------
 
 #[test]
-fn a_clean_sheet_closes_at_once() {
+fn a_form_is_clean_until_something_changes() {
     let (_d, mut e) = editor();
     assert!(!e.is_dirty());
-    assert!(matches!(e.key(&Key::Escape, NONE), Effect::Close));
-    assert!(matches!(e.click(&EditorHit::Close), Effect::Close));
-}
-
-#[test]
-fn closing_a_dirty_sheet_asks_and_enter_discards() {
-    let (_d, mut e) = editor();
     typed(&mut e, "x");
     assert!(e.is_dirty());
-    assert!(matches!(e.key(&Key::Escape, NONE), Effect::None));
-    assert!(e.view(&[]).confirm_discard);
-    typed(&mut e, "y");
-    press(&mut e, Key::Tab);
-    assert_eq!(
-        e.draft.name, "shop-apix",
-        "keys do nothing under the question"
-    );
-    assert!(matches!(e.key(&Key::Escape, NONE), Effect::None));
-    assert!(!e.view(&[]).confirm_discard, "Esc keeps editing");
-    assert!(matches!(e.key(&Key::Escape, NONE), Effect::None));
-    assert!(matches!(e.key(&Key::Enter, NONE), Effect::Close));
 }
 
 #[test]
-fn the_buttons_of_the_question_discard_or_keep_editing() {
+fn escape_does_nothing_in_the_form() {
     let (_d, mut e) = editor();
     typed(&mut e, "x");
-    e.click(&EditorHit::Close);
-    assert!(matches!(
-        e.click(&EditorHit::Field(EditorField::Name)),
-        Effect::None
-    ));
-    assert!(matches!(e.click(&EditorHit::KeepEditing), Effect::None));
-    assert!(!e.view(&[]).confirm_discard);
-    e.click(&EditorHit::Close);
-    assert!(matches!(e.click(&EditorHit::Discard), Effect::Close));
+    assert!(matches!(e.key(&Key::Escape, NONE), Effect::None));
+    assert_eq!(e.draft.name, "shop-apix");
 }
 
 #[test]
@@ -787,7 +855,6 @@ fn a_sheet_that_is_saving_takes_no_input_and_ignores_a_second_save() {
     typed(&mut e, "y");
     press(&mut e, Key::Escape);
     assert_eq!(e.draft.name, "shop-apix");
-    assert!(!e.view(&[]).confirm_discard);
 }
 
 #[test]
@@ -953,11 +1020,10 @@ fn a_new_workspace_is_not_saved_until_it_is_and_closes_without_asking() {
     let (doc, draft) = Document::create(&other.0, "", None);
     let mut e = Editor::loading(other.0.clone());
     e.opened(doc, draft, false);
-    assert!(matches!(e.key(&Key::Escape, NONE), Effect::Close));
 }
 
 #[test]
-fn a_sheet_that_is_loading_only_closes() {
+fn a_form_that_is_loading_takes_no_input() {
     let mut e = Editor::loading(PathBuf::from("/w/menel.toml"));
     assert_eq!(e.view(&[]).loading.as_deref(), Some("Loading…"));
     assert!(matches!(e.key(&Key::Char("a".into()), NONE), Effect::None));
@@ -965,7 +1031,7 @@ fn a_sheet_that_is_loading_only_closes() {
     assert!(matches!(e.click(&EditorHit::Save), Effect::None));
     e.insert_text("x");
     assert_eq!(e.draft.name, "");
-    assert!(matches!(e.key(&Key::Escape, NONE), Effect::Close));
+    assert!(matches!(e.key(&Key::Escape, NONE), Effect::None));
 }
 
 // ----- running sessions ---------------------------------------------------------------------
@@ -986,13 +1052,19 @@ fn running_sessions_are_marked_in_the_list() {
 }
 
 #[test]
-fn the_note_counts_the_running_sessions_whose_declaration_changed() {
+fn the_note_counts_the_running_sessions_whose_saved_declaration_changed() {
     let (_d, mut e) = editor();
     assert_eq!(note(&e, &["agent", "tests"]), "");
 
     select_session(&mut e, 1);
     focus(&mut e, EditorField::SessionFolder);
     typed(&mut e, "x");
+    assert_eq!(
+        note(&e, &["agent", "tests"]),
+        "",
+        "an unsaved edit has not reached the file yet"
+    );
+    save_now(&mut e);
     assert_eq!(
         note(&e, &["agent", "tests"]),
         "1 running session keeps its old settings until restarted."
@@ -1005,6 +1077,7 @@ fn the_note_counts_the_running_sessions_whose_declaration_changed() {
 
     focus(&mut e, EditorField::SessionName);
     typed(&mut e, "2");
+    save_now(&mut e);
     assert_eq!(
         note(&e, &["agent", "tests"]),
         "1 running session keeps its old settings until restarted.",
@@ -1017,18 +1090,67 @@ fn project_changes_reach_every_running_session_and_a_default_shell_only_those_th
     let (_d, mut e) = editor();
     focus(&mut e, EditorField::DefaultShell);
     press(&mut e, Key::Right);
+    save_now(&mut e);
     assert_eq!(
         note(&e, &["agent", "tests", "pwsh"]),
         "2 running sessions keep their old settings until restarted.",
         "pwsh has a shell of its own"
     );
     press(&mut e, Key::Left);
+    save_now(&mut e);
     assert_eq!(note(&e, &["agent"]), "");
     e.click(&EditorHit::Colour(Some(ProjectColor::Orchid)));
+    save_now(&mut e);
     assert_eq!(
         note(&e, &["agent", "pwsh"]),
         "2 running sessions keep their old settings until restarted."
     );
+}
+
+#[test]
+fn the_restart_buttons_follow_the_selected_and_the_changed_sessions() {
+    let (_d, mut e) = editor();
+    select_session(&mut e, 1);
+    focus(&mut e, EditorField::SessionFolder);
+    typed(&mut e, "x");
+    save_now(&mut e);
+    let v = e.view(&running(&["agent", "tests"]));
+    assert!(
+        v.restart_selected,
+        "the selected session is running and stale"
+    );
+    assert_eq!(v.restart_changed, 1);
+    let v = e.view(&running(&["agent"]));
+    assert!(!v.restart_selected && v.restart_changed == 0);
+    select_session(&mut e, 0);
+    assert!(!e.view(&running(&["agent", "tests"])).restart_selected);
+    assert_eq!(
+        e.stale_names(&running(&["agent", "tests"])),
+        ["tests".to_owned()]
+    );
+    assert!(matches!(
+        e.click(&EditorHit::RestartSelected),
+        Effect::Restart(RestartScope::Selected)
+    ));
+    assert!(matches!(
+        e.click(&EditorHit::RestartChanged),
+        Effect::Restart(RestartScope::Changed)
+    ));
+}
+
+#[test]
+fn a_restarted_session_runs_the_saved_declaration_until_it_changes_again() {
+    let (_d, mut e) = editor();
+    select_session(&mut e, 1);
+    focus(&mut e, EditorField::SessionFolder);
+    typed(&mut e, "x");
+    save_now(&mut e);
+    assert_eq!(e.stale_running(&running(&["tests"])), 1);
+    e.mark_started(&["tests".to_owned()]);
+    assert_eq!(e.stale_running(&running(&["tests"])), 0);
+    typed(&mut e, "y");
+    save_now(&mut e);
+    assert_eq!(e.stale_running(&running(&["tests"])), 1, "changed again");
 }
 
 #[test]
@@ -1137,10 +1259,10 @@ fn a_child_shows_inherit_placeholders_until_it_sets_its_own() {
 }
 
 #[test]
-fn the_list_indents_children_by_depth() {
+fn the_tree_gives_children_their_depth() {
     let (_d, e) = editor_for(TREE);
-    let labels: Vec<String> = e.view(&[]).sessions.into_iter().map(|s| s.label).collect();
-    assert_eq!(labels, ["root", "↳ kid", "  ↳ grandkid", "other"]);
+    let depths: Vec<u8> = e.view(&[]).sessions.into_iter().map(|s| s.depth).collect();
+    assert_eq!(depths, [0, 1, 2, 0]);
     assert_eq!(
         names(&e),
         ["root", "kid", "grandkid", "other"],
@@ -1327,4 +1449,169 @@ fn saving_reports_the_adoption_once_and_forgets_the_sources() {
         panic!("expected a write");
     };
     assert!(adopt.items.is_empty(), "the second save adopts nothing");
+}
+
+// ----- editing the tree ---------------------------------------------------------------------
+
+const ALT: Mods = Mods {
+    ctrl: false,
+    alt: true,
+    shift: false,
+};
+
+fn shape(e: &Editor) -> Vec<(String, Option<String>)> {
+    e.draft
+        .sessions
+        .iter()
+        .map(|s| (s.name.clone(), s.parent.clone()))
+        .collect()
+}
+
+fn row(name: &str, parent: Option<&str>) -> (String, Option<String>) {
+    (name.to_owned(), parent.map(str::to_owned))
+}
+
+#[test]
+fn a_drop_into_a_session_makes_it_the_parent_and_goes_after_its_subtree() {
+    let (_d, mut e) = editor_for(TREE);
+    assert!(e.move_to(3, 0, Place::Into));
+    assert_eq!(
+        shape(&e),
+        [
+            row("root", None),
+            row("kid", Some("root")),
+            row("grandkid", Some("kid")),
+            row("other", Some("root")),
+        ]
+    );
+    assert_eq!(
+        e.selected_session(),
+        Some("other"),
+        "the moved row is selected"
+    );
+
+    let (_d, mut e) = editor_for(TREE);
+    assert!(e.move_to(3, 1, Place::Into));
+    assert_eq!(parent_of(&e, 3), Some("kid"));
+    assert_eq!(e.depth(3), 2);
+}
+
+#[test]
+fn a_drop_before_or_after_goes_next_to_the_row_at_its_level() {
+    let (_d, mut e) = editor_for(TREE);
+    assert!(e.move_to(3, 1, Place::Before));
+    assert_eq!(
+        shape(&e),
+        [
+            row("root", None),
+            row("other", Some("root")),
+            row("kid", Some("root")),
+            row("grandkid", Some("kid")),
+        ]
+    );
+
+    let (_d, mut e) = editor_for(TREE);
+    assert!(e.move_to(1, 3, Place::After));
+    assert_eq!(
+        shape(&e),
+        [
+            row("root", None),
+            row("other", None),
+            row("kid", None),
+            row("grandkid", Some("kid")),
+        ],
+        "the subtree travels with the session"
+    );
+    assert!(
+        e.view(&[])
+            .sessions
+            .iter()
+            .map(|s| s.depth)
+            .eq([0, 0, 0, 1])
+    );
+}
+
+#[test]
+fn a_drop_that_would_make_a_cycle_is_refused() {
+    let (_d, mut e) = editor_for(TREE);
+    let before = shape(&e);
+    for (from, onto) in [(0, 0), (0, 1), (0, 2), (1, 2), (1, 1)] {
+        assert!(!e.can_drop(from, onto), "{from} on {onto}");
+        for place in [Place::Into, Place::Before, Place::After] {
+            assert!(!e.move_to(from, onto, place));
+        }
+    }
+    assert!(!e.can_drop(0, 9) && !e.can_drop(9, 0));
+    assert_eq!(shape(&e), before);
+    assert!(e.can_drop(2, 0), "a descendant may go up to an ancestor");
+}
+
+#[test]
+fn moving_keeps_the_sources_the_toml_and_the_parent_select_in_step() {
+    let (_d, mut e) = from_open();
+    assert!(e.move_to(2, 0, Place::Before));
+    assert_eq!(names(&e), ["worker", "tyt", "api"]);
+    assert_eq!(parent_of(&e, 0), None, "worker takes the level of tyt");
+    assert_eq!(sources(&e), [Some(12), Some(10), Some(11)]);
+    assert!(
+        e.toml().0.find("name = \"worker\"") < e.toml().0.find("name = \"tyt\""),
+        "the file follows the new order"
+    );
+    select_session(&mut e, 2);
+    assert_eq!(e.view(&[]).detail.unwrap().parent.label, "tyt");
+    assert_eq!(e.parent_choices(), ["worker", "tyt"]);
+    assert!(e.is_dirty());
+    assert!(e.toml().0.contains("parent = \"tyt\""));
+}
+
+#[test]
+fn nesting_puts_the_session_under_its_previous_sibling() {
+    let (_d, mut e) = editor_for(TREE);
+    select_session(&mut e, 3);
+    assert!(e.nest_selected());
+    assert_eq!(parent_of(&e, 3), Some("root"));
+    assert_eq!(e.selected_session(), Some("other"));
+    assert!(e.nest_selected(), "again: under the sibling above, kid");
+    assert_eq!(parent_of(&e, 3), Some("kid"));
+    assert_eq!(e.depth(3), 2);
+
+    select_session(&mut e, 0);
+    assert!(!e.nest_selected(), "a first root has no previous sibling");
+    e.select_header();
+    assert!(!e.nest_selected(), "the workspace row cannot be nested");
+}
+
+#[test]
+fn outdenting_moves_the_session_up_one_level_below_its_old_parent() {
+    let (_d, mut e) = editor_for(TREE);
+    select_session(&mut e, 2);
+    assert!(e.outdent_selected());
+    assert_eq!(parent_of(&e, 2), Some("root"));
+    assert!(e.outdent_selected());
+    assert_eq!(parent_of(&e, 2), None);
+    assert_eq!(
+        names(&e),
+        ["root", "kid", "grandkid", "other"],
+        "after the subtree of the former parent"
+    );
+    assert!(!e.outdent_selected(), "a root has nowhere to go");
+}
+
+#[test]
+fn alt_arrows_nest_and_outdent_only_while_the_tree_has_the_focus() {
+    let (_d, mut e) = editor_for(TREE);
+    select_session(&mut e, 3);
+    e.set_focus(EditorField::SessionList);
+    assert!(e.tree_focused());
+    e.key(&Key::Right, ALT);
+    assert_eq!(parent_of(&e, 3), Some("root"));
+    e.key(&Key::Left, ALT);
+    assert_eq!(parent_of(&e, 3), None);
+    e.key(&Key::Right, NONE);
+    assert_eq!(parent_of(&e, 3), None, "a plain arrow only walks the rows");
+
+    focus(&mut e, EditorField::SessionName);
+    assert!(!e.tree_focused());
+    e.key(&Key::Right, ALT);
+    assert_eq!(parent_of(&e, 3), None, "a text field keeps its own arrows");
 }

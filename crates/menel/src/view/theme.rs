@@ -42,6 +42,11 @@ pub const PROJECT_TINT_ALPHA: u8 = 56;
 pub const SCRIM: Rgba = VOID.with_alpha(140);
 /// The drop preview's fill: CYAN at about 19 %, so the pane under it still reads.
 pub const DROP_FILL: Rgba = CYAN.with_alpha(48);
+/// Chip fills: the status colour at about 18 % over OBSIDIAN, opaque so a chip reads the same on
+/// any card. A test keeps the status colour at 4.5:1 on each.
+pub const WAITING_FILL: Rgba = Rgba::hex(0x373227);
+pub const DONE_FILL: Rgba = Rgba::hex(0x213430);
+pub const FAILED_FILL: Rgba = Rgba::hex(0x36262D);
 /// A sidebar project block: NEBULA at 35 %, a little lighter than the card under it.
 pub const BLOCK_FILL: Rgba = NEBULA.with_alpha(90);
 
@@ -118,10 +123,30 @@ pub mod size {
     pub const SWATCH: f32 = 18.0;
     /// Height of a line of form text: a label or one line of a hint.
     pub const FORM_LINE_H: f32 = 16.0;
-    /// The session list of the workspace editor.
-    pub const EDITOR_LIST_W: f32 = 200.0;
-    /// A sheet at least this wide lays the project fields out in one row.
-    pub const EDITOR_WIDE_W: f32 = 700.0;
+    /// Indent of each level of a session tree row.
+    pub const TREE_INDENT: f32 = 16.0;
+    /// The drag handle at the left of a tree row.
+    pub const TREE_HANDLE_W: f32 = 18.0;
+    /// A toggle switch: the track and its knob.
+    pub const SWITCH_W: f32 = 32.0;
+    pub const SWITCH_H: f32 = 18.0;
+    pub const SWITCH_KNOB: f32 = 12.0;
+    /// The update popover's card.
+    pub const POPOVER_W: f32 = 320.0;
+    /// The line-number column of the TOML panel.
+    pub const TOML_GUTTER_W: f32 = 34.0;
+    /// The tree column of the Settings tab.
+    pub const SETTINGS_TREE_W: f32 = 260.0;
+    /// The TOML column of the Settings tab at its widest, and the least it gets before it is
+    /// hidden.
+    pub const SETTINGS_TOML_W: f32 = 420.0;
+    pub const SETTINGS_TOML_MIN_W: f32 = 260.0;
+    /// The form is never narrower than this; the TOML column gives way first. It gets
+    /// `SETTINGS_FORM_PREF_W` when there is room.
+    pub const SETTINGS_FORM_MIN_W: f32 = 340.0;
+    pub const SETTINGS_FORM_PREF_W: f32 = 460.0;
+    /// A form this wide lays its fields out in two columns.
+    pub const SETTINGS_PAIR_W: f32 = 520.0;
 }
 
 /// Text roles. Pick one and change only its colour (`Style::color`) when a state needs it.
@@ -250,6 +275,20 @@ mod tests {
     fn contrast(a: Rgba, b: Rgba) -> f32 {
         let (la, lb) = (luminance(a), luminance(b));
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn chip_text_reads_on_its_fill() {
+        for (name, ink, fill) in [
+            ("Accent", VOID, CYAN),
+            ("Progress", CYAN, NEBULA),
+            ("Warning", WAITING, WAITING_FILL),
+            ("Done", DONE, DONE_FILL),
+            ("Failed", FAILED, FAILED_FILL),
+        ] {
+            let ratio = contrast(ink, fill);
+            assert!(ratio >= 4.5, "{name} chip has contrast {ratio:.2}");
+        }
     }
 
     #[test]

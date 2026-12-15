@@ -17,45 +17,26 @@ const KILL_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 /// An action triggered by a shortcut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
-    /// Ctrl+Shift+T: new tab in the focused tab's project and folder.
     NewTabHere,
-    /// Ctrl+Shift+W: kill the focused session (asks for confirmation).
     KillFocused,
-    /// Ctrl+Shift+D: split the focused pane; a picker asks on which side the new tab opens.
     Split,
-    /// Ctrl+Shift+G: next layout preset of the shown project.
     CyclePreset,
-    /// Ctrl+Shift+B: show or hide the right panel.
     ToggleRightPanel,
-    /// Ctrl+Shift+A: open the oldest attention item.
     OpenAttention,
-    /// Ctrl+Shift+C or Ctrl+Insert: copy the visible text of the focused session.
     Copy,
-    /// Ctrl+Shift+V or Shift+Insert: paste.
     Paste,
-    /// Scroll half a screen up (Ctrl+Shift+PageUp, Shift+PageUp).
     ScrollUp,
-    /// Scroll half a screen down (Ctrl+Shift+PageDown, Shift+PageDown).
     ScrollDown,
-    /// Ctrl+Tab: next session.
     NextSession,
-    /// Ctrl+Shift+Tab: previous session.
     PrevSession,
-    /// Ctrl+= or Ctrl++: larger terminal font.
     ZoomIn,
-    /// Ctrl+-: smaller terminal font.
     ZoomOut,
-    /// Ctrl+0: font size from the config.
     ZoomReset,
-    /// Ctrl+Shift+P: open or close the command palette.
     Palette,
-    /// Ctrl+Shift+F: open or close the scrollback search of the focused session.
     Find,
-    /// Ctrl+Shift+R: rename the focused session.
     Rename,
-    /// Alt+arrow: focus the neighbouring pane on that side.
+    OpenSettings,
     FocusPane(Side),
-    /// Alt+Shift+arrow: move the focused pane's divider on that side by one step.
     ResizePane(Side),
 }
 
@@ -89,6 +70,7 @@ pub fn shortcut(key: &Key, mods: Mods) -> Option<Shortcut> {
         (Key::Char(s), true, _) if s == "=" || s == "+" => Some(Shortcut::ZoomIn),
         (Key::Char(s), true, false) if s == "-" => Some(Shortcut::ZoomOut),
         (Key::Char(s), true, false) if s == "0" => Some(Shortcut::ZoomReset),
+        (Key::Char(s), true, false) if s == "," => Some(Shortcut::OpenSettings),
         (Key::Char(s), true, true) => match s.to_ascii_lowercase().as_str() {
             "t" => Some(Shortcut::NewTabHere),
             "w" => Some(Shortcut::KillFocused),
@@ -155,6 +137,17 @@ mod tests {
         assert_eq!(shortcut(&ch("V"), CS), Some(Shortcut::Paste));
         assert_eq!(shortcut(&ch("P"), CS), Some(Shortcut::Palette));
         assert_eq!(shortcut(&ch("X"), CS), None);
+    }
+
+    #[test]
+    fn ctrl_comma_opens_settings_and_nothing_else_does() {
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        assert_eq!(shortcut(&ch(","), ctrl), Some(Shortcut::OpenSettings));
+        assert_eq!(shortcut(&ch(","), Mods::default()), None);
+        assert_eq!(shortcut(&ch(","), CS), None);
     }
 
     #[test]

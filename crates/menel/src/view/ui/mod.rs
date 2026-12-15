@@ -10,8 +10,9 @@ use menel_render::{Icon, Rect, Rgba};
 
 use super::canvas::{Canvas, Style, rect};
 use super::theme::{
-    CYAN, DIM, DROP_FILL, FAILED, NEBULA, NEBULA_2, OBSIDIAN, SCRIM, SILVER, STAR, VOID, WAITING,
-    WORKING, project_color, project_tint, radius, size, space, status_color, status_icon, text,
+    CYAN, DIM, DONE, DONE_FILL, DROP_FILL, FAILED, FAILED_FILL, NEBULA, NEBULA_2, OBSIDIAN, SCRIM,
+    SILVER, STAR, VOID, WAITING, WAITING_FILL, WORKING, project_color, project_tint, radius, size,
+    space, status_color, status_icon, text,
 };
 use super::vm::{Dot, GitChip};
 use crate::layout::Side;
@@ -19,6 +20,11 @@ use crate::layout::Side;
 mod catalogue;
 #[cfg(test)]
 mod tests;
+mod toml;
+
+#[cfg(test)]
+pub(crate) use toml::TomlTok;
+pub(crate) use toml::{TomlLine, highlight_toml, toml_view};
 
 const BADGE_TEXT: f32 = 10.0;
 const MONOGRAM_TEXT: f32 = 9.0;
@@ -673,10 +679,11 @@ fn form_lines(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, body: &str, st: Style)
     rect(x, y, w, lines.len() as f32 * line)
 }
 
-/// A drop-down in `r`: a field box with the value in `text::BODY` and a `▾` in SILVER at the
-/// right. It only draws the closed state; the options are the caller's. Returns `r`.
-pub(crate) fn select(c: &mut Canvas<'_>, r: Rect, value: &str, focused: bool) -> Rect {
-    field_box(c, r, focused, false);
+/// A drop-down in `r`: a field box (FAILED border when `error`, as [`text_field`]) with the value
+/// in `text::BODY` and a `▾` in SILVER at the right. It only draws the closed state; the options
+/// are the caller's. Returns `r`.
+pub(crate) fn select(c: &mut Canvas<'_>, r: Rect, value: &str, focused: bool, error: bool) -> Rect {
+    field_box(c, r, focused, error);
     let pad = c.px(space::M);
     let cy = r.y + r.h / 2.0;
     let arrow = text::META.color(SILVER);
@@ -797,39 +804,6 @@ pub(crate) fn text_button(
     r
 }
 
-/// A row of a list of sessions in `r`: [`list_row`], then the status mark of a running (Shell) or
-/// stopped (Ended) session, the `name` in `text::BODY` (FAILED when `error`) and `running` or
-/// `not running` in META at the right. A `focused` list rings its selected row in CYAN.
-pub(crate) fn session_row(
-    c: &mut Canvas<'_>,
-    r: Rect,
-    name: &str,
-    running: bool,
-    selected: bool,
-    focused: bool,
-    error: bool,
-) {
-    list_row(c, r, selected);
-    if selected && focused {
-        c.ring(r, CYAN, radius::CONTROL, size::BORDER);
-    }
-    let (pad, gap, mark) = (c.px(space::L), c.px(space::S), c.px(size::STATUS_MARK));
-    let cy = r.y + r.h / 2.0;
-    let dot = if running { Dot::Shell } else { Dot::Ended };
-    status_mark(c, r.x + pad + mark / 2.0, cy, dot);
-    let state = if running { "running" } else { "not running" };
-    let left = c.text_right(r.x + r.w - pad, cy, state, text::META);
-    let ink = if error { FAILED } else { STAR };
-    let x = r.x + pad + mark + gap;
-    c.text(
-        x,
-        cy,
-        name,
-        text::BODY.color(ink),
-        Some((left - gap - x).max(0.0)),
-    );
-}
-
 /// The title of a group of fields, from `(x, y)`, `w` wide: `title` in capitals with
 /// `text::SECTION` over a NEBULA line. Returns the band, `size::FORM_LINE_H` plus the line high.
 pub(crate) fn group_title(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, title: &str) -> Rect {
@@ -849,6 +823,7 @@ pub(crate) fn group_title(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, title: &st
 /// A sheet over `area`: a SCRIM over all of it so what is under keeps showing dimmed, and a
 /// [`card`] inset by `space::XXL`. Returns the card's content rectangle, `space::XL` inside it.
 /// Draw it in the popup layer when `area` covers terminals.
+#[allow(dead_code, reason = "kept for modal dialogs (ADR-0017 §6)")]
 pub(crate) fn sheet(c: &mut Canvas<'_>, area: Rect) -> Rect {
     c.fill(area, SCRIM, 0.0);
     let (inset, pad) = (c.px(space::XXL), c.px(space::XL));
@@ -865,6 +840,206 @@ pub(crate) fn sheet(c: &mut Canvas<'_>, area: Rect) -> Rect {
         (frame.w - 2.0 * pad).max(0.0),
         (frame.h - 2.0 * pad).max(0.0),
     )
+}
+
+/// How a dragged row would land on a tree row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TreeDrop {
+    None,
+    /// As a child of the row.
+    Into,
+    /// Between this row and the one above, at this row's level.
+    Before,
+    /// Between this row and the one below, at this row's level.
+    After,
+}
+
+/// Where a [`tree_row`] drew its parts, for hit regions.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TreeRowRects {
+    pub row: Rect,
+    pub handle: Rect,
+}
+
+/// A row of a session tree in `r`: [`list_row`], a six-dot drag handle in DIM at the left, then the
+/// content indented `depth` times `size::TREE_INDENT`: the status mark of `dot` when there is one,
+/// and `label` in `text::BODY`, after `↳` below the root. A `focused` selected row is ringed in
+/// CYAN. `drop` previews a drag: `Into` as [`drop_preview`], `Before` and `After` as a CYAN line
+/// on the top or bottom edge that starts at the row's indent.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per visual state of a tree row"
+)]
+pub(crate) fn tree_row(
+    c: &mut Canvas<'_>,
+    r: Rect,
+    label: &str,
+    depth: u8,
+    dot: Option<Dot>,
+    selected: bool,
+    focused: bool,
+    drop: TreeDrop,
+) -> TreeRowRects {
+    list_row(c, r, selected);
+    if selected && focused {
+        c.ring(r, CYAN, radius::CONTROL, size::BORDER);
+    }
+    let cy = r.y + r.h / 2.0;
+    let handle = rect(r.x, r.y, c.px(size::TREE_HANDLE_W), r.h);
+    grip(c, handle, DIM);
+
+    let (gap, mark) = (c.px(space::S), c.px(size::STATUS_MARK));
+    let indent = handle.x + handle.w + f32::from(depth) * c.px(size::TREE_INDENT);
+    let mut x = indent;
+    if let Some(dot) = dot {
+        status_mark(c, x + mark / 2.0, cy, dot);
+        x += mark + gap;
+    }
+    let shown = tab_label(label, depth);
+    let room = (r.x + r.w - c.px(space::L) - x).max(0.0);
+    c.text(x, cy, &shown, text::BODY, Some(room));
+
+    let line = c.px(size::FOCUS_RING);
+    let edge = |y| rect(indent, y, (r.x + r.w - indent).max(0.0), line);
+    match drop {
+        TreeDrop::None => {}
+        TreeDrop::Into => drop_preview(c, r),
+        TreeDrop::Before => c.fill(edge(r.y), CYAN, 0.0),
+        TreeDrop::After => c.fill(edge(r.y + r.h - line), CYAN, 0.0),
+    }
+    TreeRowRects { row: r, handle }
+}
+
+/// Two columns of three dots, centred in `r`. Drawn as fills: the UI font has no `⋮`.
+fn grip(c: &mut Canvas<'_>, r: Rect, color: Rgba) {
+    let (dot, pitch) = (c.px(size::FOCUS_RING), c.px(space::XS));
+    let (w, h) = (pitch + dot, 2.0 * pitch + dot);
+    let (x0, y0) = (r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0);
+    for col in 0..2 {
+        for row in 0..3 {
+            let at = rect(x0 + col as f32 * pitch, y0 + row as f32 * pitch, dot, dot);
+            c.fill(at, color, 0.0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChipKind {
+    /// CYAN fill: something to act on.
+    Accent,
+    Warning,
+    /// A transfer under way: CYAN on NEBULA.
+    Progress,
+    Done,
+    Failed,
+}
+
+fn chip_colors(kind: ChipKind) -> (Rgba, Rgba) {
+    match kind {
+        ChipKind::Accent => (CYAN, VOID),
+        ChipKind::Warning => (WAITING_FILL, WAITING),
+        ChipKind::Progress => (NEBULA, CYAN),
+        ChipKind::Done => (DONE_FILL, DONE),
+        ChipKind::Failed => (FAILED_FILL, FAILED),
+    }
+}
+
+/// The width [`chip_button`] takes for `label`, to lay out the command line before drawing it.
+pub(crate) fn chip_button_width(c: &mut Canvas<'_>, label: &str) -> f32 {
+    c.width(label, chip_label_style()) + 2.0 * c.px(space::M)
+}
+
+/// A pill whose right edge is `right`, `size::CHIP_H` high and centred on `cy`, `label` in
+/// `text::LABEL` at 11 px. The fill and text colours follow `kind`. Returns the pill.
+pub(crate) fn chip_button(
+    c: &mut Canvas<'_>,
+    right: f32,
+    cy: f32,
+    label: &str,
+    kind: ChipKind,
+) -> Rect {
+    let (fill, ink) = chip_colors(kind);
+    let h = c.px(size::CHIP_H);
+    let w = chip_button_width(c, label);
+    let r = rect(right - w, cy - h / 2.0, w, h);
+    c.fill(r, fill, size::CHIP_H / 2.0);
+    c.text_centred(r.x, r.w, cy, label, chip_label_style().color(ink));
+    r
+}
+
+/// A card on the popup layer above `anchor`, `space::M` clear of it and right-aligned to it, kept
+/// inside `bounds`; `w` and `h` are shrunk to fit. NEBULA_2 border. Returns the content area,
+/// `space::XL` inside the card.
+pub(crate) fn popover(c: &mut Canvas<'_>, anchor: Rect, w: f32, h: f32, bounds: Rect) -> Rect {
+    popover_bordered(c, anchor, w, h, bounds, NEBULA_2)
+}
+
+/// [`popover`] with another border, WAITING or FAILED when the popover warns.
+pub(crate) fn popover_bordered(
+    c: &mut Canvas<'_>,
+    anchor: Rect,
+    w: f32,
+    h: f32,
+    bounds: Rect,
+    border: Rgba,
+) -> Rect {
+    let (w, h) = (w.min(bounds.w).max(0.0), h.min(bounds.h).max(0.0));
+    let x = (anchor.x + anchor.w - w).clamp(bounds.x, (bounds.x + bounds.w - w).max(bounds.x));
+    let y =
+        (anchor.y - c.px(space::M) - h).clamp(bounds.y, (bounds.y + bounds.h - h).max(bounds.y));
+    let card = rect(x, y, w, h);
+    c.set_popup(true);
+    c.fill_bordered(card, OBSIDIAN, radius::CARD, border);
+    c.set_popup(false);
+    let pad = c.px(space::XL);
+    rect(
+        card.x + pad,
+        card.y + pad,
+        (card.w - 2.0 * pad).max(0.0),
+        (card.h - 2.0 * pad).max(0.0),
+    )
+}
+
+/// A toggle from its left edge `x`, centred on `cy`, `size::SWITCH_W` by `size::SWITCH_H`: a CYAN
+/// track with a VOID knob at the right when `on`, a NEBULA_2 track with a STAR knob at the left
+/// when off. A `focused` one has a CYAN ring `size::FOCUS_RING` outside the track, with a gap so
+/// it shows against the CYAN track. Returns the track.
+pub(crate) fn switch(c: &mut Canvas<'_>, x: f32, cy: f32, on: bool, focused: bool) -> Rect {
+    let (w, h, knob) = (
+        c.px(size::SWITCH_W),
+        c.px(size::SWITCH_H),
+        c.px(size::SWITCH_KNOB),
+    );
+    let r = rect(x, cy - h / 2.0, w, h);
+    let (track, ink) = if on { (CYAN, VOID) } else { (NEBULA_2, STAR) };
+    c.fill(r, track, size::SWITCH_H / 2.0);
+    let inset = (h - knob) / 2.0;
+    let kx = if on {
+        r.x + r.w - inset - knob
+    } else {
+        r.x + inset
+    };
+    c.fill(
+        rect(kx, r.y + inset, knob, knob),
+        ink,
+        size::SWITCH_KNOB / 2.0,
+    );
+    if focused {
+        let ring = c.px(size::FOCUS_RING);
+        let outer = rect(
+            r.x - 2.0 * ring,
+            r.y - 2.0 * ring,
+            r.w + 4.0 * ring,
+            r.h + 4.0 * ring,
+        );
+        c.ring(
+            outer,
+            CYAN,
+            size::SWITCH_H / 2.0 + 2.0 * size::FOCUS_RING,
+            size::FOCUS_RING,
+        );
+    }
+    r
 }
 
 pub(crate) use catalogue::catalogue;

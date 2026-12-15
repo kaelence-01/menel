@@ -9,8 +9,10 @@
 //! wheel over a program that enabled mouse reporting (ADR-0005 §5). The only automatic actions
 //! are the `Spawn` of the missing sessions of `--workspace` and of the editor's "Save and start".
 //!
-//! The workspace editor (ADR-0015) is modal: while its sheet is open every key, paste and click
-//! goes to it, and its file work runs on worker threads that answer with [`UserEvent`]s.
+//! The Settings tab (ADR-0017) is a view tab without a session. While it is focused it fills the
+//! centre area and takes the keys, paste and wheel there; the terminals keep running underneath.
+//! The workspace form it holds (ADR-0015) does its file work on worker threads that answer with
+//! [`UserEvent`]s.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -33,63 +35,58 @@ use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::config::{self, Config, MAX_FONT_SIZE, MIN_FONT_SIZE};
-use crate::editor::{self, Adoption, Editor, SaveOutcome};
+use crate::config_edit::General;
+use crate::editor::{self, Adoption, Editor, RestartScope, SaveOutcome};
 use crate::editor_io::{self, KnownList, Opened, ReloadDone, SaveDone};
+use crate::follow::{self, Follow, Stamp};
+use crate::general::{GeneralForm, Outcome as GeneralOutcome, Polled};
 use crate::input::{self, Key, Mods, MouseBtn, MouseEvent};
 use crate::keys::{self, KillConfirm, Shortcut};
 use crate::layout::{self, Axis, DropZone, Node, Side};
 use crate::layout_store;
 use crate::links;
+use crate::open_pane;
 use crate::palette::{self, Action, KnownItem, Outcome, Palette};
+use crate::restart::Restarts;
 use crate::selection::{self, ClickTracker};
+use crate::settings::{self, Discard, Route, Section, Settings};
 use crate::state::{GitEvent, Here, State};
 use crate::switcher;
-use crate::update::Updater;
+use crate::update::{FirstStart, Updater, first_start};
 use crate::view;
-use crate::view::vm::{Hit, HitRegion, ViewConfig};
+use crate::view::vm::{
+    EditorHit, Hit, HitRegion, SettingsHit, UpdateState, UpdateView, UpdatesFocus, UpdatesView,
+    ViewConfig,
+};
 use crate::workspace;
 use crate::workspace::Seed;
-use menel_workspace::DraftSession;
+use menel_workspace::{DeclaredSession, DraftSession};
 
-/// Client name announced to the host. It does not start with `tty:`: the host answers terminal
-/// queries on behalf of this UI.
 const CLIENT_NAME: &str = "ui:menel";
-/// How long the connector waits for the host to start.
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(8);
-/// Pause before reconnecting.
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
-/// Lines scrolled per wheel step.
 const WHEEL_LINES: f32 = 3.0;
-/// Largest scale zoom applies to the chrome (2.0 = 200 %).
 const MAX_CHROME_ZOOM: f32 = 2.0;
-/// Wait before the first update check, so startup is not slowed down.
 const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(5);
-/// Time between automatic update checks.
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often the Settings tab looks at the files it shows.
+const FOLLOW_EVERY: Duration = Duration::from_secs(1);
 
 /// Events sent to the loop from other threads.
 enum UserEvent {
-    /// The reader thread queued host messages (or the connection closed).
     Host,
-    /// The connector reached the host.
     Connected(Client),
-    /// The connector could not reach the host; it retries by itself.
     ConnectFailed(String),
-    /// A background update check finished; `manual` when the user asked for it.
     UpdateChecked {
         result: Result<Option<Release>, UpdateError>,
         manual: bool,
     },
-    /// The update worker advanced (download bytes or install phase).
     UpdateProgress(Progress),
-    /// The update worker finished.
     UpdateDone(Result<Applied, UpdateError>),
-    /// The known workspaces were read; `want` names the project to open when it is listed.
     KnownWorkspaces {
         want: Option<String>,
         list: KnownList,
     },
-    /// The editor's file opened, for the sheet opened as `ticket`.
     EditorOpened {
         ticket: u64,
         result: Result<Box<Opened>, String>,
@@ -105,6 +102,18 @@ enum UserEvent {
     EditorReloaded {
         ticket: u64,
         done: Box<ReloadDone>,
+    },
+    /// The workspace file of the form opened as `ticket` was looked at.
+    Followed {
+        ticket: u64,
+        path: PathBuf,
+        probe: follow::Probe,
+    },
+    /// The declarations of the project `group` for the restart of `names`, read from its file.
+    RestartPlan {
+        group: String,
+        names: Vec<String>,
+        result: Result<Vec<DeclaredSession>, String>,
     },
 }
 
@@ -225,26 +234,21 @@ fn spawn_known_workspaces(want: Option<String>, proxy: EventLoopProxy<UserEvent>
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OpenWhat {
     File(PathBuf),
-    /// A folder as typed, the user's home for `~` and the shell of a new workspace.
     Dir {
         dir: String,
         home: Option<String>,
         shell: String,
     },
-    /// A new workspace `name` at `file`, in the home folder.
     Home {
         file: PathBuf,
         name: String,
         shell: String,
-        /// The root folder of the new workspace: the focused tab's folder.
         root: Option<String>,
     },
-    /// A new workspace at `file` made of open sessions (ADR-0016).
     SaveAs {
         file: PathBuf,
         seed: Box<Seed>,
     },
-    /// The known workspace `path` with the open session `source` appended.
     Add {
         path: PathBuf,
         session: Box<DraftSession>,
@@ -357,13 +361,8 @@ fn connect(host: &str, proxy: &EventLoopProxy<UserEvent>) -> Result<Client, Stri
 /// What the pressed mouse button is doing.
 #[derive(Debug, Clone, PartialEq)]
 enum Held {
-    /// A drag selection with the left button.
     Select,
-    /// The button was reported to a program; the release goes to the same session.
     Report(SessionId, MouseBtn),
-    /// A divider is being dragged. `tree` is the layout at the press: every move is computed from
-    /// it, so the divider follows the pointer without accumulating rounding. Terminals keep their
-    /// size until the release (ADR-0013 §4).
     Divider {
         path: Vec<usize>,
         index: usize,
@@ -371,64 +370,48 @@ enum Held {
         start: (f32, f32),
         tree: Node,
     },
-    /// Pressed on a pane header or a tab (`from_tab`). A release first is a plain click; moving
-    /// more than [`DRAG_SLOP`] makes it a [`Held::Dock`].
     Pending {
         source: SessionId,
         start: (f32, f32),
         from_tab: bool,
     },
-    /// Dragging a pane or a tab to dock it on another pane. A tab dragged along the tab bar
-    /// reorders instead.
-    Dock { source: SessionId, from_tab: bool },
+    Dock {
+        source: SessionId,
+        from_tab: bool,
+    },
 }
 
-/// Pointer travel, in logical px, before a press on a header or a tab becomes a drag.
 const DRAG_SLOP: f32 = 4.0;
 
-/// Quiet time after the last keyboard divider step before the terminals are resized.
 const KEY_RESIZE_DELAY: Duration = Duration::from_millis(300);
 
-/// Minimum time between samples of MENEL's own CPU and memory.
 const OVERHEAD_EVERY: Duration = Duration::from_secs(2);
 
-/// Minimum time between two writes of `layouts.json` while the layout keeps changing.
 const LAYOUTS_SAVE_EVERY: Duration = Duration::from_secs(1);
 
 struct App {
     host: String,
-    /// Children of a launch that wait for their parent's `SessionCreated`.
     pending: workspace::PendingChildren,
-    /// `--workspace` still to start (taken once, with the first session list).
     workspace: Option<PathBuf>,
     clicks: ClickTracker,
     held: Option<Held>,
-    /// The split direction picker is open over this pane.
     picker: Option<SessionId>,
-    /// Last cell reported to a program as pointer motion, to report only changes.
     last_motion: Option<(SessionId, (u16, u16))>,
-    /// Cell of the last link lookup while Ctrl is held, so a still pointer costs nothing.
     hover_probe: Option<(SessionId, (u16, u16))>,
     pointer_cursor: bool,
-    /// The cursor icon set on the window.
     cursor_icon: CursorIcon,
-    /// Fraction of a wheel notch not reported yet.
     wheel_accum: f32,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     state: State,
-    /// The window has keyboard focus: Git status is only polled then.
     focused: bool,
     client: Option<Client>,
     retry_tx: Option<Sender<()>>,
-    /// The host connection dropped while an update was installing; the reconnect request is
-    /// held back so the connector does not relaunch the old host before it is replaced.
     retry_pending: bool,
-    /// The host answers `Adopt` (feature `adopt`).
     adopt_enabled: bool,
     updater: Updater,
-    /// Manual checks for the background checker; `None` when `[updates] check = false`.
+    closing_for_update: bool,
     update_check_tx: Option<Sender<()>>,
     hits: Vec<HitRegion>,
     mods: Mods,
@@ -437,26 +420,25 @@ struct App {
     kill: KillConfirm,
     cfg: ViewConfig,
     config: Config,
-    /// Current terminal font size in logical px: the config's, moved by zoom.
     font_px: f32,
     palette: Option<Palette>,
-    /// The open workspace editor sheet.
-    editor: Option<Editor>,
-    /// Number of the last sheet opened: answers for an earlier one are dropped.
+    settings: Option<Settings>,
+    pending_open: Option<OpenWhat>,
     editor_ticket: u64,
-    /// When MENEL's own processes were last sampled.
+    /// What the Settings tab last saw of the open workspace file; `None` until the next look.
+    follow_seen: Option<(PathBuf, Stamp)>,
+    /// A look at the workspace file is on a worker.
+    follow_inflight: bool,
+    /// When the Settings tab looks at its files next; `None` while it is closed.
+    follow_due: Option<Instant>,
+    /// Restarts of running sessions that wait for the host.
+    restarts: Restarts,
     last_overhead: Option<Instant>,
-    /// Surface size in physical pixels.
     size: (u32, u32),
-    /// Startup or fatal render failure: exit with an error code.
     failed: bool,
-    /// Where `layouts.json` lives; `None` when no folder is known.
     layouts_path: Option<PathBuf>,
-    /// Layout change counter and instant of the last save of `layouts.json`.
     layouts_saved: (u64, Option<Instant>),
-    /// A layout change was held back by the save interval; it is written at this instant.
     layouts_save_due: Option<Instant>,
-    /// When the terminals are resized after keyboard divider steps; resizes stay frozen until then.
     resize_deadline: Option<Instant>,
 }
 
@@ -500,6 +482,7 @@ impl App {
             retry_pending: false,
             adopt_enabled: false,
             updater: Updater::new(menel_update::CURRENT),
+            closing_for_update: false,
             update_check_tx: None,
             hits: Vec::new(),
             mods: Mods::default(),
@@ -514,8 +497,13 @@ impl App {
             font_px: zoom,
             config,
             palette: None,
-            editor: None,
+            settings: None,
+            pending_open: None,
             editor_ticket: 0,
+            follow_seen: None,
+            follow_inflight: false,
+            follow_due: None,
+            restarts: Restarts::default(),
             last_overhead: None,
             size: (1, 1),
             failed: false,
@@ -660,6 +648,9 @@ impl App {
         }
         if got_list {
             out.extend(self.start_workspace());
+        }
+        if !self.restarts.is_empty() {
+            out.extend(self.restarts.update(&self.state.infos()));
         }
         for (id, text) in self.state.take_clipboard() {
             let from = self.state.sessions.get(&id).map(|s| s.info.name.clone());
@@ -844,7 +835,11 @@ impl App {
 
     fn run_shortcut(&mut self, sc: Shortcut) {
         match sc {
-            Shortcut::NewTabHere => self.spawn_tab_here(),
+            Shortcut::OpenSettings => self.open_settings(None),
+            Shortcut::NewTabHere => {
+                self.leave_settings();
+                self.spawn_tab_here();
+            }
             Shortcut::Split => self.open_picker(),
             Shortcut::ZoomIn => self.set_font_px(self.font_px + 1.0),
             Shortcut::ZoomOut => self.set_font_px(self.font_px - 1.0),
@@ -869,6 +864,7 @@ impl App {
             }
             Shortcut::OpenAttention => {
                 if let Some(id) = self.state.oldest_attention() {
+                    self.leave_settings();
                     let msgs = self.state.open_attention(id);
                     self.after_change(msgs);
                 }
@@ -895,6 +891,9 @@ impl App {
             }
             Shortcut::FocusPane(side) => self.focus_pane(side),
             Shortcut::ResizePane(side) => self.resize_pane(side),
+            Shortcut::NextSession | Shortcut::PrevSession if self.in_settings() => {
+                self.leave_settings();
+            }
             Shortcut::NextSession | Shortcut::PrevSession => {
                 let d = if sc == Shortcut::NextSession { 1 } else { -1 };
                 if self.state.focus_next(d) {
@@ -972,6 +971,12 @@ impl App {
         if self.layouts_save_due.is_some_and(|d| d <= now) {
             self.layouts_save_due = None;
             self.save_layouts(false);
+        }
+        if self.follow_due.is_some_and(|d| d <= now) {
+            self.follow_tick();
+        }
+        if !self.restarts.is_empty() {
+            self.expire_restarts();
         }
     }
 
@@ -1186,11 +1191,12 @@ impl App {
             }
             Action::OpenWorktreeTab { session, path } => self.open_worktree_tab(session, path),
             Action::Notify(text) => self.banner(text),
+            Action::OpenSettings(section) => self.open_settings(Some(section)),
             Action::EditWorkspace => self.edit_workspace(self.state.focused_declared_group()),
-            Action::OpenWorkspaceFile { path } => self.open_editor(OpenWhat::File(path)),
+            Action::OpenWorkspaceFile { path } => self.route(OpenWhat::File(path)),
             Action::OpenWorkspaceDir { dir } => {
                 let shell = self.new_workspace_shell();
-                self.open_editor(OpenWhat::Dir {
+                self.route(OpenWhat::Dir {
                     dir,
                     home: user_home(),
                     shell,
@@ -1206,7 +1212,7 @@ impl App {
                     Some(home) => {
                         let shell = self.new_workspace_shell();
                         let root = self.new_workspace_root();
-                        self.open_editor(OpenWhat::Home {
+                        self.route(OpenWhat::Home {
                             file: home.join(format!("{name}.toml")),
                             name,
                             shell,
@@ -1270,7 +1276,7 @@ impl App {
             return self.banner(NO_HOME.to_owned());
         };
         let seed = workspace::save_as_seed(&sources, &name);
-        self.open_editor(OpenWhat::SaveAs {
+        self.route(OpenWhat::SaveAs {
             file: home.join(format!("{name}.toml")),
             seed: Box::new(seed),
         });
@@ -1305,7 +1311,7 @@ impl App {
             return;
         };
         let session = workspace::session_draft(&info, workspace::valid_from(&info.name));
-        self.open_editor(OpenWhat::Add {
+        self.route(OpenWhat::Add {
             path,
             session: Box::new(session),
             source: info.id,
@@ -1334,13 +1340,22 @@ impl App {
         if !list.dropped.is_empty() {
             self.banner(dropped_banner(&list.dropped));
         }
+        if let Some(s) = self.settings.as_mut() {
+            s.set_known(list.items.clone());
+            if s.editor().is_none() && self.palette.is_none() {
+                let want = want.clone().or_else(|| self.state.focused_declared_group());
+                if let Some(path) = pick_known(want.as_deref(), &list) {
+                    return self.route(OpenWhat::File(path));
+                }
+            }
+        }
         let Some(p) = self.palette.as_mut().filter(|p| p.waits_for_workspaces()) else {
             return self.redraw();
         };
         match pick_known(want.as_deref(), &list) {
             Some(path) => {
                 self.palette = None;
-                self.open_editor(OpenWhat::File(path));
+                self.route(OpenWhat::File(path));
             }
             None => p.set_workspaces(
                 list.items
@@ -1355,29 +1370,123 @@ impl App {
         self.redraw();
     }
 
-    /// Opens the sheet in its loading state and reads the file on a worker.
-    fn open_editor(&mut self, what: OpenWhat) {
-        self.editor_ticket += 1;
-        self.editor = Some(Editor::loading(what.shown()));
+    // ----- settings tab ----------------------------------------------------------------------
+
+    fn editor_mut(&mut self) -> Option<&mut Editor> {
+        self.settings.as_mut().and_then(Settings::editor_mut)
+    }
+
+    /// The Settings tab has the focus.
+    fn in_settings(&self) -> bool {
+        self.settings.as_ref().is_some_and(Settings::is_focused)
+    }
+
+    /// Opens the Settings tab or focuses it, on `section` when given, and reads the known
+    /// workspaces for its tree.
+    fn open_settings(&mut self, section: Option<Section>) {
+        let s = self
+            .settings
+            .get_or_insert_with(|| Settings::new(Section::Workspaces));
+        s.focus();
+        if let Some(section) = section {
+            s.set_section(section);
+        }
         self.state.close_search();
         self.picker = None;
         self.cancel_held();
         self.last_motion = None;
         self.clear_hover();
+        self.follow_due
+            .get_or_insert_with(|| Instant::now() + FOLLOW_EVERY);
+        self.ensure_general();
+        spawn_known_workspaces(None, self.proxy.clone());
+        self.redraw();
+    }
+
+    /// Back to the terminals; the Settings state stays as it is.
+    fn leave_settings(&mut self) {
+        if self.settings.as_mut().is_some_and(Settings::leave) {
+            self.redraw();
+        }
+    }
+
+    /// Closes the tab, asking first when the draft has unsaved changes.
+    fn close_settings(&mut self) {
+        let Some(s) = self.settings.as_mut() else {
+            return;
+        };
+        if s.request_close() {
+            self.close_settings_now();
+        } else {
+            self.redraw();
+        }
+    }
+
+    fn close_settings_now(&mut self) {
+        self.settings = None;
+        self.follow_due = None;
+        self.follow_seen = None;
+        self.pending_open = None;
+        self.editor_ticket += 1;
+        self.redraw();
+    }
+
+    /// The answer to the unsaved-changes question.
+    fn settings_discard(&mut self, discard: bool) {
+        let Some(about) = self.settings.as_mut().and_then(Settings::answer) else {
+            return;
+        };
+        let pending = self.pending_open.take();
+        if discard {
+            match (about, pending) {
+                (Discard::Close, _) => return self.close_settings_now(),
+                (Discard::Replace, Some(what)) => self.open_editor(what),
+                (Discard::Replace, None) => {}
+            }
+        }
+        self.redraw();
+    }
+
+    /// Every route that edits a workspace ends here: Settings › Workspaces opens on `what`,
+    /// asking first when it would replace a draft with unsaved changes.
+    fn route(&mut self, what: OpenWhat) {
+        self.open_settings(Some(Section::Workspaces));
+        let Some(s) = self.settings.as_mut() else {
+            return;
+        };
+        match s.request_open() {
+            Route::Now => self.open_editor(what),
+            Route::Asked => {
+                self.pending_open = Some(what);
+                self.redraw();
+            }
+            Route::Busy => self.banner("Wait for the save to finish".to_owned()),
+        }
+    }
+
+    /// Replaces the form with a loading one and reads the file on a worker.
+    fn open_editor(&mut self, what: OpenWhat) {
+        self.editor_ticket += 1;
+        self.follow_seen = None;
+        let Some(s) = self.settings.as_mut() else {
+            return;
+        };
+        s.set_editor(Some(Editor::loading(what.shown())));
         spawn_editor_open(self.editor_ticket, what, self.proxy.clone());
         self.redraw();
     }
 
-    /// The open sheet, when an answer from a worker is for it.
+    /// The form, when an answer from a worker is for it.
     fn editor_for(&mut self, ticket: u64) -> Option<&mut Editor> {
         if ticket == self.editor_ticket {
-            self.editor.as_mut()
+            self.editor_mut()
         } else {
             None
         }
     }
 
     fn editor_opened(&mut self, ticket: u64, result: Result<Box<Opened>, String>) {
+        self.follow_seen = None;
         let Some(ed) = self.editor_for(ticket) else {
             return;
         };
@@ -1397,9 +1506,14 @@ impl App {
                 if let Some((session, source)) = added {
                     ed.add_open_session(session, source);
                 }
+                if let Some(s) = self.settings.as_mut() {
+                    s.follow_selection();
+                }
             }
             Err(e) => {
-                self.editor = None;
+                if let Some(s) = self.settings.as_mut() {
+                    s.set_editor(None);
+                }
                 self.banner(e);
             }
         }
@@ -1410,39 +1524,190 @@ impl App {
         let proxy = self.proxy.clone();
         match effect {
             editor::Effect::None => {}
-            editor::Effect::Close => self.editor = None,
+            editor::Effect::Restart(scope) => self.restart(scope),
             editor::Effect::Save(job) => spawn_editor_save(self.editor_ticket, job, proxy),
             editor::Effect::Reload(job) => spawn_editor_reload(self.editor_ticket, job, proxy),
         }
         self.redraw();
     }
 
-    /// Keys while the sheet is open. Ctrl+V pastes too: no terminal is there to take it.
-    fn editor_key(&mut self, key: Key) {
+    /// Keys while the Settings tab is focused. Ctrl+V pastes too: no terminal is there to take
+    /// it. Only the shortcuts that make sense away from a terminal still run. `Alt+←` and `Alt+→`
+    /// belong to the session tree while it has the focus, not to the pane focus shortcut.
+    fn settings_key(&mut self, key: Key) {
         let ctrl_v = matches!(&key, Key::Char(c) if c.eq_ignore_ascii_case("v"))
             && self.mods.ctrl
             && !self.mods.alt;
-        if ctrl_v || keys::shortcut(&key, self.mods) == Some(Shortcut::Paste) {
+        let tree_arrow = self.mods.alt
+            && !self.mods.ctrl
+            && !self.mods.shift
+            && matches!(key, Key::Left | Key::Right)
+            && self.settings.as_ref().is_some_and(|s| {
+                s.section() == Section::Workspaces && s.editor().is_some_and(Editor::tree_focused)
+            });
+        let sc = if tree_arrow {
+            None
+        } else {
+            keys::shortcut(&key, self.mods)
+        };
+        if ctrl_v || sc == Some(Shortcut::Paste) {
             let text = self.clipboard().and_then(|cb| cb.get_text().ok());
-            if let (Some(t), Some(e)) = (text, self.editor.as_mut()) {
-                e.insert_text(&t);
+            if let Some(t) = text {
+                self.settings_insert(&t);
             }
             return self.redraw();
         }
+        if let Some(sc) = sc {
+            if settings_shortcut(sc) {
+                self.run_shortcut(sc);
+            }
+            return;
+        }
+        if matches!(key, Key::Escape) && self.settings.as_mut().is_some_and(Settings::cancel_drag) {
+            return self.redraw();
+        }
+        if self.settings.as_ref().and_then(Settings::asking).is_some() {
+            match key {
+                Key::Enter => self.settings_discard(true),
+                Key::Escape => self.settings_discard(false),
+                _ => {}
+            }
+            return;
+        }
+        let section = self.settings.as_ref().map(Settings::section);
+        if section == Some(Section::Updates) {
+            return self.updates_key(&key);
+        }
         let mods = self.mods;
-        if let Some(effect) = self.editor.as_mut().map(|e| e.key(&key, mods)) {
+        if section == Some(Section::General) {
+            let outcome = self
+                .settings
+                .as_mut()
+                .and_then(Settings::general_mut)
+                .map(|g| g.key(&key, mods));
+            if let Some(o) = outcome {
+                self.general_outcome(o);
+            }
+            return self.redraw();
+        }
+        if let Some(effect) = self.editor_mut().map(|e| e.key(&key, mods)) {
             self.editor_effect(effect);
+        }
+        self.settings_changed();
+    }
+
+    /// Committed text for the form of the section that is shown.
+    fn settings_insert(&mut self, text: &str) {
+        if self.settings.as_ref().map(Settings::section) == Some(Section::General) {
+            if let Some(g) = self.settings.as_mut().and_then(Settings::general_mut) {
+                g.insert_text(text);
+            }
+        } else if let Some(e) = self.editor_mut() {
+            e.insert_text(text);
         }
     }
 
-    /// A click while the sheet is open: only its own controls react.
-    fn editor_click(&mut self) {
-        let (x, y) = self.cursor;
-        if let Some(Hit::Editor(hit)) = self.hit_at(x, y)
-            && let Some(effect) = self.editor.as_mut().map(|e| e.click(&hit))
-        {
+    /// After the form changed: the TOML panel follows the selected session again.
+    fn settings_changed(&mut self) {
+        if let Some(s) = self.settings.as_mut() {
+            s.follow_selection();
+        }
+        self.redraw();
+    }
+
+    /// A click on a control of the form.
+    fn editor_hit(&mut self, hit: EditorHit) {
+        if self.settings.as_ref().and_then(Settings::asking).is_some() {
+            return;
+        }
+        if let Some(effect) = self.editor_mut().map(|e| e.click(&hit)) {
             self.editor_effect(effect);
         }
+        self.settings_changed();
+    }
+
+    /// A click on a control of the Settings tab outside the form.
+    fn settings_hit(&mut self, hit: SettingsHit) {
+        match hit {
+            SettingsHit::Discard => return self.settings_discard(true),
+            SettingsHit::KeepEditing => return self.settings_discard(false),
+            _ if self.settings.as_ref().and_then(Settings::asking).is_some() => return,
+            SettingsHit::Section(section) => {
+                if let Some(s) = self.settings.as_mut() {
+                    s.set_section(section);
+                }
+                self.ensure_general();
+            }
+            SettingsHit::OpenInPane => self.open_in_pane(),
+            SettingsHit::TreeHandle(_) => {}
+            SettingsHit::ShowToml(toml) => {
+                if let Some(s) = self.settings.as_mut() {
+                    s.set_centre_toml(toml);
+                }
+            }
+            SettingsHit::General(field) => {
+                let outcome = self
+                    .settings
+                    .as_mut()
+                    .and_then(Settings::general_mut)
+                    .map(|g| g.click(field));
+                if let Some(o) = outcome {
+                    self.general_outcome(o);
+                }
+            }
+            SettingsHit::GeneralSave => {
+                let outcome = self
+                    .settings
+                    .as_mut()
+                    .and_then(Settings::general_mut)
+                    .map(|g| g.save(false));
+                if let Some(o) = outcome {
+                    self.general_outcome(o);
+                }
+            }
+            SettingsHit::Workspace(row) => {
+                if let Some(path) = self.settings.as_ref().and_then(|s| s.row_path(row)) {
+                    self.route(OpenWhat::File(path));
+                }
+            }
+            SettingsHit::NewWorkspace => {
+                self.palette = Some(Palette::workspace_name());
+                self.cancel_held();
+            }
+            SettingsHit::SaveOpenTabs => self.run_action(Action::SaveAsWorkspace),
+            SettingsHit::CheckNow => self.check_updates(),
+            SettingsHit::ToggleCheck => self.toggle_check_updates(),
+            SettingsHit::AllNotes => {
+                let url = format!("https://github.com/{}/releases", menel_update::REPO);
+                self.open_url(Some(url), "the release notes");
+            }
+        }
+        self.redraw();
+    }
+
+    /// The wheel over the TOML panel.
+    fn wheel_toml(&mut self, delta: MouseScrollDelta) -> bool {
+        let (x, y) = self.cursor;
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let Some((body, _)) = view::settings_toml(w, h, self.state.show_right_panel, &self.cfg)
+        else {
+            return false;
+        };
+        if !body.contains(x, y) {
+            return false;
+        }
+        let lines = match delta {
+            MouseScrollDelta::LineDelta(_, y) => -y * WHEEL_LINES,
+            MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / self.cfg.cell.1,
+        };
+        let lines = lines.round() as isize;
+        if lines != 0
+            && let Some(s) = self.settings.as_mut()
+        {
+            s.scroll_toml(lines);
+            self.redraw();
+        }
+        true
     }
 
     fn editor_saved(&mut self, ticket: u64, done: SaveDone) {
@@ -1452,11 +1717,13 @@ impl App {
             start,
             launch,
         } = done;
+        self.follow_seen = None;
         let Some(ed) = self.editor_for(ticket) else {
             return;
         };
         match ed.finish_save(doc, result, start) {
             SaveOutcome::Written { path, start, adopt } => {
+                spawn_known_workspaces(None, self.proxy.clone());
                 let adopted = self.adopt(&adopt);
                 match (start, adopted) {
                     (false, Adopted::Unsupported) => self.banner(CANNOT_ADOPT.to_owned()),
@@ -1470,7 +1737,8 @@ impl App {
     }
 
     /// "Save and start" after the write: spawns the declared sessions that are not booting or
-    /// running, like `--workspace`, and closes the sheet. Running sessions are left alone.
+    /// running, like `--workspace`, and goes back to the terminals. Running sessions are left
+    /// alone.
     fn start_saved(
         &mut self,
         path: &Path,
@@ -1497,7 +1765,7 @@ impl App {
         self.state.set_workspace(l.name.clone(), l.first);
         self.pending.replace(&l.name, l.pending);
         self.send(l.specs.into_iter().map(ClientMsg::Spawn).collect());
-        self.editor = None;
+        self.leave_settings();
         self.banner(text);
     }
 
@@ -1525,9 +1793,10 @@ impl App {
     }
 
     fn editor_reloaded(&mut self, ticket: u64, done: ReloadDone) {
+        self.follow_seen = None;
         if let Some(ed) = self.editor_for(ticket) {
             ed.finish_reload(done.doc, done.result);
-            self.redraw();
+            self.settings_changed();
         }
     }
 
@@ -1622,21 +1891,36 @@ impl App {
 
     fn update_hit(&mut self, hit: Hit) {
         match hit {
-            Hit::UpdateOpen => {
-                self.updater.open();
-            }
+            Hit::VersionMark => self.open_settings(Some(Section::Updates)),
+            Hit::UpdateChip => self.updater.toggle_popover(),
             Hit::UpdateLater => self.updater.close(),
-            Hit::UpdateNotes => {
-                if let Some(url) = self.updater.notes_url()
-                    && let Err(e) = menel_proc::open_url(&url)
-                {
-                    self.banner(format!("cannot open the release notes: {e}"));
-                }
+            Hit::UpdateDetails => {
+                self.updater.close();
+                self.open_settings(Some(Section::Updates));
             }
+            Hit::UpdateOnClose => {
+                let on = self.updater.toggle_on_close();
+                self.updater.close();
+                self.banner(if on {
+                    "The update installs when you close MENEL".into()
+                } else {
+                    "The update will wait".into()
+                });
+            }
+            Hit::UpdateNotes => self.open_url(self.updater.notes_url(), "the release notes"),
             Hit::UpdateConfirm => self.start_update(),
             _ => {}
         }
         self.redraw();
+    }
+
+    /// Opens `url` in the browser; the failure goes to the banner.
+    fn open_url(&mut self, url: Option<String>, what: &str) {
+        if let Some(url) = url
+            && let Err(e) = menel_proc::open_url(&url)
+        {
+            self.banner(format!("cannot open {what}: {e}"));
+        }
     }
 
     fn start_update(&mut self) {
@@ -1645,30 +1929,414 @@ impl App {
         }
     }
 
-    /// A click while the update dialog is open: only its own regions react.
+    /// A click while the popover is open: its own regions and the chip react, any other click
+    /// closes it and goes no further.
     fn update_click(&mut self) {
         let (x, y) = self.cursor;
-        let hit = self
-            .hits
-            .iter()
-            .rev()
-            .find(|h| h.rect.contains(x, y))
-            .map(|h| h.hit.clone());
-        if let Some(
-            hit @ (Hit::UpdateConfirm | Hit::UpdateLater | Hit::UpdateNotes | Hit::UpdateOpen),
-        ) = hit
-        {
-            self.update_hit(hit);
+        match self.hit_at(x, y) {
+            Some(Hit::UpdatePopover) => {}
+            Some(
+                hit @ (Hit::UpdateChip
+                | Hit::UpdateConfirm
+                | Hit::UpdateLater
+                | Hit::UpdateOnClose
+                | Hit::UpdateDetails
+                | Hit::UpdateNotes),
+            ) => self.update_hit(hit),
+            _ => {
+                self.updater.close();
+                self.redraw();
+            }
         }
     }
 
-    /// Enter confirms and Escape dismisses; every other key is swallowed.
+    /// Enter does what the primary button does and Escape closes; every other key is swallowed.
     fn update_key(&mut self, key: &Key) {
         match key {
-            Key::Enter => self.update_hit(Hit::UpdateConfirm),
+            Key::Enter => match self.updater.view(Instant::now()).state {
+                UpdateState::Available { .. } | UpdateState::Failed { .. } => {
+                    self.update_hit(Hit::UpdateConfirm);
+                }
+                UpdateState::Idle => self.update_hit(Hit::UpdateDetails),
+                _ => {}
+            },
             Key::Escape => self.update_hit(Hit::UpdateLater),
             _ => {}
         }
+    }
+
+    /// The update as the view needs it, with the names of the sessions that would end.
+    fn update_view(&self, now: Instant) -> UpdateView {
+        let mut u = self.updater.view(now);
+        u.sessions = settings::running_names(&self.state.infos());
+        u
+    }
+
+    /// Tells a first start of a new version from the others (`ui-state.toml` keeps the last
+    /// version that ran).
+    fn start_installed_chip(&mut self) {
+        let os = std::env::consts::OS;
+        let current = menel_update::CURRENT;
+        match first_start(config::load_last_version(os).as_deref(), current) {
+            FirstStart::Nothing => {}
+            FirstStart::Remember => self.remember_version(),
+            FirstStart::Announce => self.updater.announce(current, Instant::now()),
+        }
+    }
+
+    fn remember_version(&mut self) {
+        if let Err(e) = config::save_last_version(std::env::consts::OS, menel_update::CURRENT) {
+            eprintln!("menel: cannot save the running version: {e}");
+        }
+    }
+
+    /// The Installed chip ran its 10 s: forget it and remember the version.
+    fn tick_updates(&mut self) {
+        if self.updater.tick(Instant::now()) {
+            self.remember_version();
+            self.redraw();
+        }
+    }
+
+    /// Writes `[updates] check` and applies it to the running app: the background checker
+    /// starts or stops at once.
+    fn toggle_check_updates(&mut self) {
+        let want = !self.config.check_updates;
+        let path = config::path(std::env::consts::OS, &|k| std::env::var(k).ok());
+        let result = match path {
+            Some(p) => settings::write_check_updates(&p, want),
+            None => Err("no config location (set MENEL_CONFIG)".to_owned()),
+        };
+        if let Some(s) = self.settings.as_mut() {
+            s.set_updates_error(result.clone().err());
+        }
+        if result.is_ok() {
+            self.apply_check_updates(want);
+            if let Some(g) = self.settings.as_mut().and_then(Settings::general_mut) {
+                g.sync_check(want);
+            }
+        }
+    }
+
+    /// Starts or stops the background update checker to match `[updates] check`.
+    fn apply_check_updates(&mut self, want: bool) {
+        self.config.check_updates = want;
+        if want && self.update_check_tx.is_none() {
+            let (tx, rx) = channel();
+            self.update_check_tx = Some(tx);
+            spawn_update_checker(self.proxy.clone(), rx);
+        } else if !want {
+            self.update_check_tx = None;
+        }
+    }
+
+    // ----- general, following files, open in pane, restarts ----------------------------------
+
+    fn config_file(&self) -> Option<PathBuf> {
+        config::path(std::env::consts::OS, &|k| std::env::var(k).ok())
+    }
+
+    /// What the running app uses of the settings the General form edits.
+    fn running_general(&self) -> General {
+        let c = &self.config;
+        General {
+            font_family: c.font_family.clone(),
+            font_size: Some(c.font_size),
+            shell: c.shell.clone(),
+            warn_multiline: c.warn_multiline_paste,
+            copy_on_select: c.copy_on_select,
+            check_updates: c.check_updates,
+            editor_command: c.editor_command.clone(),
+        }
+    }
+
+    /// Opens `config.toml` in the General form when that section is shown and has no form.
+    fn ensure_general(&mut self) {
+        if self
+            .settings
+            .as_ref()
+            .is_none_or(|s| s.section() != Section::General || s.general().is_some())
+        {
+            return;
+        }
+        let opened = match self.config_file() {
+            Some(path) => GeneralForm::open(
+                &path,
+                self.running_general(),
+                std::env::var("EDITOR").ok(),
+                self.default_shell(),
+            ),
+            None => Err("no config location (set MENEL_CONFIG)".to_owned()),
+        };
+        if let Some(s) = self.settings.as_mut() {
+            s.set_general(opened);
+        }
+    }
+
+    /// What a key or click on the General form asks of the app.
+    fn general_outcome(&mut self, outcome: GeneralOutcome) {
+        if outcome != GeneralOutcome::Written {
+            return;
+        }
+        let saved = self
+            .settings
+            .as_ref()
+            .and_then(Settings::general)
+            .map(|g| g.saved().clone());
+        if let Some(g) = saved {
+            self.apply_general(&g);
+        }
+        self.banner("Saved config.toml".to_owned());
+    }
+
+    /// The settings the running app can take at once. The font, the size and the shell are read
+    /// at start.
+    fn apply_general(&mut self, g: &General) {
+        self.config.warn_multiline_paste = g.warn_multiline;
+        self.config.copy_on_select = g.copy_on_select;
+        self.config.editor_command = g.editor_command.clone();
+        self.apply_check_updates(g.check_updates);
+    }
+
+    /// Looks at the files the Settings tab shows. `config.toml` is a stat on this thread; the
+    /// workspace file goes to a worker, as it may be behind `\\wsl.localhost`.
+    fn follow_tick(&mut self) {
+        let Some(s) = self.settings.as_mut() else {
+            self.follow_due = None;
+            return;
+        };
+        self.follow_due = Some(Instant::now() + FOLLOW_EVERY);
+        let polled = s.general_mut().map(GeneralForm::poll);
+        let watch = s
+            .editor()
+            .filter(|e| e.is_ready() && e.exists())
+            .map(|e| e.path().to_path_buf());
+        match polled {
+            Some(Polled::Reloaded) => {
+                let saved = self
+                    .settings
+                    .as_ref()
+                    .and_then(Settings::general)
+                    .map(|g| g.saved().clone());
+                if let Some(g) = saved {
+                    self.apply_general(&g);
+                }
+                self.redraw();
+            }
+            Some(Polled::Conflict) => self.redraw(),
+            Some(Polled::Nothing) => {}
+            None => self.ensure_general(),
+        }
+        if let Some(path) = watch.filter(|_| !self.follow_inflight) {
+            self.follow_inflight = true;
+            let seen = self
+                .follow_seen
+                .as_ref()
+                .filter(|(p, _)| *p == path)
+                .map(|(_, st)| *st);
+            let (ticket, proxy) = (self.editor_ticket, self.proxy.clone());
+            thread::spawn(move || {
+                let probe = follow::probe(&path, seen.as_ref());
+                let _ = proxy.send_event(UserEvent::Followed {
+                    ticket,
+                    path,
+                    probe,
+                });
+            });
+        }
+    }
+
+    /// The answer of a look at the workspace file: reload it, or say it changed under the edits.
+    fn followed(&mut self, ticket: u64, path: &Path, probe: follow::Probe) {
+        self.follow_inflight = false;
+        if ticket != self.editor_ticket {
+            return;
+        }
+        let Some(ed) = self.editor_mut() else {
+            return;
+        };
+        if ed.path() != path {
+            return;
+        }
+        let decision = follow::decide(probe.changed, ed.is_dirty(), !ed.is_ready());
+        let effect = match decision {
+            Follow::Nothing => editor::Effect::None,
+            Follow::Reload => ed.reload_now(),
+            Follow::Conflict => {
+                ed.disk_conflict();
+                editor::Effect::None
+            }
+        };
+        self.follow_seen = match (decision, probe.now) {
+            (Follow::Reload, _) | (_, None) => None,
+            (_, Some(now)) => Some((path.to_path_buf(), now)),
+        };
+        self.editor_effect(effect);
+    }
+
+    /// "Open in pane ↗": a new session, in the workspace's project, runs the editor on the file of
+    /// the section shown, and takes the focus.
+    fn open_in_pane(&mut self) {
+        let Some(s) = self.settings.as_ref() else {
+            return;
+        };
+        let (file, group, shell) = match (s.section(), s.editor()) {
+            (Section::Workspaces, Some(ed)) if ed.exists() => (
+                ed.path().to_path_buf(),
+                Some(ed.opened_name().to_owned()).filter(|n| !n.is_empty()),
+                ed.default_shell().map(str::to_owned),
+            ),
+            (Section::Workspaces, Some(_)) => {
+                return self.banner("Save the workspace before opening its file".to_owned());
+            }
+            (Section::General, _) => match self.config_file() {
+                Some(path) => (path, None, None),
+                None => return self.banner("No config location (set MENEL_CONFIG)".to_owned()),
+            },
+            _ => return,
+        };
+        let os = std::env::consts::OS;
+        let shell = shell.unwrap_or_else(|| self.default_shell());
+        let (kind, _, _) = menel_workspace::resolve_shell(&shell, os);
+        let env_editor = std::env::var("EDITOR").ok();
+        let editor = config::editor_command_for(
+            self.config.editor_command.as_deref(),
+            env_editor.as_deref(),
+            open_pane::is_wsl_shell(&shell),
+        );
+        let Some(cmd) = open_pane::edit_command(&editor, &file, &kind) else {
+            return self.banner("The editor command is empty".to_owned());
+        };
+        let stem = file
+            .file_stem()
+            .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+        let home = user_home();
+        let mut spec = self.state.new_session_spec(
+            os,
+            &shell,
+            None,
+            Some(&format!("edit-{stem}")),
+            group.as_deref(),
+            home.as_deref(),
+        );
+        spec.program = cmd.program;
+        spec.args = cmd.args;
+        self.send(vec![ClientMsg::Spawn(spec)]);
+        self.leave_settings();
+    }
+
+    /// "Restart now" and "Restart changed": reads the file for the current declarations, then
+    /// kills the running sessions of `scope` and spawns them again when the host reports them
+    /// ended.
+    fn restart(&mut self, scope: RestartScope) {
+        let infos = self.state.infos();
+        let Some(ed) = self.settings.as_ref().and_then(Settings::editor) else {
+            return;
+        };
+        let group = ed.opened_name().to_owned();
+        let running = settings::declared_running(&infos, &group);
+        let mut names = ed.stale_names(&running);
+        if scope == RestartScope::Selected {
+            names.retain(|n| ed.selected_session() == Some(n.as_str()));
+        }
+        if names.is_empty() {
+            return;
+        }
+        let path = ed.path().to_path_buf();
+        let shell = self.default_shell();
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let result = menel_workspace::Workspace::load(&path)
+                .map(|(ws, _)| ws.sessions(std::env::consts::OS, &shell))
+                .map_err(|e| format!("menel.toml: {e}"));
+            let _ = proxy.send_event(UserEvent::RestartPlan {
+                group,
+                names,
+                result,
+            });
+        });
+    }
+
+    fn restart_plan(
+        &mut self,
+        group: &str,
+        names: &[String],
+        result: Result<Vec<DeclaredSession>, String>,
+    ) {
+        let declared = match result {
+            Ok(d) => d,
+            Err(e) => return self.banner(format!("Cannot restart: {e}")),
+        };
+        let kills =
+            self.restarts
+                .plan(&declared, names, &self.state.infos(), group, Instant::now());
+        if kills.is_empty() {
+            return self.banner("Nothing to restart".to_owned());
+        }
+        if let Some(ed) = self.editor_mut() {
+            ed.mark_started(names);
+        }
+        self.banner(format!("Restarting {} session(s)", kills.len()));
+        self.send(
+            kills
+                .into_iter()
+                .map(|session| ClientMsg::Kill { session })
+                .collect(),
+        );
+        self.redraw();
+    }
+
+    /// Gives up the restarts whose old session never ended.
+    fn expire_restarts(&mut self) {
+        let gone = self.restarts.expire(Instant::now());
+        if !gone.is_empty() {
+            self.banner(format!("Could not restart {}", gone.join(", ")));
+        }
+    }
+
+    /// Tab moves between the controls of the Updates section; Enter and Space press the focused
+    /// one.
+    fn updates_key(&mut self, key: &Key) {
+        let controls = settings::updates_controls(&self.updater.view(Instant::now()));
+        let delta = if self.mods.shift { -1 } else { 1 };
+        let press = match key {
+            Key::Tab if !self.mods.ctrl && !self.mods.alt => {
+                if let Some(s) = self.settings.as_mut() {
+                    s.move_updates_focus(&controls, delta);
+                }
+                None
+            }
+            Key::Enter => self.settings.as_ref().and_then(Settings::updates_focus),
+            Key::Char(c) if c == " " => self.settings.as_ref().and_then(Settings::updates_focus),
+            _ => None,
+        };
+        match press {
+            Some(UpdatesFocus::CheckNow) => self.settings_hit(SettingsHit::CheckNow),
+            Some(UpdatesFocus::Switch) => self.settings_hit(SettingsHit::ToggleCheck),
+            Some(UpdatesFocus::UpdateNow) => self.update_hit(Hit::UpdateConfirm),
+            Some(UpdatesFocus::Notes) => self.settings_hit(SettingsHit::AllNotes),
+            None => {}
+        }
+        self.redraw();
+    }
+
+    /// The window's close button. When the user chose to install the update on close, the
+    /// update runs first with its progress in the chip and the process exits when it is done;
+    /// the host connection drops meanwhile and nothing needs the UI thread to wait.
+    fn close_requested(&mut self, event_loop: &ActiveEventLoop) {
+        if self.closing_for_update {
+            self.banner("Installing the update; MENEL closes when it is done".into());
+            return self.redraw();
+        }
+        if self.updater.on_close_pending() {
+            self.closing_for_update = true;
+            self.start_update();
+            if self.updater.is_busy() {
+                return self.redraw();
+            }
+            self.closing_for_update = false;
+        }
+        event_loop.exit();
     }
 
     fn update_done(&mut self, event_loop: &ActiveEventLoop, result: Result<Applied, UpdateError>) {
@@ -1676,6 +2344,10 @@ impl App {
             Ok(applied) => {
                 if let Some(e) = &applied.guest_error {
                     eprintln!("menel: the update was installed, but the WSL guest was not: {e}");
+                }
+                if self.closing_for_update {
+                    event_loop.exit();
+                    return;
                 }
                 match relaunch() {
                     Ok(()) => {
@@ -1691,7 +2363,10 @@ impl App {
                     }
                 }
             }
-            Err(e) => self.updater.failed(&e),
+            Err(e) => {
+                self.closing_for_update = false;
+                self.updater.failed(&e);
+            }
         }
         if self.retry_pending {
             self.request_reconnect();
@@ -1740,6 +2415,7 @@ impl App {
                 menel_update::cleanup_old(&dir);
             }
         });
+        self.start_installed_chip();
         if self.config.check_updates {
             let (tx, rx) = channel();
             self.update_check_tx = Some(tx);
@@ -1796,12 +2472,26 @@ impl App {
         };
         match hit {
             Hit::Session(id) | Hit::Pane(id) | Hit::Tab(id) => {
+                self.leave_settings();
                 if self.state.focus(id) {
                     self.after_change(Vec::new());
                 }
             }
-            Hit::NewSession => self.spawn_session(),
-            Hit::NewTabIn(group) => self.spawn_tab_in(&group),
+            Hit::NewSession => {
+                self.leave_settings();
+                self.spawn_session();
+            }
+            Hit::NewTabIn(group) => {
+                self.leave_settings();
+                self.spawn_tab_in(&group);
+            }
+            Hit::SettingsTab => {
+                if let Some(s) = self.settings.as_mut() {
+                    s.focus();
+                }
+                self.redraw();
+            }
+            Hit::CloseSettings => self.close_settings(),
             Hit::ToggleProject(group) => {
                 self.state.toggle_group(&group);
                 self.redraw();
@@ -1823,6 +2513,7 @@ impl App {
                 self.after_change(Vec::new());
             }
             Hit::AttentionOpen(id) => {
+                self.leave_settings();
                 let msgs = self.state.open_attention(id);
                 self.after_change(msgs);
             }
@@ -1839,11 +2530,16 @@ impl App {
             Hit::PaletteItem(_) | Hit::PaletteAction(_) | Hit::PaletteDismiss => {}
             Hit::GitChip(session) => self.open_switcher(session),
             Hit::EditWorkspace(group) => self.edit_workspace(Some(group)),
-            // Handled by `editor_click` while the sheet is open, the only time it is drawn.
-            Hit::Editor(_) => {}
-            Hit::UpdateOpen | Hit::UpdateConfirm | Hit::UpdateLater | Hit::UpdateNotes => {
-                self.update_hit(hit);
-            }
+            Hit::Editor(hit) => self.editor_hit(hit),
+            Hit::Settings(hit) => self.settings_hit(hit),
+            Hit::VersionMark
+            | Hit::UpdateChip
+            | Hit::UpdatePopover
+            | Hit::UpdateConfirm
+            | Hit::UpdateLater
+            | Hit::UpdateOnClose
+            | Hit::UpdateDetails
+            | Hit::UpdateNotes => self.update_hit(hit),
         }
     }
 
@@ -1851,6 +2547,9 @@ impl App {
 
     /// Visible sessions with their content rects, from the current layout.
     fn panes(&self) -> Vec<(SessionId, Rect)> {
+        if self.in_settings() {
+            return Vec::new();
+        }
         let tree = self.state.current_tree();
         let visible = tree.as_ref().map(layout::leaves).unwrap_or_default();
         let rects = view::pane_rects(
@@ -1865,6 +2564,9 @@ impl App {
 
     /// Visible sessions with their outer rects (card and header), from the current layout.
     fn pane_outers(&self) -> Vec<(SessionId, Rect)> {
+        if self.in_settings() {
+            return Vec::new();
+        }
         let tree = self.state.current_tree();
         let visible = tree.as_ref().map(layout::leaves).unwrap_or_default();
         let outers = view::pane_outers(
@@ -1878,6 +2580,9 @@ impl App {
     }
 
     fn divider_at(&self, x: f32, y: f32) -> Option<layout::Divider> {
+        if self.in_settings() {
+            return None;
+        }
         let tree = self.state.current_tree()?;
         let area = view::layout_area(
             self.size.0 as f32,
@@ -2135,7 +2840,7 @@ impl App {
     }
 
     fn mouse_button(&mut self, st: ElementState, button: MouseButton) {
-        if self.updater.dialog_open() {
+        if self.updater.popover_open() {
             if st == ElementState::Pressed && button == MouseButton::Left {
                 self.update_click();
             }
@@ -2144,12 +2849,6 @@ impl App {
         if self.palette.is_some() {
             if st == ElementState::Pressed && button == MouseButton::Left {
                 self.palette_click();
-            }
-            return;
-        }
-        if self.editor.is_some() {
-            if st == ElementState::Pressed && button == MouseButton::Left {
-                self.editor_click();
             }
             return;
         }
@@ -2174,6 +2873,9 @@ impl App {
 
     fn mouse_release(&mut self, btn: MouseBtn) {
         self.last_motion = None;
+        if btn == MouseBtn::Left && self.settings.as_ref().is_some_and(Settings::is_dragging) {
+            return self.finish_tree_drag();
+        }
         match self.held.clone() {
             Some(Held::Select) if btn == MouseBtn::Left => {
                 self.held = None;
@@ -2225,6 +2927,17 @@ impl App {
 
     fn mouse_press(&mut self, btn: MouseBtn) {
         self.last_motion = None;
+        let (cx, cy) = self.cursor;
+        if btn == MouseBtn::Left
+            && self.in_settings()
+            && self.settings.as_ref().and_then(Settings::asking).is_none()
+            && let Some(Hit::Settings(SettingsHit::TreeHandle(n))) = self.hit_at(cx, cy)
+        {
+            if let Some(s) = self.settings.as_mut() {
+                s.begin_drag(n);
+            }
+            return self.redraw();
+        }
         if btn == MouseBtn::Left && self.begin_chrome_drag() {
             self.update_cursor();
             return;
@@ -2296,11 +3009,8 @@ impl App {
 
     /// Highlights the link under the pointer while Ctrl is held (Shift means "select").
     fn update_hover(&mut self) {
-        let eligible = self.mods.ctrl
-            && !self.mods.shift
-            && self.palette.is_none()
-            && self.editor.is_none()
-            && self.held.is_none();
+        let eligible =
+            self.mods.ctrl && !self.mods.shift && self.palette.is_none() && self.held.is_none();
         let target = if eligible { self.pane_at() } else { None }.map(|(id, _, cell)| (id, cell));
         // The state drops the link on output or scroll; look again then, even in the same cell.
         if target == self.hover_probe && self.state.has_hover_link() == self.pointer_cursor {
@@ -2334,9 +3044,8 @@ impl App {
             Some(Held::Divider { axis, .. }) => Some(*axis),
             Some(_) => None,
             None if self.palette.is_some()
-                || self.editor.is_some()
                 || self.picker.is_some()
-                || self.updater.dialog_open() =>
+                || self.updater.popover_open() =>
             {
                 None
             }
@@ -2358,12 +3067,11 @@ impl App {
 
     fn pointer_moved(&mut self) {
         self.update_cursor();
-        if self.palette.is_some()
-            || self.editor.is_some()
-            || self.updater.dialog_open()
-            || self.picker.is_some()
-        {
+        if self.palette.is_some() || self.updater.popover_open() || self.picker.is_some() {
             return;
+        }
+        if self.settings.as_ref().is_some_and(Settings::is_dragging) {
+            return self.drag_tree();
         }
         self.update_hover();
         match &self.held {
@@ -2387,6 +3095,32 @@ impl App {
             }
             Some(Held::Dock { .. }) => self.redraw(),
             None => self.report_hover(),
+        }
+    }
+
+    /// A session row of the Settings tree is being dragged: the row under the pointer and the part
+    /// of it say where it would drop.
+    fn drag_tree(&mut self) {
+        let (x, y) = self.cursor;
+        let row = self.hits.iter().rev().find_map(|h| match h.hit {
+            Hit::Editor(EditorHit::Session(n)) if h.rect.contains(x, y) => {
+                Some((n, (y - h.rect.y) / h.rect.h.max(1.0)))
+            }
+            _ => None,
+        });
+        if let Some(s) = self.settings.as_mut() {
+            s.drag_over(row);
+        }
+        self.redraw();
+    }
+
+    /// The release of a tree drag: drops the session, or selects it when the pointer never moved.
+    fn finish_tree_drag(&mut self) {
+        let end = self.settings.as_mut().map(Settings::finish_drag);
+        match end {
+            Some(settings::Dragged::Click(n)) => self.editor_hit(EditorHit::Session(n)),
+            Some(settings::Dragged::Dropped) => self.settings_changed(),
+            _ => self.redraw(),
         }
     }
 
@@ -2493,7 +3227,10 @@ impl App {
             }
             return;
         }
-        if self.palette.is_some() || self.editor.is_some() || self.updater.dialog_open() {
+        if self.palette.is_some() || self.updater.popover_open() {
+            return;
+        }
+        if self.in_settings() && self.wheel_toml(delta) {
             return;
         }
         let Some((id, rect, (col, row))) = self.pane_at() else {
@@ -2542,15 +3279,61 @@ impl App {
         }
     }
 
+    /// Adds the Settings tab to the view model: its tab in the tab bar of every project, which
+    /// then shows no focused session while the tab has the focus, and its content.
+    fn settings_view(&mut self, vm: &mut view::vm::ViewModel) {
+        let Some(s) = self.settings.as_mut() else {
+            return;
+        };
+        let focused = s.is_focused();
+        if focused
+            && let Some((_, visible)) = view::settings_toml(
+                self.size.0 as f32,
+                self.size.1 as f32,
+                self.state.show_right_panel,
+                &self.cfg,
+            )
+        {
+            s.reveal_selection(visible);
+        }
+        let infos = self.state.infos();
+        let now = Instant::now();
+        let mut update = self.updater.view(now);
+        update.sessions = settings::running_names(&infos);
+        let update_available = matches!(update.state, UpdateState::Available { .. });
+        let state = &self.state;
+        let mut view = s.view(focused, &infos, update_available, &|g| {
+            state.project_color(g)
+        });
+        view.updates = s.updates_view(UpdatesView {
+            update,
+            checked_minutes: self.updater.checked_minutes(now),
+            check_enabled: self.config.check_updates,
+            focus: None,
+            error: None,
+        });
+        vm.settings = Some(view);
+        let bar = vm.tab_bar.get_or_insert_with(|| view::vm::TabBarView {
+            project: String::new(),
+            monogram: String::new(),
+            color: None,
+            tabs: Vec::new(),
+            preset: layout::Preset::Grid,
+            custom: false,
+        });
+        if focused {
+            for tab in &mut bar.tabs {
+                tab.focused = false;
+            }
+        }
+    }
+
     fn draw(&mut self) {
         let now = Instant::now();
         let mut vm = self.state.view_model(now);
         vm.palette = self.palette.as_ref().map(Palette::view);
-        vm.editor = self.editor.as_ref().map(|e| {
-            let running = self.state.declared_running(e.opened_name());
-            e.view(&running)
-        });
-        vm.update = self.updater.view();
+        self.settings_view(&mut vm);
+        vm.update = self.update_view(now);
         vm.drop_preview = self.drop_preview();
         vm.tab_insert = self
             .reordering_tab()
@@ -2745,6 +3528,11 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::KnownWorkspaces { want, list } => self.known_workspaces(want, list),
             UserEvent::EditorOpened { ticket, result } => self.editor_opened(ticket, result),
             UserEvent::EditorDistros { ticket, distros } => {
+                if ticket == self.editor_ticket
+                    && let Some(s) = self.settings.as_mut()
+                {
+                    s.set_distros(distros.clone());
+                }
                 if let Some(ed) = self.editor_for(ticket) {
                     ed.set_distros(distros);
                     self.redraw();
@@ -2752,6 +3540,16 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::EditorSaved { ticket, done } => self.editor_saved(ticket, *done),
             UserEvent::EditorReloaded { ticket, done } => self.editor_reloaded(ticket, *done),
+            UserEvent::Followed {
+                ticket,
+                path,
+                probe,
+            } => self.followed(ticket, &path, probe),
+            UserEvent::RestartPlan {
+                group,
+                names,
+                result,
+            } => self.restart_plan(&group, &names, result),
         }
     }
 
@@ -2777,17 +3575,26 @@ impl ApplicationHandler<UserEvent> for App {
             self.state.flash_deadline(now).map_or(tick, |d| d.min(tick))
         });
         let git = self.state.git_deadline(self.focused);
-        let wake = [tick, git, self.resize_deadline, self.layouts_save_due]
-            .into_iter()
-            .flatten()
-            .min();
+        self.tick_updates();
+        let wake = [
+            tick,
+            git,
+            self.resize_deadline,
+            self.layouts_save_due,
+            self.updater.installed_deadline(),
+            self.follow_due,
+            self.restarts.deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             // Sessions keep running in the host: no Kill, no Shutdown.
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.close_requested(event_loop),
             WindowEvent::Resized(size) => {
                 self.size = (size.width.max(1), size.height.max(1));
                 if let Some(r) = self.renderer.as_mut() {
@@ -2819,12 +3626,12 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some(key) = map_key(&event, self.mods) else {
                     return;
                 };
-                if self.updater.dialog_open() {
+                if self.updater.popover_open() {
                     self.update_key(&key);
                 } else if self.palette.is_some() {
                     self.palette_key(key);
-                } else if self.editor.is_some() {
-                    self.editor_key(key);
+                } else if self.in_settings() {
+                    self.settings_key(key);
                 } else if self.picker.is_some() {
                     self.picker_key(&key);
                 } else if self.state.search_open() {
@@ -2846,18 +3653,16 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Ime(Ime::Commit(_))
-                if self.updater.dialog_open() || self.picker.is_some() => {}
+                if self.updater.popover_open() || self.picker.is_some() => {}
             WindowEvent::Ime(Ime::Commit(s)) if self.palette.is_some() => {
                 if let Some(p) = self.palette.as_mut() {
                     p.insert_text(&s);
                 }
                 self.redraw();
             }
-            WindowEvent::Ime(Ime::Commit(s)) if self.editor.is_some() => {
-                if let Some(e) = self.editor.as_mut() {
-                    e.insert_text(&s);
-                }
-                self.redraw();
+            WindowEvent::Ime(Ime::Commit(s)) if self.in_settings() => {
+                self.settings_insert(&s);
+                self.settings_changed();
             }
             WindowEvent::Ime(Ime::Commit(s)) if self.state.search_open() => {
                 self.state.search_insert(&s);
@@ -2902,6 +3707,24 @@ impl ApplicationHandler<UserEvent> for App {
             _ => {}
         }
     }
+}
+
+/// The shortcuts that still work while the Settings tab is focused: the ones that do not act on
+/// a terminal.
+fn settings_shortcut(sc: Shortcut) -> bool {
+    matches!(
+        sc,
+        Shortcut::Palette
+            | Shortcut::OpenSettings
+            | Shortcut::NextSession
+            | Shortcut::PrevSession
+            | Shortcut::NewTabHere
+            | Shortcut::OpenAttention
+            | Shortcut::ToggleRightPanel
+            | Shortcut::ZoomIn
+            | Shortcut::ZoomOut
+            | Shortcut::ZoomReset
+    )
 }
 
 /// The known workspace to open for project `want`: the first one of that name.
@@ -2989,6 +3812,7 @@ mod tests {
                 .map(|n| editor_io::Known {
                     name: (*n).into(),
                     path: PathBuf::from(format!("/w/{n}/menel.toml")),
+                    color: None,
                 })
                 .collect(),
             dropped: Vec::new(),

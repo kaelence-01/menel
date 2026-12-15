@@ -30,27 +30,20 @@ use crate::view::vm::{
     ResourceRow, SessionRow, TabBarView, TabView, UpdateView, ViewModel, monogram, session_label,
 };
 
-/// How often the Git status of a shown session is asked again while the window has focus
-/// (ADR-0014 §4).
 const GIT_POLL: Duration = Duration::from_secs(5);
 
-/// How long a banner stays on the status line.
 const BANNER_TTL: Duration = Duration::from_secs(5);
-/// Deepest sidebar indent: three levels are shown, anything deeper sits at the third.
 const MAX_DEPTH: u8 = 2;
-/// Size requested for new sessions; the layout resizes them right after.
 const NEW_SESSION_SIZE: Size = Size {
     cols: 120,
     rows: 32,
 };
-/// CPU samples closer than this are not used to compute a percentage.
 const MIN_CPU_WINDOW: Duration = Duration::from_millis(50);
 
 /// Previous sample of MENEL's own processes, and the usage computed from it.
 #[derive(Debug, Default)]
 struct Overhead {
     prev: Option<(u64, Instant)>,
-    /// CPU percent of one core and resident bytes; set once two samples exist.
     usage: Option<(f32, u64)>,
 }
 
@@ -71,7 +64,6 @@ struct Drag {
 #[derive(Debug, Clone)]
 struct WorkspaceInfo {
     name: String,
-    /// Name of the session (in the workspace's group) that takes the focus, until it does.
     focus_on: Option<String>,
 }
 
@@ -79,9 +71,7 @@ struct WorkspaceInfo {
 /// project and folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Here {
-    /// A `menel.toml` shell value.
     pub shell: String,
-    /// Folder of the source session; `None` when it finished or has not reported one.
     pub cwd: Option<String>,
     /// `cwd` as displayed.
     pub shown: Option<String>,
@@ -95,27 +85,17 @@ pub struct Sess {
     pub last_seq: Option<u64>,
     pub attached: bool,
     pub size: Size,
-    /// Size the layout asked for, if any.
     desired: Option<Size>,
     pub title: Option<String>,
     pub cpu_pct: Option<f32>,
     pub rss: Option<u64>,
-    /// Last `cpu_pct` values, oldest first, at most `CPU_HISTORY`.
     cpu_history: VecDeque<f32>,
-    /// Previous CPU sample: accumulated milliseconds and when it arrived.
     last_cpu: Option<(u64, Instant)>,
-    /// Last grid built from the engine; rebuilt only when the engine reports changes.
     cache: Option<Arc<GridSnapshot>>,
-    /// The program rang the bell while the session was not focused; cleared on focus.
     bell: bool,
-    /// End of the bell flash, while the session is shown.
     flash_until: Option<Instant>,
-    /// OSC 52 copies from live output, not yet taken by the app.
     clipboard: Vec<String>,
-    /// Latest `GitStatus` answer; `None` outside a repository and before the first answer.
     git: Option<GitInfo>,
-    /// When `GitStatus` was last requested. `None` makes the next [`State::git_requests`] ask at
-    /// once: never asked, the folder changed, or the window regained focus.
     git_asked: Option<Instant>,
 }
 
@@ -152,71 +132,39 @@ impl Sess {
 
 /// Everything the UI knows.
 pub struct State {
-    /// Sessions by id.
     pub sessions: BTreeMap<SessionId, Sess>,
-    /// Detected agents.
     pub agents: BTreeMap<AgentId, AgentInfo>,
-    /// Open attention items.
     pub attention: BTreeMap<AttentionId, AttentionItem>,
-    /// Session with keyboard focus.
     pub focused: Option<SessionId>,
-    /// Layout per project, keyed by group name (`""` for the ungrouped sessions).
     layouts: BTreeMap<String, Layout>,
-    /// Explicit order of each project's top-level tabs, keyed like `layouts`. Tabs missing from it
-    /// follow by id; no entry means all by id.
     tab_order: BTreeMap<String, Vec<SessionId>>,
-    /// Saved layouts of projects with no sessions yet; they are written back untouched.
     unrestored: BTreeMap<String, SavedLayout>,
-    /// Saved layouts are waiting for the first full session list.
     restore_pending: bool,
-    /// Bumped by every layout change, so the app knows when to save.
     layouts_changed: u64,
-    /// Panes' area, gap and minimum pane size, as the last relayout measured them.
     area: Option<(Rect, f32, (f32, f32))>,
-    /// Whether the right panel is shown.
     pub show_right_panel: bool,
-    /// Connection to the host.
     pub host: HostStatus,
-    /// Transient status message and when it was set.
     pub banner: Option<(String, Instant)>,
-    /// `(group, name)` of the session this UI just asked for; the next `SessionCreated` with both
-    /// takes focus.
     pending_focus: Option<(Option<String>, String)>,
-    /// The focused pane when this UI asked for the session in `pending_focus`, and the side of it
-    /// the new tab lands on in a custom layout.
     pending_place: Option<(SessionId, Side)>,
-    /// A divider is being dragged: pane sizes are only recorded, not applied, until it ends.
     resize_frozen: bool,
-    /// Projects collapsed in the sidebar. UI only: not persisted, the host does not know them.
     collapsed: BTreeSet<String>,
-    /// Grid ids the renderer should forget.
     forgotten: Vec<u64>,
     /// Current mouse selection, drawn on its pane.
     pub selection: Option<Selection>,
     drag: Option<Drag>,
     workspace: Option<WorkspaceInfo>,
-    /// Index of the first session row shown in the sidebar.
     sidebar_scroll: usize,
-    /// Index of the first attention card shown.
     attention_scroll: usize,
-    /// Scrollback search; belongs to one session and closes when that session loses the focus or
-    /// its engine.
     search: Option<Search>,
-    /// Output reached the searched session since the matches were computed.
     search_stale: bool,
-    /// Link under the pointer, painted on its pane.
     hover_link: Option<(SessionId, Link)>,
-    /// Logical cores, to turn CPU percent of one core into a share of the machine.
     cores: u32,
     host_pid: Option<u32>,
     overhead: Overhead,
-    /// The user's home on this machine, to show a native session's folder as `~`.
     home: Option<String>,
-    /// The host announced [`FEATURE_GIT`]: only then is Git requested or drawn.
     git_enabled: bool,
-    /// Latest `GitBranches` answer of each session, replaced on every answer.
     git_branches: BTreeMap<SessionId, Branches>,
-    /// Git answers the app has not handled yet, oldest first.
     git_events: Vec<GitEvent>,
 }
 
@@ -224,7 +172,6 @@ pub struct State {
 /// switcher waits for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitEvent {
-    /// `GitBranches` arrived: [`State::git_branches`] has the list.
     Branches(SessionId),
     Done(SessionId, Result<String, GitError>),
 }
@@ -233,9 +180,7 @@ pub enum GitEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BusyAgent {
     pub kind: String,
-    /// The session it runs in, as the sidebar names it.
     pub session: String,
-    /// Waiting for the user instead of working.
     pub waiting: bool,
 }
 
@@ -1777,19 +1722,6 @@ impl State {
             .any(|s| s.info.declared && s.info.group.as_deref() == Some(group))
     }
 
-    /// Names of the declared sessions of project `group` that are booting or running.
-    pub fn declared_running(&self, group: &str) -> Vec<String> {
-        self.sessions
-            .values()
-            .filter(|s| {
-                s.info.declared
-                    && s.info.group.as_deref() == Some(group)
-                    && matches!(s.info.state, SessionState::Booting | SessionState::Running)
-            })
-            .map(|s| s.info.name.clone())
-            .collect()
-    }
-
     /// The host's description of every session, as `--workspace` compares them with a plan.
     pub fn infos(&self) -> Vec<SessionInfo> {
         self.sessions.values().map(|s| s.info.clone()).collect()
@@ -2389,7 +2321,7 @@ impl State {
             tab_insert: None,
             picker: None,
             // The workspace editor belongs to the app, like the palette.
-            editor: None,
+            settings: None,
         }
     }
 

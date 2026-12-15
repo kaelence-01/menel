@@ -5,10 +5,11 @@ use menel_ipc::msg::ProjectColor;
 use menel_render::{Icon, Rect, Rgba};
 
 use super::{
-    ButtonKind, badge, button, card, direction_picker, drop_preview, error_block, field_error,
-    field_hint, field_label, git_chip, icon_button, kbd, key_value_row, list_row, lockup, meter,
-    monogram, section_heading, segmented, select, sparkline, status_chip, status_mark, swatches,
-    tab, text_field,
+    ButtonKind, ChipKind, TreeDrop, badge, button, card, chip_button, direction_picker,
+    drop_preview, error_block, field_error, field_hint, field_label, git_chip, highlight_toml,
+    icon_button, kbd, key_value_row, list_row, lockup, meter, monogram, popover, popover_bordered,
+    section_heading, segmented, select, sparkline, status_chip, status_mark, swatches, switch, tab,
+    text_field, toml_view, tree_row,
 };
 use crate::view::canvas::{Canvas, Style, rect};
 use crate::view::theme::{
@@ -94,21 +95,27 @@ fn row_cy(c: &Canvas<'_>, body: Rect, i: usize) -> f32 {
 pub(crate) fn catalogue(c: &mut Canvas<'_>, area: Rect) {
     let margin = c.px(space::XL);
     let gap = c.px(size::GAP);
-    let col_w = ((area.w - 2.0 * margin - gap) / 2.0).max(0.0);
-    let (lx, rx) = (area.x + margin, area.x + margin + col_w + gap);
-    let (mut ly, mut ry) = (area.y + margin, area.y + margin);
+    let col_w = ((area.w - 2.0 * margin - 2.0 * gap) / 3.0).max(0.0);
+    let xs = [0.0, 1.0, 2.0].map(|i| area.x + margin + i * (col_w + gap));
+    let top = area.y + margin;
+    let (mut ay, mut by, mut cy) = (top, top, top);
 
-    ly = colours(c, lx, ly, col_w) + gap;
-    ly = statuses(c, lx, ly, col_w) + gap;
-    ly = meters(c, lx, ly, col_w) + gap;
-    ly = docking(c, lx, ly, col_w) + gap;
-    form(c, lx, ly, col_w);
+    ay = colours(c, xs[0], ay, col_w) + gap;
+    ay = statuses(c, xs[0], ay, col_w) + gap;
+    ay = meters(c, xs[0], ay, col_w) + gap;
+    ay = docking(c, xs[0], ay, col_w) + gap;
+    tree(c, xs[0], ay, col_w);
 
-    ry = text_roles(c, rx, ry, col_w) + gap;
-    ry = controls(c, rx, ry, col_w) + gap;
-    ry = tabs(c, rx, ry, col_w) + gap;
-    ry = rows_and_brand(c, rx, ry, col_w) + gap;
-    errors(c, rx, ry, col_w);
+    by = text_roles(c, xs[1], by, col_w) + gap;
+    by = controls(c, xs[1], by, col_w) + gap;
+    by = tabs(c, xs[1], by, col_w) + gap;
+    by = rows_and_brand(c, xs[1], by, col_w) + gap;
+    by = errors(c, xs[1], by, col_w) + gap;
+    popovers(c, xs[1], by, col_w);
+
+    cy = form(c, xs[2], cy, col_w) + gap;
+    cy = toml_panel(c, xs[2], cy, col_w) + gap;
+    settings_controls(c, xs[2], cy, col_w);
 }
 
 fn colours(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
@@ -426,6 +433,7 @@ fn form(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
         rect(body.x, at, field_w, field_h),
         "wsl:Ubuntu-22.04",
         false,
+        false,
     );
     let hint = field_hint(
         c,
@@ -453,5 +461,148 @@ fn form(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
         let row = rect(body.x, at + i as f32 * (field_h + gap), body.w, field_h);
         key_value_row(c, row, key, value, cell);
     }
+    r.y + r.h
+}
+
+/// A session tree: depth 0, 1 and 2, then each drop preview on a row.
+fn tree(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let rows: [(&str, u8, Option<Dot>, bool, TreeDrop); 7] = [
+        ("echo", 0, Some(Dot::Shell), true, TreeDrop::None),
+        ("api", 1, Some(Dot::Working), false, TreeDrop::None),
+        ("tests", 2, Some(Dot::Waiting), false, TreeDrop::None),
+        ("docs", 0, None, false, TreeDrop::None),
+        ("drop into", 1, Some(Dot::Ended), false, TreeDrop::Into),
+        ("drop before", 1, Some(Dot::Idle), false, TreeDrop::Before),
+        ("drop after", 1, Some(Dot::Done), false, TreeDrop::After),
+    ];
+    let (r, body) = framed(c, x, y, w, rows.len() as f32, "Session tree");
+    let h = c.px(ROW);
+    for (i, (label, depth, dot, selected, drop)) in rows.into_iter().enumerate() {
+        let row = rect(body.x, body.y + h * i as f32, body.w, h);
+        tree_row(c, row, label, depth, dot, selected, i == 0, drop);
+    }
+    r.y + r.h
+}
+
+/// The command-line chips, the switch in its states and a select in error.
+fn settings_controls(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let (r, body) = framed(c, x, y, w, 4.5, "Chips, switch and select");
+    let gap = c.px(space::M);
+    let kinds = [
+        ("v0.2.2 ready", ChipKind::Accent),
+        ("v0.3.0 · restarts", ChipKind::Warning),
+        ("↓ 61%", ChipKind::Progress),
+        ("✓ v0.2.2", ChipKind::Done),
+        ("Update failed", ChipKind::Failed),
+    ];
+    let mut right = body.x + body.w;
+    for (i, (label, kind)) in kinds.into_iter().enumerate() {
+        let cy = row_cy(c, body, usize::from(i >= 3));
+        if i == 3 {
+            right = body.x + body.w;
+        }
+        right = chip_button(c, right, cy, label, kind).x - gap;
+    }
+    let cy = row_cy(c, body, 2);
+    let mut sx = body.x;
+    for (label, on, focused) in [
+        ("on", true, false),
+        ("off", false, false),
+        ("focus", false, true),
+    ] {
+        let track = switch(c, sx + c.px(space::XS), cy, on, focused);
+        let tx = track.x + track.w + c.px(space::M);
+        sx = tx + c.text(tx, cy, label, text::META, None) + c.px(space::XXL);
+    }
+    let cy = row_cy(c, body, 3);
+    select(
+        c,
+        rect(
+            body.x,
+            cy - c.px(size::FIELD_H) / 2.0,
+            body.w.min(c.px(size::PALETTE_W / 2.0)),
+            c.px(size::FIELD_H),
+        ),
+        "ghost",
+        false,
+        true,
+    );
+    r.y + r.h
+}
+
+/// Two popovers over their chips: the default border and a WAITING one.
+fn popovers(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let (r, body) = framed(c, x, y, w, 5.0, "Popover");
+    let gap = c.px(space::XL);
+    let half = ((body.w - gap) / 2.0).max(0.0);
+    let cy = body.y + body.h - c.px(size::CHIP_H) / 2.0 - c.px(space::M);
+    for (i, (label, kind, title, border)) in [
+        ("v0.2.2 ready", ChipKind::Accent, "Update to v0.2.2", None),
+        (
+            "v0.3.0 · restarts",
+            ChipKind::Warning,
+            "Update to v0.3.0",
+            Some(WAITING),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let col = rect(body.x + i as f32 * (half + gap), body.y, half, body.h);
+        let anchor = chip_button(c, col.x + col.w, cy, label, kind);
+        let (pw, ph) = (c.px(size::POPOVER_W).min(col.w), c.px(ROW * 3.0));
+        let content = match border {
+            None => popover(c, anchor, pw, ph, col),
+            Some(b) => popover_bordered(c, anchor, pw, ph, col, b),
+        };
+        c.set_popup(true);
+        c.text(
+            content.x,
+            content.y + c.px(space::M),
+            title,
+            text::TITLE,
+            Some(content.w),
+        );
+        c.text(
+            content.x,
+            content.y + c.px(space::XXL) + c.px(space::XS),
+            "Your 3 sessions keep running",
+            text::META,
+            Some(content.w),
+        );
+        c.set_popup(false);
+    }
+    r.y + r.h
+}
+
+const SAMPLE_TOML: &str = "# Workspace of the echo project
+[workspace]
+name = \"echo\"
+color = \"lilac\"
+
+[[session]]
+name = \"api\"       # runs on start
+parent = \"echo\"
+shell = 'wsl:Ubuntu'
+env = { RUST_LOG = \"debug\", PORT = 8080 }
+notes = \"\"\"
+two lines
+\"\"\"
+autostart = true
+";
+
+/// A realistic workspace file with the `[[session]]` block marked and one line in error.
+fn toml_panel(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let lines = highlight_toml(SAMPLE_TOML);
+    let (r, body) = framed(c, x, y, w, 9.0, "TOML panel");
+    let h = c.px(size::FORM_LINE_H * 15.0 + 2.0 * space::S);
+    toml_view(
+        c,
+        rect(body.x, body.y, body.w, h),
+        &lines,
+        0,
+        Some((5, 11)),
+        Some(7),
+    );
     r.y + r.h
 }
