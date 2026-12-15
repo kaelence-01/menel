@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude
 pr: pending
-version: unreleased
+version: v0.3.1
 ---
 
 # Give each Settings tree test its own temp folder

@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude
 pr: pending
-version: unreleased
+version: v0.3.1
 ---
 
 # Settings: real drop-down selects, Linux workspace roots, in-pane editor
