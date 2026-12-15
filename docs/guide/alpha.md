@@ -347,6 +347,10 @@ check = true               # look for new releases automatically
 
 [editor]
 command = "code --wait"    # Open in pane ↗: program and args (else $EDITOR, then nano/notepad)
+
+[window]                   # planned (ADR-0020), not read yet
+title_bar = "integrated"   # integrated: tabs in the title bar | native: the system's, dark
+                           # default integrated on Windows and macOS; applies on next start
 ```
 
 A mistake in the file never keeps the app from opening: MENEL uses the defaults for what it

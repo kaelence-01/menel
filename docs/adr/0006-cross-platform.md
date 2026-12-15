@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-21
+- **Amended by:** [ADR-0020](0020-integrated-title-bar.md) (`menel-window`, 2026-12-15)
 
 ## Context
 
@@ -11,7 +12,9 @@ Retrofitting portability after the MVP would mean a rewrite.
 ## Decision
 
 - OS-specific code lives only in platform crates, behind traits: `menel-pty`, `menel-proc`,
-  `menel-ipc`, plus the probes in `menel-bench` and the Linux-only `menel-guest`.
+  `menel-ipc`, `menel-window` (the window frame, ADR-0020), plus the probes in `menel-bench` and
+  the Linux-only `menel-guest`. `menel-window` joins `scripts/check-portability.sh` when the
+  crate is created.
   `scripts/check-portability.sh` enforces this in CI.
 - CI compiles the workspace and runs portable tests on Windows, Linux and macOS from M0.
 - Full functional testing is required only on Windows + WSL2 until M6 (Linux) and M7 (macOS).
@@ -25,6 +28,7 @@ Retrofitting portability after the MVP would mean a rewrite.
 | Per-process metrics | Win32 APIs | `/proc` | `libproc` |
 | IPC | Named pipes | Unix domain sockets | Unix domain sockets |
 | GPU (`wgpu`) | Direct3D 12 | Vulkan (OpenGL fallback) | Metal |
+| Window frame (`menel-window`) | Integrated: no decorations, DWM border, caption hit-testing (winit patch 3) | Native, dark | Integrated: transparent title bar, native traffic lights |
 | Packaging | MSIX / winget | .deb, .rpm, AppImage / Flatpak | Signed and notarised .dmg |
 
 The Linux backend built for `menel-guest` (WSL2) is the base for native Linux and much of macOS.
