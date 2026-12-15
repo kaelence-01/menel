@@ -1,19 +1,25 @@
 # MENEL UI design system
 
 How MENEL's interface is built, and how to add to it without drifting from the identity. The
-decision is [ADR-0009](../adr/0009-ui-design-system.md); the brand itself is the Notion page
+decision is [ADR-0009](../adr/0009-ui-design-system.md), with the quiet surfaces of
+[ADR-0019](../adr/0019-quiet-surfaces.md); the brand itself is the Notion page
 *MENEL — Identidad de marca*; the approved target is the canvas *MENEL UI — propuesta de sistema
 de diseño*.
 
 ## Principles
 
-1. **The terminal is the content.** The terminal sits on VOID. The chrome around it stays
-   quiet, and the side panels can be hidden.
-2. **Cyan is functional.** CYAN marks focus, the one main action, links and the symbol. It is
-   never decoration.
-3. **A status is colour + shape + label**, all derived from one `Dot`. Nothing relies on colour
+1. **The terminal is the content.** Panes are the only surfaces in the window; the terminal
+   shares its pane's OBSIDIAN. The chrome around it stays quiet, and the side panels can be
+   hidden.
+2. **Separate by surface and space, not by outline.** The sidebar and the right column sit on
+   VOID with no card. Borders are kept for what needs them: fields, the focus outline, the drop
+   preview, error blocks and floating surfaces. Controls are fills, not outlines.
+3. **Cyan is functional.** CYAN marks focus, the one main action, links and the symbol. It is
+   never decoration, and it is used sparingly: a lone pane has no focus outline, and among
+   several the focused one has a 1 px `FOCUS_SOFT` line.
+4. **A status is colour + shape + label**, all derived from one `Dot`. Nothing relies on colour
    alone, and the UI must read in black and white.
-4. **Words in Inter, numbers and identifiers in JetBrains Mono, only the wordmark in Space
+5. **Words in Inter, numbers and identifiers in JetBrains Mono, only the wordmark in Space
    Grotesk.**
 5. **No decorative stars, gradients or glows** (brand rules).
 
@@ -30,10 +36,14 @@ de diseño*.
 ## Tokens
 
 - **Colours:**
-  - VOID, OBSIDIAN, NEBULA, NEBULA_2 for surfaces;
+  - VOID (window, `#101113`), OBSIDIAN (panes, cards, the active project block, `#17191C`),
+    ELEVATED (palette, switcher, popovers, dropdowns, sheets, `#1D2024`), NEBULA (hairlines,
+    selected rows, Secondary fills, `#22262B`) and NEBULA_2 (the selected segment, switch
+    tracks, `#2B3036`): neutral greys, no blue tint;
   - STAR and SILVER for text;
-  - DIM for inactive marks;
-  - CYAN as the accent;
+  - DIM for inactive marks, still 4.5:1 on every surface (a test checks STAR, SILVER and DIM on
+    VOID, OBSIDIAN and ELEVATED);
+  - CYAN as the accent, and FOCUS_SOFT (CYAN at about 60 %) for the focused pane's line;
   - WORKING, WAITING, DONE, FAILED and IDLE for status;
   - SCRIM behind dialogs;
   - the project palette (below).
@@ -44,7 +54,7 @@ de diseño*.
   test in `theme.rs` checks both). A project colour never replaces a status colour or shape, and
   focus stays CYAN. Fills and guide lines use it at low alpha (`project_tint`).
 - **Spacing** (`space`): 4, 6, 8, 10, 16, 24.
-- **Radius** (`radius`): CONTROL 4, CARD 6.
+- **Radius** (`radius`): CONTROL 6, CARD 8.
 - **Text roles** (`text`): BRAND, TITLE, BODY, LABEL, META, SECTION and DATA. Change only the
   colour of a role (`text::META.color(WAITING)`); if no role fits, add one to `theme.rs`.
 
@@ -71,8 +81,12 @@ get the height.
   and on the right the update chip (when there is something to say), the host status, MENEL's own
   usage and the Panel button. The Grid/Focus button left the command line: the tab
   bar replaces it.
+- The **right column** sits on VOID with no card: *Attention* on top, *Resources* below. The
+  attention list takes at most 60 % of the column, its items are OBSIDIAN with a left bar in the
+  item's colour; an empty list is one line (*Nothing needs you right now.*) and Resources moves up
+  under it.
 - The **tab bar** (`size::TAB_BAR_H`) sits above the panes ([ADR-0013](../adr/0013-project-layouts.md))
-  with a NEBULA line under it. From the left: the **project pill** (monogram tile and name in
+  with no line under it. From the left: the **project pill** (monogram tile and name in
   TITLE; *Sessions* without colour for the ungrouped project) and one **tab** per session of the
   project: status mark, name, `↳` before a sub-agent, STAR text and a CYAN underline when focused,
   SILVER otherwise. A tab that is not in the layout (hidden) is drawn in DIM, and keeps its status
@@ -80,7 +94,8 @@ get the height.
   tabs, the **Settings tab** (`⚙ Settings`, when open) is a view tab with no session (see
   [The Settings tab](#the-settings-tab)); a `+` after it opens a new tab in the project. On the
   right, the **preset switcher** (Focus, Main + stack,
-  Columns, Grid) with the current preset bordered in CYAN; a layout the user shaped by hand shows
+  Columns, Grid) as one segmented control: an OBSIDIAN track with the current preset on
+  NEBULA_2 in STAR; a layout the user shaped by hand shows
   a *Custom* mark before it and no preset selected. When the tabs do not fit, `+N` stands for
   those left out, earlier tabs first; the focused tab, the pill and the switcher always stay.
   `Ctrl+Shift+G` cycles the presets. Dragging a tab **along the bar** reorders the project's
@@ -111,8 +126,8 @@ get the height.
     **New tab here** on that side of the pane; `Esc` or a click elsewhere cancels, and no key
     reaches the terminal meanwhile.
 - The sidebar is headed **Projects** (with `+ New` for an ungrouped session) and holds one
-  **block** per project: a rounded card on a slightly lighter fill, with a NEBULA_2 border when
-  it holds the focused tab and a left edge in the project colour. The block header has a chevron
+  **block** per project, with no frame: the block that holds the focused tab is an OBSIDIAN
+  surface, and a coloured project has a left edge in its colour. The block header has a chevron
   (`▾` open, `▸` collapsed), the monogram tile, the name with `N tabs` in META, and a `+` that
   opens a new tab in that project. A project with declared sessions (from a `menel.toml`) also
   has a `⋯` left of the `+` that opens its workspace in Settings › Workspaces. An open block shows
@@ -123,12 +138,16 @@ get the height.
   mark per tab (eight at most, then `+N`) and no rows. Sessions without a project form the last
   block, **Sessions**, without colour, monogram or `+`. `▲ N more` and `▼ N more` count only rows
   of open blocks.
+- A **pane** is an OBSIDIAN surface with a NEBULA hairline; the terminal shares the surface and
+  the header has no divider. When more than one pane shows, the focused one has a 1 px
+  FOCUS_SOFT outline and the others show their name in SILVER; a lone pane has no outline. The
+  bell flash is a 2 px WAITING ring on any pane.
 - A **pane header** names its session from the fields: `group › name` in TITLE. A tab of a
-  project also has a top edge in the project colour (under the focus ring, which stays CYAN) and
-  a small monogram before the name. The window title a program sets (Claude Code puts a summary
+  project also has a top edge in the project colour and a small monogram before the name. The window title a program sets (Claude Code puts a summary
   of its conversation there) follows in META and never replaces the name. Then come the folder,
   the **Git chip** ([ADR-0014](../adr/0014-git-in-panes.md)), the status chip, the agent and the
-  metrics. A narrow pane drops the metrics first, then the agent, the program title, the Git chip
+  metrics. The status chip has no border or fill: the status mark and its word in SILVER. A
+  narrow pane drops the metrics first, then the agent, the program title, the Git chip
   and the folder; the monogram, the name and the status chip stay.
 - The **Git chip** (`git_chip`) has no border and reads `⎇ develop ●3 ↑1 ↓2`. `⎇` and the branch
   are SILVER (the branch in DATA, ellipsized past `size::GIT_LABEL_MAX_W`; a detached HEAD shows
@@ -315,7 +334,7 @@ VOID fill: border NEBULA, CYAN when focused, FAILED when in error (error wins ov
 - `field_label` (LABEL) above a field; `field_hint` (META, wrapped) and `field_error` (the same in
   FAILED) under it.
 - `select`: a field with a `▾` at the right, the closed state.
-- `dropdown`: the open list of a `select`, on the popup layer: an OBSIDIAN card with a NEBULA_2
+- `dropdown`: the open list of a `select`, on the popup layer: an ELEVATED card with a NEBULA
   border, as wide as the select and `space::XS` under it (above it when more rows fit there). One
   `size::FIELD_H` row per option in BODY; the highlighted one on a `list_row`, the select's value
   in CYAN. When the rows do not fit, the ones shown follow the highlight. The Settings tab draws
@@ -330,8 +349,8 @@ VOID fill: border NEBULA, CYAN when focused, FAILED when in error (error wins ov
   `drop_preview`, or *before* / *after* with a CYAN line on the top or bottom edge.
 - `toml_view`: read-only highlighted TOML lines, scrolled, with the selected session's block
   marked by a CYAN edge and a validation error line in FAILED.
-- `sheet`: the modal frame, still available for future modal dialogs. A SCRIM over the area, a
-  card inset by `space::XXL`, and the content rectangle inside it. The Settings tab does not use
+- `sheet`: the modal frame, still available for future modal dialogs. A SCRIM over the area, an
+  ELEVATED card inset by `space::XXL`, and the content rectangle inside it. The Settings tab does not use
   it.
 
 ## The version mark and the update chip
@@ -358,7 +377,8 @@ the update when the window closes. The old modal update dialog is gone.
 
 ## Adding or changing a screen
 
-1. Lay it out with `size` and `space` tokens. Cards are separated by `size::GAP`.
+1. Lay it out with `size` and `space` tokens. Regions are separated by `size::GAP`; a `card` is
+   an OBSIDIAN surface with no border, so do not add one to separate it.
 2. Anything drawn on top of a terminal pane (a dialog, a bar over a pane) goes to the popup
    layer: `c.set_popup(true)` before drawing it. The chrome layer is drawn under the terminal
    grids.

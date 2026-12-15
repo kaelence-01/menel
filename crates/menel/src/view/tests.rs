@@ -386,8 +386,9 @@ fn empty_state_messages() {
 }
 
 #[test]
-fn focused_pane_has_cyan_border_and_labels() {
+fn focused_pane_has_the_soft_focus_line_and_labels() {
     let vm = sample();
+    assert!(vm.panes.len() > 1);
     let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
     let ring = |c| {
         frame
@@ -395,7 +396,7 @@ fn focused_pane_has_cyan_border_and_labels() {
             .iter()
             .any(|r| r.border.map(|b| b.color) == Some(c))
     };
-    assert!(ring(CYAN));
+    assert!(ring(theme::FOCUS_SOFT));
     assert!(frame.texts.iter().any(|t| t.text == "PROJECTS"));
     assert!(frame.texts.iter().any(|t| t.text == "Attaching…"));
     assert!(frame.texts.iter().any(|t| t.text == "claude"));
@@ -787,8 +788,8 @@ fn palette_card_is_centred_and_clamped_to_narrow_windows() {
             .rects
             .iter()
             .find(|r| {
-                r.color == theme::OBSIDIAN
-                    && r.border.is_some_and(|b| b.color == theme::NEBULA_2)
+                r.color == theme::ELEVATED
+                    && r.border.is_some_and(|b| b.color == theme::NEBULA)
                     && r.rect.y == theme::size::PALETTE_TOP
             })
             .expect("palette card")
@@ -1325,20 +1326,21 @@ fn a_tab_insertion_mark_is_a_cyan_bar_as_high_as_a_tab() {
 }
 
 #[test]
-fn current_preset_has_a_cyan_border_unless_the_layout_is_custom() {
-    let cyan_borders = |custom: bool| {
+fn current_preset_is_selected_unless_the_layout_is_custom() {
+    let selected = |custom: bool| {
         let mut b = bar(vec![tab_view(1, "main", 0, false, true)]);
         b.custom = custom;
         let (frame, _) = build(&with_bar(b), W, H, &cfg(1.0), &mut measure);
         let n = frame
             .rects
             .iter()
-            .filter(|r| r.border.map(|b| b.color) == Some(CYAN))
+            .filter(|r| r.color == theme::NEBULA_2 && r.rect.h == theme::size::SEGMENT_H)
             .count();
         (n, frame.texts.iter().any(|t| t.text == "Custom"))
     };
-    assert_eq!(cyan_borders(false), (1, false));
-    assert_eq!(cyan_borders(true), (0, true));
+    // Other NEBULA_2 fills of that height may show; the selected preset adds exactly one.
+    let (on, off) = (selected(false), selected(true));
+    assert_eq!((on.0, on.1, off.1), (off.0 + 1, false, true));
 }
 
 #[test]

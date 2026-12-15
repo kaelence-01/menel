@@ -7,8 +7,8 @@ use menel_render::{GridLayer, Rect};
 use super::canvas::{Canvas, rect};
 use super::geometry::PaneGeom;
 use super::theme::{
-    CYAN, NEBULA, OBSIDIAN, SILVER, VOID, WAITING, format_mem, project_color, radius, size, space,
-    text,
+    CYAN, FOCUS_SOFT, NEBULA, OBSIDIAN, SILVER, WAITING, format_mem, project_color, radius, size,
+    space, text,
 };
 use super::ui::{git_chip, git_chip_width, monogram, status_chip, status_chip_width};
 use super::vm::{self, Hit, PaneView};
@@ -18,11 +18,12 @@ const TITLE_SHARE: f32 = 0.4;
 /// Share of the header the program's window title may take before it is ellipsized.
 const PROGRAM_TITLE_SHARE: f32 = 0.3;
 
-/// Draws one pane at `g`.
-pub(crate) fn draw(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, font_px: f32) {
+/// Draws one pane at `g`. `several` says more than one pane is shown: only then is the focused
+/// one outlined and the others' titles dimmed, since a lone pane is obviously the focused one.
+pub(crate) fn draw(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, font_px: f32, several: bool) {
     let o = g.outer;
     c.fill_bordered(o, OBSIDIAN, radius::CARD, NEBULA);
-    let (hh, chip) = header(c, p, o);
+    let (hh, chip) = header(c, p, o, several && !p.focused);
     if let Some((_, color)) = &p.project {
         // Inset by the corner radius so the edge stays inside the card's rounded top.
         let corner = c.px(radius::CARD);
@@ -37,9 +38,10 @@ pub(crate) fn draw(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, font_px: f32)
     let body = body_rect(c, o, hh);
     draw_body(c, p, g, body, font_px);
 
-    if p.flash || p.focused {
-        let ring = if p.flash { WAITING } else { CYAN };
-        c.ring(o, ring, radius::CARD, size::FOCUS_RING);
+    if p.flash {
+        c.ring(o, WAITING, radius::CARD, size::FOCUS_RING);
+    } else if p.focused && several {
+        c.ring(o, FOCUS_SOFT, radius::CARD, size::BORDER);
     }
     c.hit(o, Hit::Pane(p.session));
     // After the pane's own region, which covers the header, so the chip wins under the pointer.
@@ -48,21 +50,16 @@ pub(crate) fn draw(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, font_px: f32)
     }
 }
 
-/// Draws the header band and its divider; returns the band height in physical px and the
-/// clickable area of the Git chip, as tall as the band, when it is drawn.
-fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect) -> (f32, Option<Rect>) {
+/// Draws the header band, with no divider under it; returns the band height in physical px and
+/// the clickable area of the Git chip, as tall as the band, when it is drawn. A `dimmed` header
+/// (another pane has the focus) shows its title in SILVER.
+fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect, dimmed: bool) -> (f32, Option<Rect>) {
     let hh = c.px(size::PANE_HEADER_H).min(o.h);
-    let line = c.px(size::BORDER);
-    c.fill(
-        rect(
-            o.x + line,
-            o.y + hh - line,
-            (o.w - 2.0 * line).max(0.0),
-            line,
-        ),
-        NEBULA,
-        0.0,
-    );
+    let title_style = if dimmed {
+        text::TITLE.color(SILVER)
+    } else {
+        text::TITLE
+    };
 
     let pad = c.px(space::L);
     let gap = c.px(space::M);
@@ -77,7 +74,7 @@ fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect) -> (f32, Option<Rect>) {
         .map(|(group, color)| (vm::monogram(group), project_color(*color)));
     let tile_w = tile.as_ref().map_or(0.0, |_| c.px(size::BADGE) + gap);
     let title_w = c
-        .width(&p.title, text::TITLE)
+        .width(&p.title, title_style)
         .min(avail * TITLE_SHARE)
         .min((avail - gap - chip_w - tile_w).max(0.0));
     let kind = p
@@ -120,7 +117,7 @@ fn header(c: &mut Canvas<'_>, p: &PaneView, o: Rect) -> (f32, Option<Rect>) {
         x += monogram(c, x, cy, size::BADGE, letters, Some(*color)).w + gap;
     }
     if title_w > 0.0 {
-        x += c.text(x, cy, &p.title, text::TITLE, Some(title_w)) + gap;
+        x += c.text(x, cy, &p.title, title_style, Some(title_w)) + gap;
     }
     if let (true, Some(t), Some(w)) = (keep[2], program, program_w) {
         x += c.text(x, cy, t, text::META, Some(w)) + gap;
@@ -161,9 +158,8 @@ fn body_rect(c: &Canvas<'_>, o: Rect, hh: f32) -> Rect {
 }
 
 fn draw_body(c: &mut Canvas<'_>, p: &PaneView, g: &PaneGeom, body: Rect, font_px: f32) {
-    // Only the bottom corners follow the card: the top half is a square strip over the rounded fill.
-    c.fill(body, VOID, radius::CARD);
-    c.fill(rect(body.x, body.y, body.w, body.h / 2.0), VOID, 0.0);
+    // The terminal sits on the pane's own OBSIDIAN surface (its theme background matches), so
+    // the body needs no fill of its own.
 
     match &p.grid {
         Some(grid) => c.frame.grids.push(GridLayer {
@@ -199,7 +195,7 @@ mod tests {
     use menel_render::{FontRole, FontWeight, GridSnapshot, Rgb};
 
     use super::*;
-    use crate::view::theme::status_icon;
+    use crate::view::theme::{VOID, status_icon};
     use crate::view::vm::{Dot, GitChip};
 
     fn measure(t: &str, s: f32, _: FontRole, _: FontWeight, _: f32) -> f32 {
@@ -235,9 +231,13 @@ mod tests {
     }
 
     fn drawn(p: &PaneView, w: f32) -> menel_render::Frame {
+        drawn_among(p, w, false)
+    }
+
+    fn drawn_among(p: &PaneView, w: f32, several: bool) -> menel_render::Frame {
         let mut m = measure;
         let mut c = Canvas::new(1.0, VOID, &mut m);
-        draw(&mut c, p, &geom(w), 16.0);
+        draw(&mut c, p, &geom(w), 16.0, several);
         c.frame.clone()
     }
 
@@ -254,15 +254,35 @@ mod tests {
     }
 
     #[test]
-    fn ring_follows_focus_and_bell() {
+    fn focus_is_outlined_only_among_several_panes() {
         let mut p = pane();
-        assert!(drawn(&p, 600.0).overlay.is_empty());
+        assert!(drawn_among(&p, 600.0, true).overlay.is_empty());
         p.focused = true;
-        assert_eq!(drawn(&p, 600.0).overlay[0].border.unwrap().color, CYAN);
+        assert!(
+            drawn(&p, 600.0).overlay.is_empty(),
+            "a lone pane has no ring"
+        );
+        let ring = drawn_among(&p, 600.0, true).overlay[0].border.unwrap();
+        assert_eq!((ring.color, ring.width), (FOCUS_SOFT, size::BORDER));
+    }
+
+    #[test]
+    fn the_bell_rings_even_a_lone_pane() {
+        let mut p = pane();
+        p.focused = true;
         p.flash = true;
         let f = drawn(&p, 600.0);
         assert_eq!(f.overlay.len(), 1);
         assert_eq!(f.overlay[0].border.unwrap().color, WAITING);
+    }
+
+    #[test]
+    fn other_panes_dim_their_title_among_several() {
+        let title =
+            |f: &menel_render::Frame| f.texts.iter().find(|t| t.text == "build").unwrap().color;
+        let p = pane();
+        assert_eq!(title(&drawn_among(&p, 600.0, true)), SILVER);
+        assert_eq!(title(&drawn(&p, 600.0)), text::TITLE.color);
     }
 
     #[test]
@@ -347,7 +367,7 @@ mod tests {
     fn git_chip_opens_the_switcher_and_wins_over_the_pane_under_it() {
         let mut m = measure;
         let mut c = Canvas::new(1.0, VOID, &mut m);
-        draw(&mut c, &on_branch(pane()), &geom(600.0), 16.0);
+        draw(&mut c, &on_branch(pane()), &geom(600.0), 16.0, false);
         let chip = c
             .hits
             .iter()
@@ -359,7 +379,7 @@ mod tests {
         assert_eq!((r.y, r.h), (20.0, size::PANE_HEADER_H));
 
         let mut c = Canvas::new(1.0, VOID, &mut m);
-        draw(&mut c, &pane(), &geom(600.0), 16.0);
+        draw(&mut c, &pane(), &geom(600.0), 16.0, false);
         assert!(!c.hits.iter().any(|h| matches!(h.hit, Hit::GitChip(_))));
     }
 
@@ -436,8 +456,8 @@ mod tests {
     fn focus_ring_stays_cyan_on_a_grouped_pane() {
         let mut p = grouped();
         p.focused = true;
-        let f = drawn(&p, 600.0);
-        assert_eq!(f.overlay[0].border.unwrap().color, CYAN);
+        let f = drawn_among(&p, 600.0, true);
+        assert_eq!(f.overlay[0].border.unwrap().color, FOCUS_SOFT);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use menel_render::Rect;
 
 use super::canvas::{Canvas, rect};
-use super::theme::{CYAN, OBSIDIAN, SILVER, radius, size, space, text};
+use super::theme::{CYAN, ELEVATED, SILVER, radius, size, space, text};
 use super::vm::SearchView;
 
 pub(super) fn draw(c: &mut Canvas<'_>, s: &SearchView, pane: Rect) {
@@ -18,7 +18,7 @@ pub(super) fn draw(c: &mut Canvas<'_>, s: &SearchView, pane: Rect) {
         pane.y + c.px(size::PANE_HEADER_H) + inset,
     );
     // CYAN border: the bar holds the keyboard focus.
-    c.fill_bordered(rect(x, y, w, h), OBSIDIAN, radius::CONTROL, CYAN);
+    c.fill_bordered(rect(x, y, w, h), ELEVATED, radius::CONTROL, CYAN);
 
     let pad = c.px(space::L);
     let cy = y + h / 2.0;
