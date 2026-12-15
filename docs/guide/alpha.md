@@ -123,31 +123,67 @@ becomes `/home/x`).
 | `menel-cli down [dir\|name] [--forget]` | Kills the workspace's sessions, children first; `--forget` also removes them from the host |
 | `menel-cli git <id> [--json]` | Shows the Git state (branch, upstream, ahead/behind, changes) of a session's folder |
 
-### Edit a workspace from the window
-
-**Edit workspace…** in the palette (`Ctrl+Shift+P`), or the `⋯` on a project's header in the
-sidebar, opens a form over the panes with the project (name, colour, root, default shell) and
-its sessions (name, shell, folder, shell/agent/command, environment). **New workspace in
-folder…** opens the folder's `menel.toml`, or starts a new one there. **New workspace…** asks
-only for a name and starts `<name>.toml` in the workspaces folder. The form checks the file as
-you type and shows the first error at the bottom.
-
-- `Ctrl+S` saves. Comments, order and the M5 keys of the file are kept. If the file changed on
-  disk meanwhile, choose **Reload** or **Overwrite**.
-- `Ctrl+Enter` (**Save and start**) saves and starts the declared sessions that are not running,
-  like `--workspace`. Running sessions keep their old settings until you restart them; the form
-  says how many.
-- `Esc` closes, asking first when there are unsaved changes. The terminals keep running under
-  the form, but get no keys or clicks while it is open.
-
 MENEL remembers the files it opened (`--workspace` included) in `ui-state.toml`, up to 20, and
 forgets those that are gone.
+
+## Settings
+
+`Ctrl+,` (or **Settings** in the palette) opens a **Settings** tab after the session tabs. It has
+no shell of its own: the terminals keep running while it is open, and a click on a session tab or
+a sidebar row, or `Ctrl+Tab`, goes back to them with what you typed still there. `×` closes it,
+asking first when there are unsaved changes. A segmented control switches between **Workspaces**,
+**Updates** and **General**.
+
+### Workspaces
+
+The left column lists the workspaces in the workspaces folder and the files MENEL knows, with
+their colour and whether their sessions run. Select one to edit it in the centre; the TOML that
+**Save** would write is on the right, read-only.
+
+- **Save open tabs as workspace** asks for a name and turns the running sessions of the focused
+  project into a new file in the workspaces folder. Saving adopts them without restarting them.
+- **Add or change a session:** select the workspace, click **+ Add session**, and fill Name,
+  Shell, Folder, Runs and Environment (or edit the workspace's own name, colour, root and default
+  shell by selecting its header row).
+- **Nest sessions:** drag a session by its handle (six dots) onto another row to make it a child,
+  or drop it between rows to place it at that level. The **Parent** select does the same from the
+  keyboard, and so do `Alt+→` (nest under the session above) and `Alt+←` (move up a level) with
+  the tree focused. `Esc` cancels a drag.
+- **Open in pane ↗** opens the file in a new tab running your editor: `[editor] command` in
+  `config.toml`, else `$EDITOR`, else `nano` in WSL and `notepad` native. Edit the TOML there by
+  hand; the form follows the file on disk.
+- **Save** (`Ctrl+S`) writes the file, keeping comments, order and the M5 keys. **Save and start**
+  (`Ctrl+Enter`) also starts the declared sessions that are not running. A running session keeps
+  its old settings until you restart it; the footer offers **Restart now** or **Restart changed
+  (N)**. If the file changed on disk, choose **Reload** or **Overwrite**.
+
+The old **Edit workspace…**, **New workspace…**, **New workspace in folder…**, **Save as
+workspace…** and **Add to workspace…** actions, and a project's `⋯`, now open this section.
+
+### General
+
+Font family, font size, default shell, editor command and the switches *Warn before pasting
+several lines*, *Copy on select* and *Check for updates*, with the `config.toml` that **Save**
+would write beside the form. Saving writes only the keys that changed and keeps your comments.
+Font family, font size and the default shell apply after a restart; the switches take effect
+when you save.
+
+### Updates
+
+The version in the brand band opens **Settings › Updates**. The chip in the command line, left of
+the host status, says what is available: `v0.2.3 ready`, `v0.3.0 · restarts`, `↓ 61%` or
+`Installing…`, `✓ v0.2.3` after a new version starts, or `Update failed`. Click the chip for the
+release summary, which sessions keep running or will end, and **Update**, **Later** or
+**Details** (or **Update now**, **On close** or **Details** when the release restarts the host).
+An *On close* update installs when you close the window. In Settings › Updates you can also
+**Check now** and turn the automatic check off.
 
 ## Keys
 
 | Keys | Action |
 | --- | --- |
 | Ctrl+Shift+P | Command palette: every action below, plus sessions with another shell, in a folder or from a profile |
+| Ctrl+, | Settings: workspaces, updates and general |
 | Ctrl+Shift+T | New tab here (same project and folder as the focused tab) |
 | Ctrl+Shift+D | Split the focused pane: a picker asks on which side the new tab opens |
 | Ctrl+Shift+W, twice within 3 s | Kill the focused session |
@@ -171,8 +207,9 @@ forgets those that are gone.
 
 Selecting text with the mouse (drag, double-click for a word, triple-click for a line) copies it
 when you release the button, and the status line says how many lines were copied. The selection
-stays highlighted. Turn it off with `copy_on_select = false` under `[selection]` in the config
-file; Ctrl+Shift+C, Ctrl+Insert and right click still copy.
+stays highlighted. Turn it off with the *Copy on select* switch in Settings › General (or
+`copy_on_select = false` under `[selection]` in the config file); Ctrl+Shift+C, Ctrl+Insert and
+right click still copy.
 
 ### Links
 
@@ -198,8 +235,8 @@ most once a second.
 Pasting text with line breaks into a program that does not use bracketed paste (a plain shell
 prompt, for example) would run each line as a command, so MENEL asks first: **Paste N lines**
 (Enter) or **Cancel** (Esc). Shells with bracketed paste (bash 5.1+, zsh, PowerShell 7 with
-PSReadLine) receive the paste directly. Turn the question off with `warn_multiline = false`
-under `[paste]` in the config file.
+PSReadLine) receive the paste directly. Turn the question off with *Warn before pasting several
+lines* in Settings › General (or `warn_multiline = false` under `[paste]` in the config file).
 
 ### Search
 
@@ -276,8 +313,9 @@ Besides the shortcuts above it has:
   there. Windows paths work in WSL sessions too (`C:\src` becomes `/mnt/c/src`). `~` is your
   home on either side, and a relative path is taken from your home.
 - **Reload config**: reads the config file again (font, size, default shell, profiles).
-- **Edit workspace…** and **New workspace in folder…**: see
-  [Edit a workspace from the window](#edit-a-workspace-from-the-window).
+- **Settings**, **Settings: Workspaces**, **Settings: Updates** and **Settings: General**: open
+  the Settings tab (see [Settings](#settings)). The old workspace actions (*Edit workspace…*,
+  *New workspace…*, *Save as workspace…*) also land there.
 
 ## Config file
 
@@ -303,13 +341,21 @@ warn_multiline = true      # ask before pasting several lines without bracketed 
 
 [selection]
 copy_on_select = true      # copy a mouse selection as soon as it is made
+
+[updates]
+check = true               # look for new releases automatically
+
+[editor]
+command = "code --wait"    # Open in pane ↗: program and args (else $EDITOR, then nano/notepad)
 ```
 
 A mistake in the file never keeps the app from opening: MENEL uses the defaults for what it
 cannot read and says why on the status line. Unknown keys are reported and ignored. After editing
-it, run **Reload config** from the palette. The zoom is remembered between runs in
-`ui-state.toml`, next to `config.toml` (MENEL never rewrites your `config.toml`). Ctrl+0 or
-**Reload config** goes back to the configured size and forgets the zoom.
+it by hand, run **Reload config** from the palette; you can also change the same values in
+Settings › General and save there. Settings writes only the keys you changed, through
+`toml_edit`, so your comments and the rest of the file stay as they are. The zoom is remembered
+between runs in `ui-state.toml`, next to `config.toml`. Ctrl+0 or **Reload config** goes back to
+the configured size and forgets the zoom.
 
 The default shell applies to new sessions from the UI. Workspaces keep their own: the `shell`
 of each session in `menel.toml`, or its `[defaults]`.

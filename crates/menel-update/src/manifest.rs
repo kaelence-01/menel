@@ -9,6 +9,9 @@ pub struct Manifest {
     pub tag: String,
     pub protocol: u16,
     pub assets: Vec<Asset>,
+    /// Short lines taken from the release card; absent in manifests older than ADR-0017.
+    #[serde(default)]
+    pub summary: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +33,12 @@ pub struct Release {
     pub archive_url: String,
     /// `https://github.com/kaelence-01/menel/releases/tag/{tag}`
     pub notes_url: String,
+    /// At most [`MAX_SUMMARY_LINES`] trimmed, non-empty lines; empty when the manifest has none.
+    pub summary: Vec<String>,
 }
+
+/// Most summary lines a [`Release`] keeps.
+pub const MAX_SUMMARY_LINES: usize = 5;
 
 impl Release {
     /// True when the release speaks another IPC protocol, so the running host must be stopped.
@@ -90,6 +98,13 @@ pub fn release_from(
         ),
         notes_url: format!("https://github.com/{REPO}/releases/tag/{}", m.tag),
         asset: asset.clone(),
+        summary: m
+            .summary
+            .iter()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .take(MAX_SUMMARY_LINES)
+            .collect(),
     }))
 }
 
@@ -110,6 +125,7 @@ mod tests {
                 sha256: sha.into(),
                 size: 10,
             }],
+            summary: Vec::new(),
         }
     }
 
@@ -129,6 +145,33 @@ mod tests {
             parse_manifest("{not json"),
             Err(UpdateError::BadManifest(_))
         ));
+    }
+
+    #[test]
+    fn summary_is_optional_in_the_manifest() {
+        let json = format!(
+            r#"{{"version":"0.2.0","tag":"v0.2.0","protocol":2,"assets":[{{"platform":"windows-x86_64","name":"a.zip","sha256":"{SHA}","size":5}}]}}"#
+        );
+        assert!(parse_manifest(&json).unwrap().summary.is_empty());
+        let with = json.replace(r#""protocol":2"#, r#""protocol":2,"summary":["a","b"]"#);
+        assert_eq!(parse_manifest(&with).unwrap().summary, ["a", "b"]);
+    }
+
+    #[test]
+    fn release_summary_is_capped_trimmed_and_without_blanks() {
+        let mut m = manifest("0.2.0", "v0.2.0", SHA);
+        m.summary = ["  one ", "", "two", "   ", "three", "four", "five", "six"]
+            .map(String::from)
+            .to_vec();
+        let r = release_from(&m, v("0.1.0"), "windows-x86_64")
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.summary, ["one", "two", "three", "four", "five"]);
+        m.summary = (1..=9).map(|i| format!("l{i}")).collect();
+        let r = release_from(&m, v("0.1.0"), "windows-x86_64")
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.summary, ["l1", "l2", "l3", "l4", "l5"]);
     }
 
     #[test]

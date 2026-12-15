@@ -298,18 +298,37 @@ pub struct ViewModel {
     pub tab_insert: Option<f32>,
     /// The pane over which the split direction picker is open.
     pub picker: Option<SessionId>,
-    /// The workspace editor sheet over the centre area, below the palette.
-    pub editor: Option<EditorView>,
+    /// The Settings tab (ADR-0017): its tab in the tab bar while it is open, and the centre area
+    /// instead of the panes while it is focused.
+    pub settings: Option<SettingsView>,
 }
 
-/// The version mark next to the wordmark and the update dialog (ADR-0010). The app fills it in.
+/// The version mark next to the wordmark, the update chip in the command line and its popover
+/// (ADR-0017 §5). The app fills it in.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UpdateView {
     /// This build's version without "v", e.g. "0.1.0". Empty: no mark is drawn.
     pub current: String,
     pub state: UpdateState,
-    /// The dialog is open. Only drawn in `Available` and `Failed`.
-    pub dialog: bool,
+    /// The popover is open. Only drawn while there is a chip.
+    pub popover: bool,
+    /// What the known release brings.
+    pub release: Option<ReleaseInfo>,
+    /// The user chose to install when MENEL closes (only for a release that restarts the host).
+    pub on_close: bool,
+    /// Names of the sessions that are booting or running.
+    pub sessions: Vec<String>,
+    /// The version just installed, while the Installed chip is shown.
+    pub installed: Option<String>,
+}
+
+/// The parts of a release the update UI shows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReleaseInfo {
+    /// At most five short lines; empty when the manifest has none.
+    pub summary: Vec<String>,
+    /// Size of the download in bytes.
+    pub size: u64,
 }
 
 /// Where the update flow is. Versions are written without "v".
@@ -452,13 +471,14 @@ pub enum EditorHit {
     Colour(Option<ProjectColor>),
     /// Select the session at this index of the list.
     Session(usize),
+    /// Select the workspace itself: the form shows its project fields.
+    Header,
     Save,
     SaveAndStart,
-    Close,
-    /// The "Discard" button of the unsaved-changes question.
-    Discard,
-    /// The "Keep editing" button of the unsaved-changes question.
-    KeepEditing,
+    /// "Restart now": restart the selected running session with its saved declaration.
+    RestartSelected,
+    /// "Restart changed (N)": restart every running session whose declaration changed.
+    RestartChanged,
 }
 
 /// The value of a select: the label of the chosen option and, for "Other…", the text typed next
@@ -474,8 +494,8 @@ pub struct ChoiceView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionItem {
     pub name: String,
-    /// What the list shows: `name`, behind `↳ ` for a child.
-    pub label: String,
+    /// Levels below the root in the session tree (0 for a root).
+    pub depth: u8,
     /// A declared session of this name is running in the host.
     pub running: bool,
     pub error: bool,
@@ -530,7 +550,8 @@ pub struct StatusLine {
     pub kind: StatusKind,
 }
 
-/// The workspace editor sheet (ADR-0015).
+/// The form of the selected workspace (ADR-0015), drawn in the centre column of the Settings
+/// tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorView {
     /// While the file loads, the sheet shows this instead of the form.
@@ -545,17 +566,219 @@ pub struct EditorView {
     pub caret: usize,
     pub project: ProjectForm,
     pub sessions: Vec<SessionItem>,
+    /// The workspace's own row is selected, not a session: the form shows `project`.
+    pub header: bool,
     pub selected: Option<usize>,
     pub detail: Option<SessionForm>,
     pub status: StatusLine,
     /// "N running sessions keep their old settings until restarted."; empty when none do.
     pub note: String,
+    /// The selected session is running with an older declaration: the note offers "Restart now".
+    pub restart_selected: bool,
+    /// Running sessions whose saved declaration differs from what they were started with.
+    pub restart_changed: usize,
     /// The file changed on disk: the status line offers Reload and Overwrite.
     pub conflict: bool,
-    /// The unsaved-changes question is open.
-    pub confirm_discard: bool,
-    /// Saving is in progress: the sheet takes no input.
+    /// Saving is in progress: the form takes no input.
     pub saving: bool,
+    /// The file as the draft would write it; the last text that rendered while the draft is
+    /// invalid.
+    pub toml: String,
+    /// The line of `toml` an error is about, when the message names one.
+    pub toml_error_line: Option<usize>,
+}
+
+/// A part of the Settings tab, chosen with the segmented control at the top of its left column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    Workspaces,
+    Updates,
+    General,
+}
+
+impl SettingsSection {
+    pub const ALL: [Self; 3] = [Self::Workspaces, Self::Updates, Self::General];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Workspaces => "Workspaces",
+            Self::Updates => "Updates",
+            Self::General => "General",
+        }
+    }
+}
+
+/// What a click on a control of the Settings tab outside the workspace form does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsHit {
+    Section(SettingsSection),
+    /// "Check now" of the Updates section.
+    CheckNow,
+    /// The `[updates] check` switch.
+    ToggleCheck,
+    /// "All release notes": the GitHub Releases page.
+    AllNotes,
+    /// Open the workspace at this index of [`WorkspacesView::rows`].
+    Workspace(usize),
+    NewWorkspace,
+    SaveOpenTabs,
+    /// "Open in pane ↗" of the TOML column: the file of the section in a new session.
+    OpenInPane,
+    /// The handle of the tree row of this session: a press starts a drag.
+    TreeHandle(usize),
+    /// On a narrow window: show the TOML (true) or the form (false) in the centre column.
+    ShowToml(bool),
+    /// A control of the General form.
+    General(GeneralField),
+    /// "Save" of the General form.
+    GeneralSave,
+    /// The "Discard" button of the unsaved-changes question.
+    Discard,
+    /// The "Keep editing" button of the unsaved-changes question.
+    KeepEditing,
+}
+
+/// A workspace of the tree in the Settings tab's left column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRow {
+    pub name: String,
+    pub color: ProjectColor,
+    /// Booting or running host sessions of the workspace's project.
+    pub running: usize,
+}
+
+/// The right column: the file as it would be saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TomlPanel {
+    /// The file's name.
+    pub file: String,
+    pub text: String,
+    /// First line shown.
+    pub scroll: usize,
+    /// First and last line of the selected session's block, inclusive.
+    pub mark: Option<(usize, usize)>,
+    pub error_line: Option<usize>,
+}
+
+/// A control of the General form that can take the keyboard focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneralField {
+    FontFamily,
+    FontSize,
+    Shell,
+    ShellOther,
+    WarnMultiline,
+    CopyOnSelect,
+    CheckUpdates,
+    EditorCommand,
+    Reload,
+    Overwrite,
+}
+
+/// Which fields of the General form only apply after a restart of MENEL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RestartFields {
+    pub font_family: bool,
+    pub font_size: bool,
+    pub shell: bool,
+}
+
+/// The General form (ADR-0017 §4) and its TOML.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeneralView {
+    pub path: String,
+    pub focus: GeneralField,
+    pub caret: usize,
+    pub font_family: String,
+    /// The size as typed.
+    pub font_size: String,
+    pub size_error: bool,
+    pub shell: ChoiceView,
+    pub warn_multiline: bool,
+    pub copy_on_select: bool,
+    pub check_updates: bool,
+    pub editor_command: String,
+    /// What the empty editor field says: the command MENEL would use.
+    pub editor_hint: String,
+    pub restart: RestartFields,
+    pub status: StatusLine,
+    /// The file changed on disk while the form has unsaved edits.
+    pub conflict: bool,
+    pub toml: TomlPanel,
+}
+
+/// The General section: its form, or why there is none.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GeneralState {
+    Failed(String),
+    Ready(Box<GeneralView>),
+}
+
+/// Where a dragged tree row would land: the row under the pointer and the part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeZone {
+    Into,
+    Before,
+    After,
+}
+
+/// A drag of a session row in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeDrag {
+    /// Index of the dragged session in [`EditorView::sessions`].
+    pub session: usize,
+    /// Where it would drop: a session index and the part of its row. `None` over no valid row.
+    pub target: Option<(usize, TreeZone)>,
+}
+
+/// The Workspaces section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspacesView {
+    pub rows: Vec<WorkspaceRow>,
+    /// The row of `rows` that is open: unfolded into its sessions, with its form in the centre.
+    pub open: Option<usize>,
+    pub editor: Option<EditorView>,
+    pub toml: TomlPanel,
+}
+
+/// A control of the Updates section that takes the keyboard focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatesFocus {
+    CheckNow,
+    Switch,
+    UpdateNow,
+    Notes,
+}
+
+/// The Updates section.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UpdatesView {
+    pub update: UpdateView,
+    /// Whole minutes since the last check answered; `None` before the first one.
+    pub checked_minutes: Option<u64>,
+    /// `[updates] check`.
+    pub check_enabled: bool,
+    pub focus: Option<UpdatesFocus>,
+    /// Why `config.toml` could not be written.
+    pub error: Option<String>,
+}
+
+/// The Settings tab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsView {
+    /// The tab has the focus: it fills the layout area.
+    pub focused: bool,
+    pub section: SettingsSection,
+    /// A release is available: a CYAN dot on the Updates segment.
+    pub update_available: bool,
+    /// The unsaved-changes question is open.
+    pub discard: bool,
+    pub workspaces: WorkspacesView,
+    pub updates: UpdatesView,
+    pub general: GeneralState,
+    /// On a narrow window the centre column shows the TOML instead of the form.
+    pub centre_toml: bool,
+    pub drag: Option<TreeDrag>,
 }
 
 /// One line of the palette.
@@ -605,15 +828,29 @@ pub enum Hit {
     GitChip(SessionId),
     /// The `⋯` button of a declared project's header: edit its `menel.toml`.
     EditWorkspace(String),
-    /// A control of the workspace editor sheet.
+    /// A control of the workspace form in the Settings tab.
     Editor(EditorHit),
-    /// Click on the version mark: open the update dialog.
-    UpdateOpen,
-    /// The dialog's Update or Retry button.
+    /// A control of the Settings tab outside the form.
+    Settings(SettingsHit),
+    /// The Settings tab of the tab bar: focus it.
+    SettingsTab,
+    /// The `×` of the Settings tab.
+    CloseSettings,
+    /// Click on the version mark: open Settings › Updates.
+    VersionMark,
+    /// The update chip in the command line: open or close its popover.
+    UpdateChip,
+    /// The card of the popover: swallows clicks so they do not close it.
+    UpdatePopover,
+    /// Update, Update now or Retry.
     UpdateConfirm,
-    /// The dialog's Later or Close button, or a click outside its card.
+    /// Later, or a click outside the popover.
     UpdateLater,
-    /// The dialog's link to the release notes.
+    /// On close: install when the window closes.
+    UpdateOnClose,
+    /// Details or What's new: open Settings › Updates.
+    UpdateDetails,
+    /// The link to the release notes of the known release.
     UpdateNotes,
 }
 

@@ -1,17 +1,15 @@
-//! The workspace editor sheet (ADR-0015): a form over the centre area, below the tab bar. It
-//! draws what `editor::Editor::view` describes and registers one hit per control; the terminals
-//! keep running under the SCRIM.
+//! The workspace form (ADR-0015) in the centre column of the Settings tab (ADR-0017): the
+//! workspace's own fields or the selected session's, with the status line and the Save buttons
+//! under them. It draws what `editor::Editor::view` describes and registers one hit per control.
 
 use menel_render::Rect;
 
 use super::canvas::{Canvas, rect};
-use super::theme::{CYAN, DIM, FAILED, NEBULA, SCRIM, SILVER, WAITING, radius, size, space, text};
+use super::theme::{DIM, FAILED, NEBULA, SILVER, WAITING, size, space, text};
 use super::ui::{self, ButtonKind};
 use super::vm::{
     ChoiceView, Dot, EditorField, EditorHit, EditorView, Hit, SessionForm, StatusKind,
 };
-
-const HINT: &str = "Tab next field · Ctrl+S save · Ctrl+Enter save and start · Esc close";
 
 /// Heights and gaps of the form, in physical px.
 #[derive(Clone, Copy)]
@@ -46,7 +44,9 @@ fn hit(c: &mut Canvas<'_>, r: Rect, h: EditorHit) {
     c.hit(r, Hit::Editor(h));
 }
 
-/// The draw state shared by the parts of the sheet.
+const RESTART_NOW: &str = "Restart now";
+
+/// The draw state shared by the parts of the form.
 struct Form<'a> {
     e: &'a EditorView,
     m: Metrics,
@@ -78,8 +78,8 @@ impl Form<'_> {
         hit(c, r, EditorHit::Field(field));
     }
 
-    fn select(&self, c: &mut Canvas<'_>, r: Rect, field: EditorField, value: &str) {
-        ui::select(c, r, value, self.focused(field));
+    fn select(&self, c: &mut Canvas<'_>, r: Rect, field: EditorField, value: &str, error: bool) {
+        ui::select(c, r, value, self.focused(field), error);
         hit(c, r, EditorHit::Field(field));
     }
 
@@ -93,18 +93,70 @@ impl Form<'_> {
         other: EditorField,
     ) {
         let Some(typed) = &v.other else {
-            return self.select(c, r, select, &v.label);
+            return self.select(c, r, select, &v.label, false);
         };
         let half = ((r.w - self.m.gap) / 2.0).max(0.0);
-        self.select(c, rect(r.x, r.y, half, r.h), select, &v.label);
+        self.select(c, rect(r.x, r.y, half, r.h), select, &v.label, false);
         let at = rect(r.x + half + self.m.gap, r.y, half, r.h);
         self.text(c, at, other, typed, "program", v.error);
     }
 }
 
-/// Draws the sheet over `area`.
+/// Fields in one column, or two when the form is wide enough.
+struct Grid {
+    x: f32,
+    y: f32,
+    cols: usize,
+    col_w: f32,
+    gap: f32,
+    row_h: f32,
+}
+
+impl Grid {
+    fn new(c: &Canvas<'_>, m: &Metrics, x: f32, y: f32, w: f32) -> Self {
+        let cols: usize = if w >= c.px(size::SETTINGS_PAIR_W) {
+            2
+        } else {
+            1
+        };
+        Self {
+            x,
+            y,
+            cols,
+            col_w: ((w - (cols - 1) as f32 * m.wide_gap) / cols as f32).max(0.0),
+            gap: m.wide_gap,
+            row_h: m.cell_h() + m.group,
+        }
+    }
+
+    fn at(&self, i: usize) -> (f32, f32) {
+        (
+            self.x + (i % self.cols) as f32 * (self.col_w + self.gap),
+            self.y + (i / self.cols) as f32 * self.row_h,
+        )
+    }
+
+    /// The first cell after the rows that `n` cells fill.
+    fn next_row(&self, n: usize) -> usize {
+        n.div_ceil(self.cols) * self.cols
+    }
+
+    /// Where the rows that `n` cells fill end.
+    fn bottom(&self, n: usize) -> f32 {
+        self.y + n.div_ceil(self.cols) as f32 * self.row_h
+    }
+}
+
+/// Draws the form card over `area`.
 pub(super) fn draw(c: &mut Canvas<'_>, e: &EditorView, area: Rect) {
-    let inner = ui::sheet(c, area);
+    ui::card(c, area);
+    let pad = c.px(space::XL);
+    let inner = rect(
+        area.x + pad,
+        area.y + pad,
+        (area.w - 2.0 * pad).max(0.0),
+        (area.h - 2.0 * pad).max(0.0),
+    );
     let m = Metrics::new(c);
     let form = Form { e, m };
 
@@ -115,17 +167,25 @@ pub(super) fn draw(c: &mut Canvas<'_>, e: &EditorView, area: Rect) {
         c.text_centred(inner.x, inner.w, cy, text, text::META);
         return;
     }
-    let mut y = top;
-    y = project(c, &form, inner.x, y, inner.w);
-    y += m.group;
-    sessions(c, &form, inner.x, y, inner.w, footer_top - m.group);
-    if e.confirm_discard {
-        discard(c, inner);
+    let bottom = footer_top - m.group;
+    if e.header {
+        project(c, &form, inner.x, top, inner.w);
+    } else if let Some(d) = &e.detail {
+        session(c, &form, d, inner.x, top, inner.w, bottom);
+    } else {
+        let cy = top + m.field_h / 2.0;
+        c.text(
+            inner.x,
+            cy,
+            "No sessions yet. Add one to start from the form.",
+            text::META,
+            Some(inner.w),
+        );
     }
 }
 
-/// The title, the name and the shortcuts, the file's path and the note about kept keys, then a
-/// divider. Returns where the form starts.
+/// The title and the name, the file's path and the note about kept keys, then a divider. Returns
+/// where the form starts.
 fn header(c: &mut Canvas<'_>, e: &EditorView, inner: Rect) -> f32 {
     let (row, line, gap) = (
         c.px(size::CONTROL_H),
@@ -133,15 +193,10 @@ fn header(c: &mut Canvas<'_>, e: &EditorView, inner: Rect) -> f32 {
         c.px(space::L),
     );
     let cy = inner.y + row / 2.0;
-    let right = inner.x + inner.w;
     let mut x = inner.x;
     x += c.text(x, cy, "Workspace", text::TITLE, Some(inner.w)) + gap;
-    let hint_w = c.width(HINT, text::META);
-    let name_room = (inner.w - (x - inner.x) - hint_w - gap).max(0.0);
-    c.text(x, cy, &e.name, text::DATA, Some(name_room));
-    let hint_room = (right - x).max(0.0);
-    let hint_left = (right - hint_w).max(x);
-    c.text(hint_left, cy, HINT, text::META, Some(hint_room));
+    let room = (inner.w - (x - inner.x)).max(0.0);
+    c.text(x, cy, &e.name, text::DATA, Some(room));
 
     let mut y = inner.y + row;
     c.text(
@@ -162,27 +217,19 @@ fn header(c: &mut Canvas<'_>, e: &EditorView, inner: Rect) -> f32 {
     y + rule + c.px(space::L)
 }
 
-/// The project fields in one row, or two on a narrow sheet. Returns the bottom of the group.
-fn project(c: &mut Canvas<'_>, f: &Form<'_>, x: f32, y: f32, w: f32) -> f32 {
+/// The workspace's own fields.
+fn project(c: &mut Canvas<'_>, f: &Form<'_>, x: f32, y: f32, w: f32) {
     let (e, m) = (f.e, f.m);
     let title = ui::group_title(c, x, y, w, "Project");
-    let y = title.y + title.h + m.gap;
-    let cols: usize = if w >= c.px(size::EDITOR_WIDE_W) { 4 } else { 2 };
-    let col_w = ((w - (cols - 1) as f32 * m.wide_gap) / cols as f32).max(0.0);
-    let at = |i: usize| {
-        (
-            x + (i % cols) as f32 * (col_w + m.wide_gap),
-            y + (i / cols) as f32 * (m.cell_h() + m.group),
-        )
-    };
+    let grid = Grid::new(c, &m, x, title.y + title.h + m.gap, w);
     let p = &e.project;
 
-    let (cx, cy) = at(0);
-    let r = f.labelled(c, cx, cy, col_w, "Name");
+    let (cx, cy) = grid.at(0);
+    let r = f.labelled(c, cx, cy, grid.col_w, "Name");
     f.text(c, r, EditorField::Name, &p.name, "my-project", p.name_error);
 
-    let (cx, cy) = at(1);
-    let r = f.labelled(c, cx, cy, col_w, "Colour");
+    let (cx, cy) = grid.at(1);
+    let r = f.labelled(c, cx, cy, grid.col_w, "Colour");
     let swatches = ui::swatches(c, r.x, r.y + r.h / 2.0, p.colour);
     for (colour, sw) in &swatches {
         hit(c, *sw, EditorHit::Colour(*colour));
@@ -193,17 +240,17 @@ fn project(c: &mut Canvas<'_>, f: &Form<'_>, x: f32, y: f32, w: f32) -> f32 {
         let ring = c.px(size::FOCUS_RING);
         c.fill(
             rect(first.x, r.y + r.h - ring, last.x + last.w - first.x, ring),
-            CYAN,
+            super::theme::CYAN,
             0.0,
         );
     }
 
-    let (cx, cy) = at(2);
-    let r = f.labelled(c, cx, cy, col_w, "Root folder");
+    let (cx, cy) = grid.at(2);
+    let r = f.labelled(c, cx, cy, grid.col_w, "Root folder");
     f.text(c, r, EditorField::Root, &p.root, ".", false);
 
-    let (cx, cy) = at(3);
-    let r = f.labelled(c, cx, cy, col_w, "Default shell");
+    let (cx, cy) = grid.at(3);
+    let r = f.labelled(c, cx, cy, grid.col_w, "Default shell");
     f.choice(
         c,
         r,
@@ -211,78 +258,92 @@ fn project(c: &mut Canvas<'_>, f: &Form<'_>, x: f32, y: f32, w: f32) -> f32 {
         EditorField::DefaultShell,
         EditorField::DefaultShellOther,
     );
-
-    let rows = 4_usize.div_ceil(cols);
-    y + rows as f32 * m.cell_h() + (rows - 1) as f32 * m.group
 }
 
-/// The session list on the left and the selected session on the right, down to `bottom`.
-fn sessions(c: &mut Canvas<'_>, f: &Form<'_>, x: f32, y: f32, w: f32, bottom: f32) {
+/// The selected session's fields, its environment and the buttons that act on it, down to
+/// `bottom`.
+fn session(c: &mut Canvas<'_>, f: &Form<'_>, d: &SessionForm, x: f32, y: f32, w: f32, bottom: f32) {
     let m = f.m;
-    let title = ui::group_title(c, x, y, w, "Sessions");
-    let y = title.y + title.h + m.gap;
-    let list_w = c.px(size::EDITOR_LIST_W).min(w / 3.0);
-    session_list(c, f, x, y, list_w, bottom);
-    let detail_x = x + list_w + m.wide_gap;
-    let detail_w = (w - list_w - m.wide_gap).max(0.0);
-    match &f.e.detail {
-        Some(d) => detail(c, f, d, detail_x, y, detail_w, bottom),
-        None => {
-            let cy = y + m.field_h / 2.0;
-            c.text(
-                detail_x,
-                cy,
-                "No sessions yet. Add one to start from the form.",
-                text::META,
-                Some(detail_w),
-            );
-        }
-    }
-}
+    let title = ui::group_title(c, x, y, w, "Session");
+    let grid = Grid::new(c, &m, x, title.y + title.h + m.gap, w);
 
-fn session_list(c: &mut Canvas<'_>, f: &Form<'_>, x: f32, y: f32, w: f32, bottom: f32) {
-    let (e, m) = (f.e, f.m);
-    let button_h = c.px(size::SEGMENT_H);
-    let fit = (((bottom - y - button_h - m.gap) / m.field_h).floor() as usize).max(1);
-    let selected = e.selected.unwrap_or(0);
-    let first = (selected + 1).saturating_sub(fit);
-    let shown = e.sessions.len().saturating_sub(first).min(fit);
-    for (slot, (i, s)) in e
-        .sessions
-        .iter()
-        .enumerate()
-        .skip(first)
-        .take(fit)
-        .enumerate()
-    {
-        let row = rect(x, y + slot as f32 * m.field_h, w, m.field_h);
-        let focused = f.focused(EditorField::SessionList);
-        ui::session_row(
+    let (cx, cy) = grid.at(0);
+    let r = f.labelled(c, cx, cy, grid.col_w, "Name");
+    f.text(
+        c,
+        r,
+        EditorField::SessionName,
+        &d.name,
+        "name",
+        d.name_error,
+    );
+    let (cx, cy) = grid.at(1);
+    let r = f.labelled(c, cx, cy, grid.col_w, "Parent");
+    f.select(
+        c,
+        r,
+        EditorField::SessionParent,
+        &d.parent.label,
+        d.parent.error,
+    );
+    let (cx, cy) = grid.at(2);
+    let r = f.labelled(c, cx, cy, grid.col_w, "Shell");
+    f.choice(
+        c,
+        r,
+        &d.shell,
+        EditorField::SessionShell,
+        EditorField::SessionShellOther,
+    );
+    let (cx, cy) = grid.at(3);
+    let r = f.labelled(c, cx, cy, grid.col_w, "Folder");
+    f.text(
+        c,
+        r,
+        EditorField::SessionFolder,
+        &d.folder,
+        &d.folder_hint,
+        false,
+    );
+    let (cx, cy) = grid.at(4);
+    let r = f.labelled(c, cx, cy, grid.col_w, "Runs");
+    f.select(c, r, EditorField::SessionRuns, &d.runs, false);
+    let mut cells = 5;
+    if let Some(agent) = &d.agent {
+        let (cx, cy) = grid.at(5);
+        let r = f.labelled(c, cx, cy, grid.col_w, "Agent");
+        f.choice(
             c,
-            row,
-            &s.label,
-            s.running,
-            e.selected == Some(i),
-            focused,
-            s.error,
+            r,
+            agent,
+            EditorField::SessionAgent,
+            EditorField::SessionAgentOther,
         );
-        hit(c, row, EditorHit::Session(i));
+        cells = 6;
     }
-    let cy = y + shown as f32 * m.field_h + m.gap + button_h / 2.0;
-    let detail = e.detail.as_ref();
+    if let Some(command) = &d.command {
+        let at = grid.next_row(cells);
+        let (cx, cy) = grid.at(at);
+        let r = f.labelled(c, cx, cy, w, "Command");
+        f.text(
+            c,
+            r,
+            EditorField::SessionCommand,
+            command,
+            "program \"argument with spaces\"",
+            d.command_error,
+        );
+        cells = at + grid.cols;
+    }
+
+    let button_h = c.px(size::SEGMENT_H);
+    let buttons_top = bottom - button_h;
+    environment(c, f, d, x, grid.bottom(cells), w, buttons_top - m.gap);
+    let cy = buttons_top + button_h / 2.0;
     let buttons = [
-        ("+ Add session", EditorField::AddSession, true),
-        ("Remove", EditorField::RemoveSession, detail.is_some()),
-        (
-            "↑",
-            EditorField::MoveUp,
-            detail.is_some_and(|d| d.can_move_up),
-        ),
-        (
-            "↓",
-            EditorField::MoveDown,
-            detail.is_some_and(|d| d.can_move_down),
-        ),
+        ("Remove session", EditorField::RemoveSession, true),
+        ("↑", EditorField::MoveUp, d.can_move_up),
+        ("↓", EditorField::MoveDown, d.can_move_down),
     ];
     let mut bx = x;
     for (label, field, enabled) in buttons {
@@ -292,75 +353,6 @@ fn session_list(c: &mut Canvas<'_>, f: &Form<'_>, x: f32, y: f32, w: f32, bottom
         }
         bx = r.x + r.w + c.px(space::S);
     }
-}
-
-fn detail(c: &mut Canvas<'_>, f: &Form<'_>, d: &SessionForm, x: f32, y: f32, w: f32, bottom: f32) {
-    let m = f.m;
-    let col_w = ((w - m.wide_gap) / 2.0).max(0.0);
-    let right = x + col_w + m.wide_gap;
-    let row = m.cell_h() + m.group;
-
-    let r = f.labelled(c, x, y, col_w, "Name");
-    f.text(
-        c,
-        r,
-        EditorField::SessionName,
-        &d.name,
-        "name",
-        d.name_error,
-    );
-    let r = f.labelled(c, right, y, col_w, "Parent");
-    f.select(c, r, EditorField::SessionParent, &d.parent.label);
-    if d.parent.error {
-        c.ring(r, FAILED, radius::CONTROL, size::BORDER);
-    }
-
-    let y = y + row;
-    let r = f.labelled(c, x, y, col_w, "Shell");
-    f.choice(
-        c,
-        r,
-        &d.shell,
-        EditorField::SessionShell,
-        EditorField::SessionShellOther,
-    );
-    let r = f.labelled(c, right, y, col_w, "Folder");
-    f.text(
-        c,
-        r,
-        EditorField::SessionFolder,
-        &d.folder,
-        &d.folder_hint,
-        false,
-    );
-
-    let y = y + row;
-    let r = f.labelled(c, x, y, col_w, "Runs");
-    f.select(c, r, EditorField::SessionRuns, &d.runs);
-    if let Some(agent) = &d.agent {
-        let r = f.labelled(c, right, y, col_w, "Agent");
-        f.choice(
-            c,
-            r,
-            agent,
-            EditorField::SessionAgent,
-            EditorField::SessionAgentOther,
-        );
-    }
-    let mut y = y + row;
-    if let Some(command) = &d.command {
-        let r = f.labelled(c, x, y, w, "Command");
-        f.text(
-            c,
-            r,
-            EditorField::SessionCommand,
-            command,
-            "program \"argument with spaces\"",
-            d.command_error,
-        );
-        y += row;
-    }
-    environment(c, f, d, x, y, w, bottom);
 }
 
 fn environment(
@@ -424,27 +416,39 @@ fn footer(c: &mut Canvas<'_>, f: &Form<'_>, inner: Rect) -> f32 {
     c.fill(rect(inner.x, top, inner.w, rule), NEBULA, 0.0);
     if !e.note.is_empty() {
         let cy = top + rule + m.tight + m.line / 2.0;
-        c.text(
+        let button_w = if e.restart_selected {
+            c.width(RESTART_NOW, text::LABEL) + 2.0 * m.gap + m.gap
+        } else {
+            0.0
+        };
+        let shown = c.text(
             inner.x,
             cy,
             &e.note,
             text::META.color(WAITING),
-            Some(inner.w),
+            Some((inner.w - button_w).max(0.0)),
         );
+        if e.restart_selected {
+            let r = ui::text_button(c, inner.x + shown + m.gap, cy, RESTART_NOW, true, false);
+            hit(c, r, EditorHit::RestartSelected);
+        }
     }
     let row_top = top + rule + note_h + c.px(space::S);
     let cy = row_top + control / 2.0;
 
     let mut right = inner.x + inner.w;
-    let close = ui::button(c, right, row_top, "Close", ButtonKind::Secondary);
-    hit(c, close, EditorHit::Close);
-    right = close.x - m.gap;
     let start = ui::button(c, right, row_top, "Save and start", ButtonKind::Primary);
     hit(c, start, EditorHit::SaveAndStart);
     right = start.x - m.gap;
     let save = ui::button(c, right, row_top, "Save", ButtonKind::Secondary);
     hit(c, save, EditorHit::Save);
     right = save.x - m.wide_gap;
+    if e.restart_changed > 0 {
+        let label = format!("Restart changed ({})", e.restart_changed);
+        let restart = ui::button(c, right, row_top, &label, ButtonKind::Secondary);
+        hit(c, restart, EditorHit::RestartChanged);
+        right = restart.x - m.wide_gap;
+    }
 
     let (dot, ink, style) = match e.status.kind {
         StatusKind::Error => (Dot::Failed, FAILED, text::BODY),
@@ -478,50 +482,6 @@ fn footer(c: &mut Canvas<'_>, f: &Form<'_>, inner: Rect) -> f32 {
         c.text(text_x, cy, &e.status.text, style.color(ink), Some(room));
     }
     top
-}
-
-/// The question before unsaved changes are dropped, over a SCRIM.
-fn discard(c: &mut Canvas<'_>, inner: Rect) {
-    c.fill(inner, SCRIM, 0.0);
-    let (pad, gap) = (c.px(space::XL), c.px(space::M));
-    let w = c.px(size::DIALOG_W).min(inner.w);
-    let line = c.px(size::FORM_LINE_H);
-    let control = c.px(size::CONTROL_H);
-    let h = 2.0 * pad + c.px(size::SECTION_H) / 2.0 + line + gap + control;
-    let card = rect(
-        inner.x + (inner.w - w) / 2.0,
-        inner.y + (inner.h - h) / 3.0,
-        w,
-        h,
-    );
-    ui::card(c, card);
-    let mut y = card.y + pad;
-    c.text(
-        card.x + pad,
-        y + c.px(size::SECTION_H) / 4.0,
-        "Discard changes?",
-        text::TITLE,
-        Some((w - 2.0 * pad).max(0.0)),
-    );
-    y += c.px(size::SECTION_H) / 2.0;
-    c.text(
-        card.x + pad,
-        y + line / 2.0,
-        "What you changed in this workspace is not saved.",
-        text::META,
-        Some((w - 2.0 * pad).max(0.0)),
-    );
-    y += line + gap;
-    let keep = ui::button(
-        c,
-        card.x + w - pad,
-        y,
-        "Keep editing",
-        ButtonKind::Secondary,
-    );
-    hit(c, keep, EditorHit::KeepEditing);
-    let go = ui::button(c, keep.x - gap, y, "Discard", ButtonKind::Primary);
-    hit(c, go, EditorHit::Discard);
 }
 
 #[cfg(test)]
@@ -563,17 +523,18 @@ mod tests {
             sessions: vec![
                 SessionItem {
                     name: "agent".into(),
-                    label: "agent".into(),
+                    depth: 0,
                     running: true,
                     error: false,
                 },
                 SessionItem {
                     name: "api".into(),
-                    label: "↳ api".into(),
+                    depth: 1,
                     running: false,
                     error: false,
                 },
             ],
+            header: false,
             selected: Some(1),
             detail: Some(SessionForm {
                 name: "api".into(),
@@ -595,9 +556,12 @@ mod tests {
                 kind: StatusKind::Unsaved,
             },
             note: String::new(),
+            restart_selected: false,
+            restart_changed: 0,
             conflict: false,
-            confirm_discard: false,
             saving: false,
+            toml: String::new(),
+            toml_error_line: None,
         }
     }
 
@@ -606,12 +570,10 @@ mod tests {
         texts: Vec<String>,
     }
 
-    fn drawn(e: &EditorView) -> Drawn {
+    fn drawn_in(e: &EditorView, w: f32) -> Drawn {
         let mut m = measure;
         let mut c = Canvas::new(1.0, VOID, &mut m);
-        // As `view::build` draws the sheet.
-        c.set_popup(true);
-        draw(&mut c, e, rect(0.0, 0.0, 880.0, 800.0));
+        draw(&mut c, e, rect(0.0, 0.0, w, 800.0));
         Drawn {
             hits: c
                 .hits
@@ -621,48 +583,67 @@ mod tests {
                     _ => None,
                 })
                 .collect(),
-            texts: c.frame.popup.texts.into_iter().map(|t| t.text).collect(),
+            texts: c.frame.texts.into_iter().map(|t| t.text).collect(),
         }
     }
 
+    fn drawn(e: &EditorView) -> Drawn {
+        drawn_in(e, 560.0)
+    }
+
+    fn f(field: EditorField) -> EditorHit {
+        EditorHit::Field(field)
+    }
+
     #[test]
-    fn the_sheet_registers_a_hit_for_every_control() {
+    fn a_session_form_registers_a_hit_for_every_control() {
         let d = drawn(&sample());
-        let f = |field| EditorHit::Field(field);
         for hit in [
-            f(EditorField::Name),
-            f(EditorField::Root),
-            f(EditorField::DefaultShell),
-            EditorHit::Colour(None),
-            EditorHit::Colour(Some(ProjectColor::Lime)),
-            EditorHit::Session(0),
-            EditorHit::Session(1),
-            f(EditorField::AddSession),
-            f(EditorField::RemoveSession),
-            f(EditorField::MoveUp),
             f(EditorField::SessionName),
             f(EditorField::SessionParent),
             f(EditorField::SessionShell),
             f(EditorField::SessionFolder),
             f(EditorField::SessionRuns),
             f(EditorField::SessionCommand),
+            f(EditorField::RemoveSession),
+            f(EditorField::MoveUp),
             f(EditorField::EnvKey(0)),
             f(EditorField::EnvValue(0)),
             f(EditorField::EnvRemove(0)),
             f(EditorField::AddVariable),
             EditorHit::Save,
             EditorHit::SaveAndStart,
-            EditorHit::Close,
         ] {
             assert!(d.hits.contains(&hit), "{hit:?}");
         }
         assert!(!d.hits.contains(&f(EditorField::MoveDown)), "disabled");
-        assert!(!d.hits.contains(&EditorHit::Discard));
+        assert!(!d.hits.contains(&f(EditorField::Name)), "a project field");
     }
 
     #[test]
-    fn the_header_names_the_file_and_the_kept_keys() {
+    fn the_workspace_row_shows_the_project_fields_and_no_session_fields() {
+        let mut e = sample();
+        e.header = true;
+        e.selected = None;
+        e.detail = None;
+        let d = drawn(&e);
+        for hit in [
+            f(EditorField::Name),
+            f(EditorField::Root),
+            f(EditorField::DefaultShell),
+            EditorHit::Colour(None),
+            EditorHit::Colour(Some(ProjectColor::Lime)),
+        ] {
+            assert!(d.hits.contains(&hit), "{hit:?}");
+        }
+        assert!(!d.hits.contains(&f(EditorField::SessionName)));
+        assert!(!d.hits.contains(&f(EditorField::AddVariable)));
+    }
+
+    #[test]
+    fn the_form_has_no_close_button_and_names_the_file() {
         let d = drawn(&sample());
+        assert!(!d.texts.iter().any(|t| t == "Close"));
         assert!(d.texts.iter().any(|t| t == "Workspace"));
         assert!(d.texts.iter().any(|t| t.ends_with("menel.toml")));
         assert!(d.texts.iter().any(|t| t.contains("worktree, budget")));
@@ -670,13 +651,27 @@ mod tests {
     }
 
     #[test]
-    fn the_discard_question_has_its_two_buttons() {
+    fn the_waiting_note_shows_under_the_form() {
         let mut e = sample();
-        e.confirm_discard = true;
+        e.note = "Changes apply when the session restarts.".into();
         let d = drawn(&e);
-        assert!(d.hits.contains(&EditorHit::Discard));
-        assert!(d.hits.contains(&EditorHit::KeepEditing));
-        assert!(d.texts.iter().any(|t| t == "Discard changes?"));
+        assert!(d.texts.iter().any(|t| t.starts_with("Changes apply when")));
+    }
+
+    #[test]
+    fn running_sessions_with_old_settings_offer_the_restart_buttons() {
+        let mut e = sample();
+        e.note = "1 running session keeps its old settings until restarted.".into();
+        let d = drawn(&e);
+        assert!(!d.hits.contains(&EditorHit::RestartSelected));
+        assert!(!d.hits.contains(&EditorHit::RestartChanged));
+        e.restart_selected = true;
+        e.restart_changed = 2;
+        let d = drawn(&e);
+        assert!(d.hits.contains(&EditorHit::RestartSelected));
+        assert!(d.hits.contains(&EditorHit::RestartChanged));
+        assert!(d.texts.iter().any(|t| t == "Restart changed (2)"));
+        assert!(d.texts.iter().any(|t| t == "Restart now"));
     }
 
     #[test]
@@ -688,8 +683,8 @@ mod tests {
             kind: StatusKind::Warning,
         };
         let d = drawn(&e);
-        assert!(d.hits.contains(&EditorHit::Field(EditorField::Reload)));
-        assert!(d.hits.contains(&EditorHit::Field(EditorField::Overwrite)));
+        assert!(d.hits.contains(&f(EditorField::Reload)));
+        assert!(d.hits.contains(&f(EditorField::Overwrite)));
     }
 
     #[test]
@@ -698,7 +693,7 @@ mod tests {
         e.loading = Some("Loading…".into());
         let d = drawn(&e);
         assert!(d.texts.iter().any(|t| t == "Loading…"));
-        assert!(!d.hits.contains(&EditorHit::Field(EditorField::Name)));
+        assert!(!d.hits.contains(&f(EditorField::SessionName)));
     }
 
     #[test]
@@ -710,34 +705,23 @@ mod tests {
             d.agent = Some(choice("claude", None));
         }
         let d = drawn(&e);
-        assert!(
-            d.hits
-                .contains(&EditorHit::Field(EditorField::SessionAgent))
-        );
-        assert!(
-            !d.hits
-                .contains(&EditorHit::Field(EditorField::SessionCommand))
-        );
+        assert!(d.hits.contains(&f(EditorField::SessionAgent)));
+        assert!(!d.hits.contains(&f(EditorField::SessionCommand)));
         if let Some(d) = e.detail.as_mut() {
             d.runs = "Shell".into();
             d.agent = None;
         }
         let d = drawn(&e);
-        assert!(
-            !d.hits
-                .contains(&EditorHit::Field(EditorField::SessionAgent))
-        );
+        assert!(!d.hits.contains(&f(EditorField::SessionAgent)));
     }
 
     #[test]
     fn other_shows_a_text_field_beside_the_select() {
         let mut e = sample();
+        e.header = true;
         e.project.shell = choice("Other…", Some("nu"));
         let d = drawn(&e);
-        assert!(
-            d.hits
-                .contains(&EditorHit::Field(EditorField::DefaultShellOther))
-        );
+        assert!(d.hits.contains(&f(EditorField::DefaultShellOther)));
     }
 
     #[test]
@@ -748,11 +732,33 @@ mod tests {
         }
         e.focus = EditorField::EnvValue(39);
         let d = drawn(&e);
-        assert!(
-            d.hits
-                .contains(&EditorHit::Field(EditorField::EnvValue(39)))
-        );
-        assert!(!d.hits.contains(&EditorHit::Field(EditorField::EnvValue(0))));
+        assert!(d.hits.contains(&f(EditorField::EnvValue(39))));
+        assert!(!d.hits.contains(&f(EditorField::EnvValue(0))));
         assert!(d.texts.iter().any(|t| t.ends_with(" more")));
+    }
+
+    #[test]
+    fn a_wide_form_pairs_its_fields_and_a_narrow_one_stacks_them() {
+        let top = |w: f32, field| {
+            let mut m = measure;
+            let mut c = Canvas::new(1.0, VOID, &mut m);
+            draw(&mut c, &sample(), rect(0.0, 0.0, w, 800.0));
+            c.hits
+                .into_iter()
+                .find(|h| h.hit == Hit::Editor(f(field)))
+                .map(|h| (h.rect.x, h.rect.y))
+                .unwrap()
+        };
+        let (name_wide, parent_wide) = (
+            top(760.0, EditorField::SessionName),
+            top(760.0, EditorField::SessionParent),
+        );
+        assert_eq!(name_wide.1, parent_wide.1, "side by side");
+        let (name, parent) = (
+            top(420.0, EditorField::SessionName),
+            top(420.0, EditorField::SessionParent),
+        );
+        assert_eq!(name.0, parent.0, "one column");
+        assert!(parent.1 > name.1);
     }
 }

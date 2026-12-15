@@ -23,8 +23,8 @@ de diseño*.
 | --- | --- | --- |
 | Tokens | `crates/menel/src/view/theme.rs` | colours, `space`, `radius`, `size`, `text` roles, `status_color`, `status_icon` |
 | Primitives | `crates/menel/src/view/canvas.rs` | `fill`, `fill_bordered`, `ring`, `icon`, `text`, `text_right`, `text_centred`, `set_popup`, hit regions |
-| Components | `crates/menel/src/view/ui/` | `card`, `section_heading`, `status_mark`, `status_chip`, `button`, `icon_button`, `badge`, `kbd`, `monogram`, `meter`, `sparkline`, `list_row`, `lockup`, `tab`, `segmented`, `git_chip`, `error_block`, `wrap_lines`, `drop_preview`, `direction_picker`, `text_field`, `field_label`, `field_hint`, `field_error`, `select`, `swatches`, `key_value_row`, `sheet` |
-| Screens | `crates/menel/src/view/*.rs` | sidebar (with the brand band and the version mark), panes, right panel, palette, search, update dialog, command line |
+| Components | `crates/menel/src/view/ui/` | `card`, `section_heading`, `status_mark`, `status_chip`, `button`, `text_button`, `icon_button`, `badge`, `kbd`, `monogram`, `meter`, `sparkline`, `list_row`, `lockup`, `tab`, `segmented`, `git_chip`, `error_block`, `wrap_lines`, `drop_preview`, `direction_picker`, `text_field`, `field_label`, `field_hint`, `field_error`, `select`, `swatches`, `key_value_row`, `group_title`, `tree_row`, `chip_button`, `popover`, `toml_view`, `switch`, `sheet` |
+| Screens | `crates/menel/src/view/*.rs` | sidebar (with the brand band and the version mark), panes, right panel, palette, search, the Settings tab (`settings.rs`, with the General form in `general.rs`), update chip and popover, command line |
 | Renderer | `crates/menel-render` | bundled fonts (`assets/fonts/`), weights and tracking, borders, vector icons (`icons.rs`) |
 
 ## Tokens
@@ -64,18 +64,22 @@ de diseño*.
 There is no header band: the cards start right under the window's title bar, so the terminals
 get the height.
 
-- The sidebar opens with the **brand band** (`size::BRAND_H`): lockup, version mark and
-  workspace name. The name is dropped when the version mark leaves no room for it.
+- The sidebar opens with the **brand band** (`size::BRAND_H`): lockup, version mark (the
+  installed version only, in DIM) and workspace name. The name is dropped when the version mark
+  leaves no room for it.
 - The **command line** at the bottom holds *Run a command* on the left, banners in the middle,
-  and on the right the host status, MENEL's own usage and the Panel button. The Grid/Focus button left the command line: the tab
+  and on the right the update chip (when there is something to say), the host status, MENEL's own
+  usage and the Panel button. The Grid/Focus button left the command line: the tab
   bar replaces it.
 - The **tab bar** (`size::TAB_BAR_H`) sits above the panes ([ADR-0013](../adr/0013-project-layouts.md))
   with a NEBULA line under it. From the left: the **project pill** (monogram tile and name in
   TITLE; *Sessions* without colour for the ungrouped project) and one **tab** per session of the
   project: status mark, name, `↳` before a sub-agent, STAR text and a CYAN underline when focused,
   SILVER otherwise. A tab that is not in the layout (hidden) is drawn in DIM, and keeps its status
-  shape. The focused tab also shows `×`, which closes it like `Ctrl+Shift+W`. A `+` after the last
-  tab opens a new tab in the project. On the right, the **preset switcher** (Focus, Main + stack,
+  shape. The focused tab also shows `×`, which closes it like `Ctrl+Shift+W`. After the session
+  tabs, the **Settings tab** (`⚙ Settings`, when open) is a view tab with no session (see
+  [The Settings tab](#the-settings-tab)); a `+` after it opens a new tab in the project. On the
+  right, the **preset switcher** (Focus, Main + stack,
   Columns, Grid) with the current preset bordered in CYAN; a layout the user shaped by hand shows
   a *Custom* mark before it and no preset selected. When the tabs do not fit, `+N` stands for
   those left out, earlier tabs first; the focused tab, the pill and the switcher always stay.
@@ -111,14 +115,14 @@ get the height.
   it holds the focused tab and a left edge in the project colour. The block header has a chevron
   (`▾` open, `▸` collapsed), the monogram tile, the name with `N tabs` in META, and a `+` that
   opens a new tab in that project. A project with declared sessions (from a `menel.toml`) also
-  has a `⋯` left of the `+` that opens its workspace editor. An open block shows a summary line (`2 working`, `1 waiting`,
-  each with its status mark), led by the Git chip of the project's first top-level tab when it has
-  one (`⎇ develop ●3 · 1 working`; the statuses that do not fit are dropped, never the branch), and
-  its tabs as rows, with sub-agents indented under their parent
-  and a thin guide line in the project colour. A collapsed block shows one status mark per tab
-  (eight at most, then `+N`) and no rows. Sessions without a project form the last block,
-  **Sessions**, without colour, monogram or `+`. `▲ N more` and `▼ N more` count only rows of
-  open blocks.
+  has a `⋯` left of the `+` that opens its workspace in Settings › Workspaces. An open block shows
+  a summary line (`2 working`, `1 waiting`, each with its status mark), led by the Git chip of the
+  project's first top-level tab when it has one (`⎇ develop ●3 · 1 working`; the statuses that do
+  not fit are dropped, never the branch), and its tabs as rows, with sub-agents indented under
+  their parent and a thin guide line in the project colour. A collapsed block shows one status
+  mark per tab (eight at most, then `+N`) and no rows. Sessions without a project form the last
+  block, **Sessions**, without colour, monogram or `+`. `▲ N more` and `▼ N more` count only rows
+  of open blocks.
 - A **pane header** names its session from the fields: `group › name` in TITLE. A tab of a
   project also has a top edge in the project colour (under the focus ring, which stays CYAN) and
   a small monogram before the name. The window title a program sets (Claude Code puts a summary
@@ -181,74 +185,123 @@ fills when the host answers.
 
   `Esc` closes the card after a refusal.
 
-### The workspace editor
+### The Settings tab
 
-A form over a `menel.toml` ([ADR-0015](../adr/0015-workspace-editor.md)), drawn with `sheet` over
-the layout area below the tab bar. The terminals keep running under the SCRIM; the sheet is
-**modal**, so no key, paste, click or wheel reaches them while it is open, and a click outside
-it does nothing.
+A **view tab** that configures workspaces and the app ([ADR-0017](../adr/0017-settings-tab.md)).
+It has no session and no PTY, and it fills the layout area below the tab bar. Its view code
+is `crates/menel/src/view/settings.rs` (the tab, the tree and the Updates section) and
+`view/general.rs` (the General form).
 
-- **Opening.**
-  - *Edit workspace…* in the palette opens the workspace of the focused tab when it is declared
-    and its file is known. Otherwise the palette lists the known workspaces (name, path in META)
-    and a last row, *Open workspace in folder…*.
-  - *New workspace in folder…* asks for a folder: its `menel.toml` opens, or a new form starts
-    there, named after the folder, with the focused tab's shell (or the default) as its default
-    shell.
-  - *New workspace…* asks only for a name and starts `<name>.toml` in the workspaces folder
-    ([ADR-0016](../adr/0016-workspace-trees-and-home.md)), with the focused tab's folder as root.
-    Nothing is written until the first save, which creates the folder.
-  - *Save as workspace…* asks for a name and fills a new form from the open sessions: every
-    running session of the focused tab's project, or the focused ungrouped tab and its running
-    sub-agents. Names, folders, WSL shells and parents come from the sessions. Saving adopts
-    them (`Adopt`, feature `adopt`) without restarting them; a host without the feature gets
-    *Saved. This host cannot adopt open sessions: …*. A file that already exists is refused.
-  - *Add to workspace…* picks a workspace and opens it with the focused tab appended as a new
-    session; saving adopts it.
-  - The `⋯` of a declared project's header opens that project's workspace.
-  - The workspace list shows the files of the workspaces folder first, then the other known
-    files. Known files that are gone are forgotten, with a banner. The file is read on a worker
-    thread; the sheet shows *Loading…* until it arrives.
-- **Header:** *Workspace* in TITLE, the name, the shortcuts on the right, the file's path in
-  DATA, and *Kept, not editable here: …* when the file has keys the form does not edit (the M5
-  keys).
-- **Project:** Name, Colour (Auto and the project swatches), Root folder (placeholder `.`) and
-  Default shell.
-- **Sessions:** the list on the left marks each session *running* or *not running* in the host,
-  children with `↳` indented by depth, with *+ Add session*, *Remove* and `↑`/`↓`. The selected
-  session's detail on the right has Name and Parent (a select of `— (root)` and the sessions
-  that would not make a cycle), Shell and Folder (placeholder `root`; *Inherit from <parent>*
-  for a child), Runs (Shell, Agent or Command) and the agent (claude, codex, Other…), the command
-  line, and Environment as key/value rows with *+ Add variable*. Renaming a session renames it in
-  its children; removing one moves its children up to its parent.
-- **Shell selects:** Default, WSL, one `wsl:<Distro>` per installed distro (listed in the
-  background on Windows), PowerShell 7, PowerShell, Command Prompt and Other…, which shows a text
-  field beside the select.
-- **Footer:** the first validation error in FAILED, its field drawn in the error state (a parent
-  error marks Parent and every session of a cycle); else the warnings in WAITING, else *Saved* or
-  *Not saved*. A form filled from open sessions adds *Environment variables and agents of open
-  sessions are not known: check them.* until its first save. Above it, *N running sessions keep their old
-  settings until restarted.* when the edit touches running sessions. Buttons Save, Save and
-  start (CYAN) and Close.
-- **Keys:** `Tab`/`Shift+Tab` move the focus. Text fields edit in place; `←`/`→` cycle selects
-  and the colour; `↑`/`↓` move in the session list. Paste (`Ctrl+V`, `Ctrl+Shift+V`,
-  `Shift+Insert`) goes into the focused field, first line only. `Ctrl+S` saves, `Ctrl+Enter`
-  saves and starts. `Esc` closes, and with unsaved changes first asks *Discard changes?*
-  (Discard with `Enter`, Keep editing with `Esc`).
-- **Mouse:** a click focuses a field, moves a select to its next value, acts on a button or
-  selects a session.
-- **Saving** runs on a worker thread: the footer shows *Saving…* and the sheet takes no input
-  until it ends. A write keeps comments, order and the kept keys, and is atomic. When the file
-  changed on disk since it was read, the footer says *menel.toml changed on disk.* with
-  **Reload** and **Overwrite**.
+- **Opening.** `Ctrl+,`; the palette entries *Settings*, *Settings: Workspaces*, *Settings:
+  Updates* and *Settings: General*; and a click on the version mark. *Settings* and *Settings:
+  Workspaces* land on Workspaces. Every old route lands there too: *Edit workspace…* and a
+  project's `⋯` open the workspace selected, and *New workspace…*, *New workspace in folder…*,
+  *Save as workspace…* and *Add to workspace…* start or open their workspace in the section
+  instead of a sheet.
+  - *New workspace…* asks for a name and starts `<name>.toml` in the workspaces folder, with the
+    focused tab's folder as root. *New workspace in folder…* opens the folder's `menel.toml` or
+    starts one there. *Save as workspace…* asks for a name and fills the form from the open
+    sessions; *Add to workspace…* picks a workspace and appends the focused session. Saving
+    adopts open sessions without restarting them.
+- **The tab.** `⚙ Settings` sits after the session tabs, before `+`, and stays in the tab bar of
+  every project until it is closed. When focused it fills the layout area: the panes are not
+  drawn, but their sessions keep running and their output is kept. A click on a session tab or a
+  sidebar row, or `Ctrl+Tab`, returns to the terminals with the draft as it was. `×` closes it,
+  asking *Discard changes?* with **Discard** and **Keep editing** when there are unsaved changes.
+  There is no SCRIM and no modal lock; keys, paste, clicks and the wheel reach the tab only while
+  it is focused.
+- **Sections.** A segmented control at the top of the left column switches between
+  **Workspaces**, **Updates** and **General**. A CYAN dot on *Updates* means a release is
+  available.
+
+#### Workspaces
+
+Three columns: the tree, the form and the live TOML.
+
+- **Left: workspaces and their trees.** Every workspace in the home folder, then the other known
+  files, with its colour swatch, its name and *N running* or *stopped*. The open workspace
+  unfolds into its sessions, children indented with `↳` and preceded by the host's status mark.
+  Below: *+ Add session*, *+ New workspace* and *Save open tabs as workspace*. Known files that
+  are gone are forgotten, with a banner; the selected file is read on a worker thread and shows
+  *Loading…* until it arrives.
+- **Centre: the form.** It edits the selected session, or the workspace itself when its header
+  row is selected.
+  - Workspace: Name, Colour (Auto and the project swatches), Root folder (placeholder `.`) and
+    Default shell.
+  - Session: Name, Parent (a select of *— (root)* and the sessions that would not make a cycle),
+    Shell, Folder (placeholder `root`; *Inherit from <parent>* for a child), Runs (Shell, Agent
+    or Command), the agent (claude, codex, Other…), the command line, and Environment as
+    key/value rows with *+ Add variable*. *Remove* and `↑`/`↓` are in the form. Renaming a
+    session renames it in its children; removing one moves its children up to its parent.
+  - Shell selects: Default, WSL, one `wsl:<Distro>` per installed distro (listed in the
+    background on Windows), PowerShell 7, PowerShell, Command Prompt and Other…, which shows a
+    text field beside the select.
+  - The header says *Workspace* in TITLE with the name, the file's path in DATA, and *Kept, not
+    editable here: …* when the file has keys the form does not edit (the M5 keys).
+- **Footer.** The first validation error in FAILED, its field drawn in the error state (a parent
+  error marks Parent and every session of a cycle); else the warnings in WAITING, else *Saved*
+  or *Not saved*. **Save** (`Ctrl+S`) and **Save and start** (`Ctrl+Enter`, Primary). When a
+  running session's declaration changed: *N running session keeps its old settings until
+  restarted.* with **Restart now** for that session and **Restart changed (N)**; nothing restarts
+  without a click.
+- **Right: the TOML, live.** The file exactly as *Save* would write it, rendered from the
+  `Document` with the draft applied. It follows every keystroke, keeps comments and kept keys,
+  and highlights comments, keys, strings and tables. The selected session's block is marked with
+  a CYAN edge and scrolled into view; a validation error marks its line in FAILED. The header
+  shows the file name, *live* and **Open in pane ↗**. The panel is read-only.
+- **A narrow window** hides the TOML column and shows a `Form | TOML` switch above the centre
+  column.
+- **Building the tree.** Drag a session by its handle (six dots) onto another row: the middle
+  makes it that row's child, the top or bottom edge places it before or after at that level. The
+  target uses the drop preview of the layouts. A drop that would make a cycle is refused, and
+  `Esc` cancels. From the keyboard, the *Parent* select makes the same change, and with the tree
+  focused `Alt+→` nests the selected session under the one above it and `Alt+←` moves it up one
+  level.
+- **Saving** runs on a worker thread: the footer shows *Saving…* and the tab takes no input until
+  it ends. A write goes through `toml_edit`, keeps comments, order and the kept keys, and is
+  atomic. When the file changed on disk since it was read, the footer says *menel.toml changed on
+  disk.* with **Reload** and **Overwrite**.
 - **Save and start** writes, then spawns the declared sessions that are not booting or running,
-  like `--workspace`, shows a banner and closes the sheet. Running sessions are never restarted.
-  Parents are spawned first; a child is sent when its parent's `SessionCreated` arrives. Adopted
-  sessions count as running.
+  like `--workspace`, and shows a banner. Running sessions are never restarted. Parents are
+  spawned first; a child is sent when its parent's `SessionCreated` arrives. Adopted sessions
+  count as running.
+- **Following the file.** While the tab is open, the workspace file and `config.toml` are checked
+  every second (modification time, then content hash). Changed on disk with no unsaved edits: the
+  form and the TOML reload silently. With unsaved edits: *<file> changed on disk* with
+  **Reload** and **Overwrite**.
+- **Open in pane ↗** opens the file in a new session running the editor: `[editor] command` when
+  set, else `$EDITOR`, else `nano` in WSL and `notepad` native. The command is split on spaces;
+  quoting inside it is not supported.
+- **Keys.** `Tab`/`Shift+Tab` move the focus. Text fields edit in place; `←`/`→` cycle selects
+  and the colour; `↑`/`↓` move in the session list. `Ctrl+S` saves, `Ctrl+Enter` saves and
+  starts. `Esc` closes, and with unsaved changes first asks *Discard changes?*.
+
+#### General
+
+The UI settings of `config.toml`, with the same components and a live, read-only `config.toml`
+panel with **Open in pane ↗**.
+
+- **Interface:** Font family, Font size, Default shell (with Other… and its field) and Editor
+  command. Font family, font size and the default shell say *Applies after restart*.
+- **Behaviour:** switches *Warn before pasting several lines*, *Copy on select* and *Check for
+  updates*. They take effect when saved.
+- **Saving** writes only the keys that changed and keeps the comments: `[font] family` and
+  `size`, `[shell] default`, `[paste] warn_multiline`, `[selection] copy_on_select`,
+  `[updates] check` and `[editor] command`. The footer shows the status, **Save**, and
+  **Reload** / **Overwrite** when the file changed on disk.
+
+#### Updates
+
+The left column shows the installed version, *checked N min ago* (or *not checked yet*, *checked
+just now*), **Check now**, and the *Check for updates* switch, which writes `[updates] check`.
+The main area shows the release on offer: version, a badge for *N sessions keep running* or
+*restarts the host*, its summary lines (or *See release notes*), the download size, and **Update**
+or **Update now**; progress while it downloads or installs, and an error block with **Retry**
+when it failed. Below: *Installed vX* and **All release notes ↗**.
 
 ## Form components
 
-Static drawing for forms such as the workspace editor ([ADR-0015](../adr/0015-workspace-editor.md));
+Static drawing for forms such as the Settings tab ([ADR-0017](../adr/0017-settings-tab.md));
 the screen that uses them owns focus, keys and hit regions. Fields are `size::FIELD_H` high with a
 VOID fill: border NEBULA, CYAN when focused, FAILED when in error (error wins over focus).
 
@@ -260,16 +313,38 @@ VOID fill: border NEBULA, CYAN when focused, FAILED when in error (error wins ov
 - `swatches`: "Auto" and one `size::SWATCH` square per project colour, the selected one ringed in
   CYAN.
 - `key_value_row`: two fields and an `×` icon button, for environment variables.
-- `sheet`: the editor's frame. A SCRIM over the area, a card inset by `space::XXL`, and the content
-  rectangle inside it.
+- `switch`: a track and knob; CYAN with a VOID knob at the right when on, NEBULA_2 with a STAR
+  knob at the left when off, and a CYAN ring when focused.
+- `tree_row`: a six-dot drag handle in DIM, indentation by depth, an optional status mark, `↳`
+  below the root, a selected fill and a CYAN focus ring. A drag previews *into* with
+  `drop_preview`, or *before* / *after* with a CYAN line on the top or bottom edge.
+- `toml_view`: read-only highlighted TOML lines, scrolled, with the selected session's block
+  marked by a CYAN edge and a validation error line in FAILED.
+- `sheet`: the modal frame, still available for future modal dialogs. A SCRIM over the area, a
+  card inset by `space::XXL`, and the content rectangle inside it. The Settings tab does not use
+  it.
 
-## The version mark and the update dialog
+## The version mark and the update chip
 
 The installed version sits right after the wordmark in DIM (`v0.1.0`), in the brand band at the
-top of the sidebar. It is the only place the app talks about updates on its own ([ADR-0010](../adr/0010-in-app-updates.md)):
-a newer release turns it into `v0.1.0 → v0.2.0` with a CYAN dot, progress (`↓ v0.2.0 · 42%`)
-replaces it while installing, and a failure reads *Update failed* in FAILED. Nothing opens by itself; a click opens
-the dialog, a small card on the popup layer with one Primary button.
+top of the sidebar. It shows only the installed version, and a click on it opens Settings ›
+Updates. The update state lives in a **chip** in the command line, left of the host status, and
+it never opens anything by itself ([ADR-0017](../adr/0017-settings-tab.md) §5):
+
+| State | Chip |
+| --- | --- |
+| Up to date | none |
+| Available, sessions kept | CYAN, `v0.2.3 ready` |
+| Available, host restarts | WAITING, `v0.3.0 · restarts` |
+| Downloading or installing | `↓ 61%` or `Installing…`, CYAN on NEBULA |
+| Installed | DONE, `✓ v0.2.3`, for 10 s after the first start of a new version |
+| Failed | FAILED, `Update failed` |
+
+A click opens a **popover** on the popup layer, anchored above the chip; `Esc` or a click outside
+closes it. It shows the release summary, which sessions keep running or will end, and the actions:
+**Update**, *Later* and *Details* when sessions are kept; **Update now**, *On close* and *Details*
+when the release restarts the host; **Retry** and *Details* when it failed. *On close* installs
+the update when the window closes. The old modal update dialog is gone.
 
 ## Adding or changing a screen
 

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use crate::config::Profile;
 use crate::input::{Key, Mods};
 use crate::keys::{self, Shortcut};
+use crate::settings::Section;
 use crate::state::Here;
 use crate::switcher::{Branches, Seed, Switcher};
 use crate::view::vm::{PaletteItem, PaletteView};
@@ -18,70 +19,63 @@ use menel_ipc::msg::{GitError, SessionId};
 pub enum Action {
     /// The same as pressing the shortcut.
     Shortcut(Shortcut),
-    /// Open a session with `shell` (a `menel.toml` shell value) in `cwd`, as a tab of project
-    /// `group` when given. `name` is the wanted session name (a profile's); `None` lets the app
-    /// pick `shell-N`.
     NewSession {
         shell: String,
         cwd: Option<String>,
         name: Option<String>,
         group: Option<String>,
     },
-    /// Read `config.toml` again and apply it.
     ReloadConfig,
-    /// Look for a new release now and report the result in the banner.
     CheckUpdates,
-    /// Open the update dialog of the available release, or check first when none is known.
     InstallUpdate,
-    /// Rename the focused session to `name`, trimmed (the app checks it).
-    Rename { name: String },
-    /// Paste `text` into the focused session; the user already confirmed it.
-    Paste { text: String },
-    /// Open the branch switcher of the focused session.
+    Rename {
+        name: String,
+    },
+    Paste {
+        text: String,
+    },
     OpenSwitcher,
-    /// Switch `session`'s folder to `branch` (`remote/name` for a remote one). Unless `forced`,
-    /// the app first asks for confirmation when an agent works in that folder.
     GitSwitch {
         session: SessionId,
         branch: String,
         forced: bool,
     },
-    /// Ask for the worktree of `branch`, which the host creates when it has none.
-    GitWorktree { session: SessionId, branch: String },
-    /// A new tab in `session`'s project and shell, in the worktree folder `path`.
-    OpenWorktreeTab { session: SessionId, path: String },
-    /// Show `text` in the banner.
+    GitWorktree {
+        session: SessionId,
+        branch: String,
+    },
+    OpenWorktreeTab {
+        session: SessionId,
+        path: String,
+    },
     Notify(String),
-    /// Open the workspace editor on the focused tab's `menel.toml`, or pick one from the known
-    /// workspaces.
+    OpenSettings(Section),
     EditWorkspace,
-    /// Open the editor on this known `menel.toml`.
-    OpenWorkspaceFile { path: PathBuf },
-    /// Open the editor on `<dir>/menel.toml`, or on a new one when the folder has none. `dir` is
-    /// as typed (`~` allowed).
-    OpenWorkspaceDir { dir: String },
-    /// Open the editor on a new `<home>/<name>.toml`; `name` is a valid workspace name.
-    NewWorkspace { name: String },
-    /// Ask for a name, then save the focused tab's project (or tab and sub-agents) as a workspace.
+    OpenWorkspaceFile {
+        path: PathBuf,
+    },
+    OpenWorkspaceDir {
+        dir: String,
+    },
+    NewWorkspace {
+        name: String,
+    },
     SaveAsWorkspace,
-    /// Open the editor on a new `<home>/<name>.toml` filled from the open sessions.
-    SaveAsNamed { name: String },
-    /// Pick a workspace to add the focused tab to.
+    SaveAsNamed {
+        name: String,
+    },
     AddToWorkspace,
-    /// Open the editor on this known `menel.toml` with the focused tab added.
-    AddToWorkspaceFile { path: PathBuf },
+    AddToWorkspaceFile {
+        path: PathBuf,
+    },
 }
 
 /// Result of a key press or click while the palette is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Keep the palette open (and redraw).
     Stay,
-    /// Close it without doing anything.
     Close,
-    /// Close it and run this.
     Run(Action),
-    /// Run this and keep the palette open: it waits for the answer.
     Request(Action),
 }
 
@@ -89,7 +83,6 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub label: String,
-    /// The shortcut, e.g. `"Ctrl+Shift+T"`; empty when there is none.
     pub hint: String,
     pub what: EntryKind,
 }
@@ -98,14 +91,8 @@ pub struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryKind {
     Run(Action),
-    /// Switch the palette to a folder prompt; Enter then runs `Action::NewSession` with this
-    /// shell and the typed folder.
-    AskFolder {
-        shell: String,
-    },
-    /// Switch to a folder prompt; Enter then runs `Action::OpenWorkspaceDir`.
+    AskFolder { shell: String },
     AskWorkspaceFolder,
-    /// Switch to a name prompt; Enter then runs `Action::NewWorkspace`.
     AskWorkspaceName,
 }
 
@@ -207,6 +194,16 @@ pub fn entries(
             shell: default_shell.to_owned(),
         },
     ));
+    for (label, section) in [
+        ("Settings", None),
+        ("Settings: Workspaces", Some(Section::Workspaces)),
+        ("Settings: Updates", Some(Section::Updates)),
+        ("Settings: General", Some(Section::General)),
+    ] {
+        let action = Action::OpenSettings(section.unwrap_or(Section::Workspaces));
+        let hint = if section.is_none() { "Ctrl+," } else { "" };
+        list.push(entry(label, hint, EntryKind::Run(action)));
+    }
     list.push(entry(
         "Edit workspace…",
         "",
@@ -273,17 +270,11 @@ enum FolderFor {
 enum Mode {
     Commands,
     Folder(FolderFor),
-    /// The known workspaces, `None` until the app has read them. A last row opens a folder
-    /// prompt for a workspace that is not listed.
     Workspaces(Option<Vec<KnownItem>>),
     Rename,
     WorkspaceName,
-    /// Like `WorkspaceName`, for "Save as workspace…": the query starts as a suggestion.
     SaveAsName,
-    ConfirmPaste {
-        text: String,
-        lines: usize,
-    },
+    ConfirmPaste { text: String, lines: usize },
     Switcher(Box<Switcher>),
 }
 
@@ -294,13 +285,10 @@ pub struct Palette {
     query: String,
     selected: usize,
     mode: Mode,
-    /// The workspace list picks a workspace to add a tab to instead of one to edit.
     add_to: bool,
 }
 
 impl Palette {
-    /// The palette opened straight on the rename prompt, with `current` (the focused session's
-    /// name) as the query. Enter runs `Action::Rename`, Esc closes.
     pub fn rename(current: &str) -> Self {
         Self {
             entries: Vec::new(),
@@ -354,6 +342,18 @@ impl Palette {
         Self {
             add_to: true,
             ..Self::workspaces()
+        }
+    }
+
+    /// The palette opened on the name prompt of "New workspace…". Enter runs
+    /// `Action::NewWorkspace`, Esc closes.
+    pub fn workspace_name() -> Self {
+        Self {
+            entries: Vec::new(),
+            query: String::new(),
+            selected: 0,
+            mode: Mode::WorkspaceName,
+            add_to: false,
         }
     }
 
@@ -449,6 +449,7 @@ impl Palette {
                 | Mode::Switcher(_)
                 | Mode::SaveAsName
                 | Mode::Workspaces(_) => Outcome::Close,
+                Mode::WorkspaceName if self.entries.is_empty() => Outcome::Close,
                 Mode::WorkspaceName => {
                     self.back_to_commands();
                     Outcome::Stay
@@ -816,8 +817,8 @@ mod tests {
     fn windows_and_linux_lists() {
         let win = entries("wsl", &[], "windows", None, false);
         let lin = entries("bash", &[], "linux", None, false);
-        assert_eq!(win.len(), 28);
-        assert_eq!(lin.len(), 24);
+        assert_eq!(win.len(), 32);
+        assert_eq!(lin.len(), 28);
         assert_eq!(win[0].label, "New session");
         assert_eq!(win[0].hint, "");
         assert_eq!(win[1].label, "New session: WSL");
@@ -1034,7 +1035,7 @@ mod tests {
     #[test]
     fn filters_by_words_ignoring_case() {
         let mut p = palette();
-        assert_eq!(p.view().items.len(), 28);
+        assert_eq!(p.view().items.len(), 32);
         type_text(&mut p, "ZOOM");
         assert_eq!(labels(&p), ["Zoom in", "Zoom out", "Reset zoom"]);
         type_text(&mut p, " rE");
@@ -1055,7 +1056,7 @@ mod tests {
         let mut p = palette();
         assert_eq!(p.view().selected, Some(0));
         assert_eq!(p.key(&Key::Up, NONE), Outcome::Stay);
-        assert_eq!(p.view().selected, Some(27));
+        assert_eq!(p.view().selected, Some(31));
         p.key(&Key::Down, NONE);
         assert_eq!(p.view().selected, Some(0));
         p.key(&Key::Down, NONE);
@@ -1309,6 +1310,41 @@ mod tests {
         assert_eq!(p.view().query, "zoom");
         assert_eq!(p.view().selected, Some(0));
     }
+    #[test]
+    fn settings_entries_open_each_section() {
+        let list = entries("bash", &[], "linux", None, false);
+        let find = |label: &str| list.iter().find(|e| e.label == label).unwrap();
+        assert_eq!(find("Settings").hint, "Ctrl+,");
+        assert_eq!(
+            find("Settings").what,
+            EntryKind::Run(Action::OpenSettings(Section::Workspaces))
+        );
+        for (label, section) in [
+            ("Settings: Workspaces", Section::Workspaces),
+            ("Settings: Updates", Section::Updates),
+            ("Settings: General", Section::General),
+        ] {
+            assert_eq!(
+                find(label).what,
+                EntryKind::Run(Action::OpenSettings(section))
+            );
+        }
+    }
+
+    #[test]
+    fn the_new_workspace_prompt_opened_directly_closes_on_escape() {
+        let mut p = Palette::workspace_name();
+        assert_eq!(p.key(&Key::Escape, NONE), Outcome::Close);
+        let mut p = Palette::workspace_name();
+        type_text(&mut p, "echo");
+        assert_eq!(
+            p.key(&Key::Enter, NONE),
+            Outcome::Run(Action::NewWorkspace {
+                name: "echo".into()
+            })
+        );
+    }
+
     #[test]
     fn workspace_entries_are_listed() {
         let list = entries("bash", &[], "linux", None, false);

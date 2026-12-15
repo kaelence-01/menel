@@ -26,36 +26,28 @@
 //!
 //! [updates]
 //! check = true               # look for new MENEL releases (ADR-0010)
+//!
+//! [editor]
+//! command = "code --wait"    # program and args that open a file; default $EDITOR, else nano/notepad
 //! ```
 
 use std::path::{Path, PathBuf};
 
-/// Terminal font size used when the config does not set one, in logical px.
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
-/// Smallest terminal font size, for the config and for zoom.
 pub const MIN_FONT_SIZE: f32 = 8.0;
-/// Largest terminal font size, for the config and for zoom.
 pub const MAX_FONT_SIZE: f32 = 32.0;
 
 /// The settings the app uses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// `None`: the built-in preference list (JetBrains Mono, Cascadia Mono, Consolas, ...).
     pub font_family: Option<String>,
-    /// Logical px, always within `MIN_FONT_SIZE ..= MAX_FONT_SIZE`.
     pub font_size: f32,
-    /// A `shell` value as in `menel.toml`. `None`: the platform default.
     pub shell: Option<String>,
-    /// In file order, names unique.
     pub profiles: Vec<Profile>,
-    /// `[paste] warn_multiline`: ask before pasting several lines into a program without
-    /// bracketed paste, where each line break runs a command.
     pub warn_multiline_paste: bool,
-    /// `[selection] copy_on_select`: copy a mouse selection to the clipboard when it ends.
     pub copy_on_select: bool,
-    /// `[updates] check`: look for new releases in the background. The manual check from the
-    /// palette works either way.
     pub check_updates: bool,
+    pub editor_command: Option<String>,
 }
 
 impl Default for Config {
@@ -68,6 +60,7 @@ impl Default for Config {
             warn_multiline_paste: true,
             copy_on_select: true,
             check_updates: true,
+            editor_command: None,
         }
     }
 }
@@ -75,11 +68,8 @@ impl Default for Config {
 /// A named way to open a session, listed in the command palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
-    /// Never empty.
     pub name: String,
-    /// `None`: the default shell.
     pub shell: Option<String>,
-    /// As typed in the file; the app resolves it (`~`, Windows paths for WSL).
     pub cwd: Option<String>,
 }
 
@@ -137,6 +127,50 @@ fn save_zoom_at(path: &Path, zoom: Option<f32>) -> std::io::Result<()> {
             root.remove("zoom");
         }
     })
+}
+
+/// The `last_version` of a `ui-state.toml`: the MENEL version that ran last. `None` when missing,
+/// empty or not a string.
+pub fn parse_last_version(text: &str) -> Option<String> {
+    let root: toml::Table = text.parse().ok()?;
+    let v = root.get("last_version")?.as_str()?.trim();
+    (!v.is_empty()).then(|| v.to_owned())
+}
+
+/// The version that ran last, used to tell the first start of a new version.
+pub fn load_last_version(os: &str) -> Option<String> {
+    parse_last_version(&std::fs::read_to_string(state_path_for(os)?).ok()?)
+}
+
+/// Remembers `version` as the one that ran last. Zoom and known workspaces are kept.
+pub fn save_last_version(os: &str, version: &str) -> std::io::Result<()> {
+    match state_path_for(os) {
+        Some(path) => save_last_version_at(&path, version),
+        None => Ok(()),
+    }
+}
+
+fn state_path_for(os: &str) -> Option<PathBuf> {
+    zoom_path(os, &|k| std::env::var(k).ok())
+}
+
+fn save_last_version_at(path: &Path, version: &str) -> std::io::Result<()> {
+    update_state(path, |root| {
+        root.insert("last_version".into(), toml::Value::String(version.into()));
+    })
+}
+
+/// The command that opens a file for editing: the configured one, else `$EDITOR` when not empty,
+/// else `nano` for a WSL shell and `notepad` for a native one.
+pub fn editor_command_for(config: Option<&str>, env_editor: Option<&str>, wsl: bool) -> String {
+    let pick = |v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
+    pick(config)
+        .or_else(|| pick(env_editor))
+        .unwrap_or_else(|| (if wsl { "nano" } else { "notepad" }).to_owned())
 }
 
 /// Most workspace files `ui-state.toml` remembers.
@@ -274,7 +308,7 @@ fn update_state(path: &Path, change: impl FnOnce(&mut toml::Table)) -> std::io::
     let body = toml::to_string(&root).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("toml.tmp");
     let text = format!(
-        "# Written by MENEL: the last zoom (Ctrl+0 removes it) and known workspaces.\n{body}"
+        "# Written by MENEL: the last zoom (Ctrl+0 removes it), known workspaces and last version.\n{body}"
     );
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
@@ -395,7 +429,15 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
     let mut config = Config::default();
     warn_unknown(
         &root,
-        &["font", "shell", "profile", "paste", "selection", "updates"],
+        &[
+            "font",
+            "shell",
+            "profile",
+            "paste",
+            "selection",
+            "updates",
+            "editor",
+        ],
         "",
         &mut warnings,
     );
@@ -439,6 +481,10 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
             Some(toml::Value::Boolean(b)) => config.check_updates = *b,
             Some(_) => warnings.push(msg("updates.check must be true or false, using true")),
         }
+    }
+    if let Some(editor) = sub_table(&root, "editor")? {
+        warn_unknown(editor, &["command"], "editor", &mut warnings);
+        config.editor_command = opt_string(editor, "command", "editor.command")?;
     }
     Ok((config, warnings))
 }
@@ -923,6 +969,68 @@ cwd = "~/kaelence/menel"
         let (c, w) = parse("[updates]\nchannel = \"beta\"\n").unwrap();
         assert!(c.check_updates);
         assert_eq!(w, vec!["config.toml: unknown key `updates.channel`"]);
+    }
+
+    #[test]
+    fn editor_command_is_parsed_and_trimmed() {
+        assert_eq!(parse("").unwrap().0.editor_command, None);
+        let (c, w) = parse("[editor]\ncommand = \" code --wait \"\n").unwrap();
+        assert_eq!(c.editor_command.as_deref(), Some("code --wait"));
+        assert!(w.is_empty());
+        assert_eq!(
+            parse("[editor]\ncommand = \"  \"\n")
+                .unwrap()
+                .0
+                .editor_command,
+            None
+        );
+        assert_eq!(
+            err("[editor]\ncommand = 1\n"),
+            "config.toml: editor.command must be a string"
+        );
+    }
+
+    #[test]
+    fn unknown_editor_key_warns() {
+        let (_, w) = parse("[editor]\nargs = 1\n").unwrap();
+        assert_eq!(w, vec!["config.toml: unknown key `editor.args`"]);
+    }
+
+    #[test]
+    fn editor_command_for_picks_config_then_env_then_platform() {
+        assert_eq!(
+            editor_command_for(Some("code -w"), Some("vim"), true),
+            "code -w"
+        );
+        assert_eq!(editor_command_for(Some("  "), Some("vim"), true), "vim");
+        assert_eq!(editor_command_for(None, Some("vim"), false), "vim");
+        assert_eq!(editor_command_for(None, Some(""), true), "nano");
+        assert_eq!(editor_command_for(None, None, true), "nano");
+        assert_eq!(editor_command_for(None, None, false), "notepad");
+    }
+
+    #[test]
+    fn last_version_round_trip_keeps_zoom_and_workspaces() {
+        let (dir, file) = temp_state("version");
+        assert_eq!(parse_last_version(""), None);
+        assert_eq!(parse_last_version("last_version = 2\n"), None);
+        assert_eq!(parse_last_version("last_version = \" \"\n"), None);
+
+        save_zoom_at(&file, Some(18.5)).unwrap();
+        remember_workspace_at("linux", &file, Path::new("/a/menel.toml")).unwrap();
+        save_last_version_at(&file, "0.2.2").unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(parse_last_version(&text).as_deref(), Some("0.2.2"));
+        assert_eq!(load_zoom_at(&file), Some(18.5));
+        assert_eq!(read_workspaces(&file), paths(&["/a/menel.toml"]));
+
+        save_last_version_at(&file, "0.3.0").unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(parse_last_version(&text).as_deref(), Some("0.3.0"));
+        save_zoom_at(&file, None).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(parse_last_version(&text).as_deref(), Some("0.3.0"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

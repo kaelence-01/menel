@@ -182,6 +182,7 @@ mod tests {
             },
             archive_url: "https://example.invalid/a.zip".into(),
             notes_url: "https://example.invalid/notes".into(),
+            summary: vec![],
         }
     }
 

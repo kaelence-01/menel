@@ -7,8 +7,9 @@ use menel_render::{FontRole, FontWeight, GridSnapshot, Icon, Rect, Rgb};
 
 use super::geometry::{self, regions};
 use super::theme::{self, CYAN, format_cpu, format_mem};
+use super::ui::ChipKind;
 use super::vm::*;
-use super::{Panel, build, pane_rects, panel_at};
+use super::{Panel, build, pane_rects, panel_at, update};
 use crate::layout::{self, Node, Preset};
 
 const W: f32 = 1600.0;
@@ -136,7 +137,7 @@ fn sample() -> ViewModel {
         drop_preview: None,
         tab_insert: None,
         picker: None,
-        editor: None,
+        settings: None,
     }
 }
 
@@ -912,12 +913,19 @@ fn flash_draws_the_pane_border_in_the_waiting_colour() {
     assert!(waiting(&vm));
 }
 
-fn update_vm(state: UpdateState, dialog: bool) -> ViewModel {
+fn update_vm(state: UpdateState, popover: bool) -> ViewModel {
     let mut vm = sample();
     vm.update = UpdateView {
         current: "0.1.0".into(),
         state,
-        dialog,
+        popover,
+        release: Some(ReleaseInfo {
+            summary: vec!["Settings is now a tab.".into(), "Fewer redraws.".into()],
+            size: 18 * 1024 * 1024,
+        }),
+        on_close: false,
+        sessions: vec!["main".into(), "api".into(), "web".into()],
+        installed: None,
     };
     vm
 }
@@ -948,10 +956,67 @@ fn has_hit(hits: &[HitRegion], h: Hit) -> bool {
 }
 
 #[test]
-fn idle_version_mark_is_plain_text() {
-    let (texts, _, hits) = update_frame(&update_vm(UpdateState::Idle, false));
-    assert!(texts.iter().any(|t| t == "v0.1.0"));
-    assert!(!has_hit(&hits, Hit::UpdateOpen));
+fn the_chip_follows_the_state() {
+    let kind = |s: UpdateState| update::chip_of(&update_vm(s, false).update);
+    assert_eq!(kind(UpdateState::Idle), None);
+    assert_eq!(
+        kind(available(false)),
+        Some((ChipKind::Accent, "v0.2.0 ready".into()))
+    );
+    assert_eq!(
+        kind(available(true)),
+        Some((ChipKind::Warning, "v0.2.0 · restarts".into()))
+    );
+    let down = UpdateState::Downloading {
+        version: "0.2.0".into(),
+        fraction: 0.61,
+    };
+    assert_eq!(kind(down), Some((ChipKind::Progress, "↓ 61%".into())));
+    let inst = UpdateState::Installing {
+        version: "0.2.0".into(),
+    };
+    assert_eq!(kind(inst), Some((ChipKind::Progress, "Installing…".into())));
+    assert_eq!(
+        kind(failed()),
+        Some((ChipKind::Failed, "Update failed".into()))
+    );
+    let mut done = update_vm(UpdateState::Idle, false);
+    done.update.installed = Some("0.2.0".into());
+    assert_eq!(
+        update::chip_of(&done.update),
+        Some((ChipKind::Done, "✓ v0.2.0".into()))
+    );
+}
+
+#[test]
+fn the_version_mark_is_plain_dim_text_that_opens_updates() {
+    for state in [
+        UpdateState::Idle,
+        available(false),
+        available(true),
+        failed(),
+        UpdateState::Downloading {
+            version: "0.2.0".into(),
+            fraction: 0.5,
+        },
+    ] {
+        let (frame, hits) = build(&update_vm(state, false), W, H, &cfg(1.0), &mut measure);
+        let mark = frame
+            .texts
+            .iter()
+            .find(|t| t.text == "v0.1.0")
+            .expect("mark");
+        assert_eq!(mark.color, theme::DIM);
+        let band = brand_band();
+        for t in frame
+            .texts
+            .iter()
+            .filter(|t| t.x < band.x + band.w && t.y < band.y + band.h)
+        {
+            assert!(!t.text.contains(['→', '↓', '%']), "{}", t.text);
+        }
+        assert!(has_hit(&hits, Hit::VersionMark));
+    }
 }
 
 #[test]
@@ -959,189 +1024,196 @@ fn empty_current_version_draws_no_mark() {
     let mut vm = update_vm(available(false), false);
     vm.update.current = String::new();
     let (texts, _, hits) = update_frame(&vm);
-    assert!(!texts.iter().any(|t| t.starts_with("v0.")));
-    assert!(!has_hit(&hits, Hit::UpdateOpen));
-}
-
-#[test]
-fn available_mark_is_clickable_and_opens_no_dialog_by_itself() {
-    let (texts, popup, hits) = update_frame(&update_vm(available(false), false));
-    assert!(texts.iter().any(|t| t == "v0.1.0"));
-    assert!(texts.iter().any(|t| t == "→ v0.2.0"));
-    assert!(has_hit(&hits, Hit::UpdateOpen));
-    assert!(!has_hit(&hits, Hit::UpdateConfirm));
-    assert!(popup.is_empty());
+    assert!(!texts.iter().any(|t| t.starts_with("v0.1")));
+    assert!(!has_hit(&hits, Hit::VersionMark));
 }
 
 #[test]
 fn version_mark_clears_the_title_and_stays_in_the_brand_band() {
     let band = brand_band();
-    for state in [UpdateState::Idle, available(false), failed()] {
-        let vm = update_vm(state, false);
-        let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
-        let run = |s: &str| {
-            let t = frame.texts.iter().find(|t| t.text == s).expect(s);
-            (t.x, t.x + measure(&t.text, t.size, t.role, t.weight, 0.0))
-        };
-        let mark_end = match &vm.update.state {
-            UpdateState::Idle => run("v0.1.0").1,
-            _ => {
-                let r = hits.iter().find(|r| r.hit == Hit::UpdateOpen).unwrap().rect;
-                r.x + r.w
-            }
-        };
-        // The title ("MENEL" in `sample()`) is the only Ui-role run with that text.
-        let title = frame
-            .texts
-            .iter()
-            .find(|t| t.text == "MENEL" && t.role == FontRole::Mono)
-            .map_or(f32::MAX, |t| t.x);
-        assert!(title >= mark_end);
-        assert!(mark_end <= band.x + band.w, "{:?}", vm.update.state);
-    }
+    let vm = update_vm(available(true), false);
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let r = hits
+        .iter()
+        .find(|r| r.hit == Hit::VersionMark)
+        .unwrap()
+        .rect;
+    let title = frame
+        .texts
+        .iter()
+        .find(|t| t.text == "MENEL" && t.role == FontRole::Mono)
+        .map_or(f32::MAX, |t| t.x);
+    assert!(title >= r.x + r.w);
+    assert!(r.x + r.w <= band.x + band.w);
 }
 
 #[test]
-fn available_dialog_has_text_buttons_and_hits() {
+fn the_chip_sits_in_the_command_line_and_opens_nothing_by_itself() {
+    let vm = update_vm(available(false), false);
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let chip = hits
+        .iter()
+        .find(|r| r.hit == Hit::UpdateChip)
+        .expect("chip");
+    let line = geometry::regions(W, H, vm.show_right_panel, &cfg(1.0)).status;
+    assert!(chip.rect.y >= line.y && chip.rect.y + chip.rect.h <= line.y + line.h);
+    let host = frame
+        .texts
+        .iter()
+        .find(|t| t.text == "host connected")
+        .unwrap();
+    assert!(chip.rect.x + chip.rect.w <= host.x);
+    assert!(frame.texts.iter().any(|t| t.text == "v0.2.0 ready"));
+    assert!(frame.popup.texts.is_empty());
+    assert!(!has_hit(&hits, Hit::UpdateConfirm));
+}
+
+#[test]
+fn no_chip_when_idle() {
+    let (_, hits) = build(
+        &update_vm(UpdateState::Idle, false),
+        W,
+        H,
+        &cfg(1.0),
+        &mut measure,
+    );
+    assert!(!has_hit(&hits, Hit::UpdateChip));
+}
+
+#[test]
+fn available_popover_has_the_summary_the_sessions_and_three_buttons() {
     let (_, popup, hits) = update_frame(&update_vm(available(false), true));
     for want in [
-        "MENEL v0.2.0 is available",
-        "You have v0.1.0.",
-        "Release notes",
+        "Update to v0.2.0",
+        "Settings is now a tab.",
+        "Your 3 sessions keep running.",
         "Update",
         "Later",
+        "Details",
     ] {
         assert!(popup.iter().any(|t| t == want), "{want}");
     }
-    assert!(
-        popup
-            .iter()
-            .any(|t| t.starts_with("Your sessions stay open"))
-    );
-    assert!(!popup.iter().any(|t| t.starts_with("This update restarts")));
-    for h in [Hit::UpdateConfirm, Hit::UpdateLater, Hit::UpdateNotes] {
+    for h in [Hit::UpdateConfirm, Hit::UpdateLater, Hit::UpdateDetails] {
         assert!(has_hit(&hits, h.clone()), "{h:?}");
     }
+    assert!(!has_hit(&hits, Hit::UpdateOnClose));
 }
 
 #[test]
-fn dialog_warns_when_the_host_restarts() {
-    let vm = update_vm(available(true), true);
-    let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
-    let warn = frame
-        .popup
-        .texts
-        .iter()
-        .find(|t| t.text.starts_with("This update restarts the session host"))
-        .expect("warning");
-    assert_eq!(warn.color, theme::WAITING);
+fn an_empty_summary_offers_the_release_notes() {
+    let mut vm = update_vm(available(false), true);
+    vm.update.release = Some(ReleaseInfo::default());
+    let (_, popup, hits) = update_frame(&vm);
+    assert!(popup.iter().any(|t| t == "See release notes"));
+    assert!(has_hit(&hits, Hit::UpdateNotes));
+}
+
+#[test]
+fn restart_popover_lists_four_names_then_how_many_more() {
+    let mut vm = update_vm(available(true), true);
+    vm.update.sessions = (1..=7).map(|i| format!("s{i}")).collect();
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let popup: Vec<&str> = frame.popup.texts.iter().map(|t| t.text.as_str()).collect();
+    assert!(popup.contains(&"v0.2.0 restarts the session host"));
+    assert!(popup.contains(&"These sessions will end:"));
+    for n in 1..=4 {
+        assert!(popup.contains(&format!("· s{n}").as_str()));
+    }
+    assert!(!popup.contains(&"· s5"));
+    assert!(popup.contains(&"and 3 more"));
+    for want in ["Update now", "On close", "Details"] {
+        assert!(popup.contains(&want), "{want}");
+    }
+    for h in [Hit::UpdateConfirm, Hit::UpdateOnClose, Hit::UpdateDetails] {
+        assert!(has_hit(&hits, h.clone()), "{h:?}");
+    }
     assert!(
         frame
             .popup
-            .texts
+            .rects
             .iter()
-            .any(|t| t.text.starts_with("MENEL restarts once"))
-    );
-    assert!(
-        !frame
-            .popup
-            .texts
-            .iter()
-            .any(|t| t.text.starts_with("Your sessions stay open"))
+            .any(|r| r.border.map(|b| b.color) == Some(theme::WAITING))
     );
 }
 
 #[test]
-fn downloading_shows_progress_without_a_click_target() {
-    let state = UpdateState::Downloading {
-        version: "0.2.0".into(),
-        fraction: 0.42,
-    };
-    let (texts, _, hits) = update_frame(&update_vm(state, false));
-    assert!(texts.iter().any(|t| t == "↓ v0.2.0 · 42%"));
-    assert!(!has_hit(&hits, Hit::UpdateOpen));
-}
-
-#[test]
-fn installing_shows_its_label() {
-    let state = UpdateState::Installing {
-        version: "0.2.0".into(),
-    };
-    let (texts, _, _) = update_frame(&update_vm(state, false));
-    assert!(texts.iter().any(|t| t == "Installing v0.2.0…"));
-}
-
-#[test]
-fn failed_dialog_offers_retry_and_close() {
-    let (texts, popup, hits) = update_frame(&update_vm(failed(), true));
-    assert!(texts.iter().any(|t| t == "Update failed"));
-    for want in [
-        "The update to v0.2.0 failed",
-        "Download failed",
-        "Retry",
-        "Close",
-    ] {
-        assert!(popup.iter().any(|t| t == want), "{want}");
+fn failed_popover_shows_the_message_with_retry_and_details() {
+    let vm = update_vm(failed(), true);
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let popup: Vec<&str> = frame.popup.texts.iter().map(|t| t.text.as_str()).collect();
+    for want in ["Download failed", "Retry", "Details"] {
+        assert!(popup.contains(&want), "{want}");
     }
+    assert!(
+        frame
+            .popup
+            .rects
+            .iter()
+            .any(|r| r.border.map(|b| b.color) == Some(theme::FAILED))
+    );
     assert!(has_hit(&hits, Hit::UpdateConfirm));
-    assert!(has_hit(&hits, Hit::UpdateLater));
-    assert!(has_hit(&hits, Hit::UpdateOpen));
     assert!(!has_hit(&hits, Hit::UpdateNotes));
 }
 
 #[test]
-fn dialog_is_not_drawn_outside_available_and_failed() {
-    let downloading = UpdateState::Downloading {
+fn the_progress_popover_has_a_meter_and_the_size() {
+    let state = UpdateState::Downloading {
         version: "0.2.0".into(),
         fraction: 0.5,
     };
-    for state in [UpdateState::Idle, downloading] {
-        let (_, popup, hits) = update_frame(&update_vm(state, true));
-        assert!(popup.is_empty());
-        assert!(!has_hit(&hits, Hit::UpdateConfirm));
-    }
+    let (_, popup, hits) = update_frame(&update_vm(state, true));
+    assert!(popup.iter().any(|t| t == "Downloading v0.2.0"));
+    assert!(popup.iter().any(|t| t == "50% of 18 MB"));
+    assert!(!has_hit(&hits, Hit::UpdateConfirm));
 }
 
 #[test]
-fn dialog_content_stays_inside_the_card_and_strips_stay_outside() {
+fn the_installed_popover_leads_to_the_updates_section() {
+    let mut vm = update_vm(UpdateState::Idle, true);
+    vm.update.installed = Some("0.2.0".into());
+    let (_, popup, hits) = update_frame(&vm);
+    assert!(popup.iter().any(|t| t == "What's new"));
+    assert!(has_hit(&hits, Hit::UpdateDetails));
+}
+
+#[test]
+fn a_closed_popover_draws_nothing_on_the_popup_layer() {
+    let (_, popup, hits) = update_frame(&update_vm(available(false), false));
+    assert!(popup.is_empty());
+    assert!(!has_hit(&hits, Hit::UpdatePopover));
+}
+
+#[test]
+fn the_popover_stays_inside_the_window_and_its_hits_inside_its_card() {
     for (w, state) in [
         (W, available(false)),
         (W, available(true)),
         (W, failed()),
-        (420.0, available(true)),
+        (360.0, available(true)),
     ] {
         let vm = update_vm(state, true);
         let (frame, hits) = build(&vm, w, H, &cfg(1.0), &mut measure);
-        let card = frame
-            .popup
-            .rects
+        let card = hits
             .iter()
-            .find(|r| r.color == theme::OBSIDIAN && r.rect.y == theme::size::PALETTE_TOP)
-            .expect("card")
+            .find(|r| r.hit == Hit::UpdatePopover)
+            .unwrap()
             .rect;
+        assert!(card.x >= 0.0 && card.x + card.w <= w + 0.5 && card.y >= 0.0);
+        for r in &hits {
+            if matches!(
+                r.hit,
+                Hit::UpdateConfirm | Hit::UpdateLater | Hit::UpdateOnClose | Hit::UpdateDetails
+            ) {
+                assert!(inside(&r.rect, &card), "{:?}", r.hit);
+            }
+        }
         for t in &frame.popup.texts {
-            let tw = t.max_width.unwrap_or(0.0);
-            assert!(
-                t.x >= card.x && t.x + tw <= card.x + card.w + 0.5,
-                "{}",
-                t.text
-            );
             assert!(
                 t.y >= card.y && t.y + t.size <= card.y + card.h,
                 "{}",
                 t.text
             );
         }
-        let mut strips = 0;
-        for r in &hits {
-            match r.hit {
-                Hit::UpdateConfirm | Hit::UpdateNotes => assert!(inside(&r.rect, &card)),
-                Hit::UpdateLater if overlaps(&r.rect, &card) => assert!(inside(&r.rect, &card)),
-                Hit::UpdateLater => strips += 1,
-                _ => {}
-            }
-        }
-        assert_eq!(strips, 4);
     }
 }
 
@@ -1663,4 +1735,538 @@ fn a_confirmation_wraps_into_the_card_and_offers_its_two_buttons() {
         })
         .collect();
     assert_eq!(items, [0, 1]);
+}
+
+// ----- the Settings tab (ADR-0017) ------------------------------------------------------------
+
+fn ws_item(name: &str, depth: u8, running: bool) -> SessionItem {
+    SessionItem {
+        name: name.into(),
+        depth,
+        running,
+        error: false,
+    }
+}
+
+fn settings_form() -> EditorView {
+    let choice = |l: &str| ChoiceView {
+        label: l.into(),
+        other: None,
+        error: false,
+    };
+    EditorView {
+        loading: None,
+        name: "echo".into(),
+        path: "/h/echo.toml".into(),
+        kept: String::new(),
+        focus: EditorField::SessionName,
+        caret: 0,
+        project: ProjectForm {
+            name: "echo".into(),
+            name_error: false,
+            colour: None,
+            root: String::new(),
+            shell: choice("Default"),
+        },
+        sessions: vec![
+            ws_item("tyt", 0, true),
+            ws_item("api", 1, true),
+            ws_item("worker", 1, false),
+        ],
+        header: false,
+        selected: Some(1),
+        detail: Some(SessionForm {
+            name: "api".into(),
+            name_error: false,
+            parent: choice("tyt"),
+            shell: choice("Default"),
+            folder: String::new(),
+            folder_hint: "Inherit from tyt".into(),
+            runs: "Shell".into(),
+            agent: None,
+            command: None,
+            command_error: false,
+            env: Vec::new(),
+            can_move_up: true,
+            can_move_down: true,
+        }),
+        status: StatusLine {
+            text: "Saved".into(),
+            kind: StatusKind::Saved,
+        },
+        note: String::new(),
+        restart_selected: false,
+        restart_changed: 0,
+        conflict: false,
+        saving: false,
+        toml: "[workspace]\nname = \"echo\"\n".into(),
+        toml_error_line: None,
+    }
+}
+
+fn settings_view(section: SettingsSection, focused: bool) -> SettingsView {
+    SettingsView {
+        focused,
+        section,
+        update_available: false,
+        discard: false,
+        workspaces: WorkspacesView {
+            rows: vec![
+                WorkspaceRow {
+                    name: "echo".into(),
+                    color: menel_ipc::msg::ProjectColor::Lilac,
+                    running: 2,
+                },
+                WorkspaceRow {
+                    name: "web".into(),
+                    color: menel_ipc::msg::ProjectColor::Orchid,
+                    running: 0,
+                },
+            ],
+            open: Some(0),
+            editor: Some(settings_form()),
+            toml: TomlPanel {
+                file: "echo.toml".into(),
+                text: "[workspace]\nname = \"echo\"\n".into(),
+                scroll: 0,
+                mark: None,
+                error_line: None,
+            },
+        },
+        updates: UpdatesView::default(),
+        general: GeneralState::Failed("Loading…".into()),
+        centre_toml: false,
+        drag: None,
+    }
+}
+
+fn with_settings(s: SettingsView) -> ViewModel {
+    ViewModel {
+        tab_bar: Some(bar(vec![tab_view(1, "s1", 0, false, true)])),
+        settings: Some(s),
+        ..sample()
+    }
+}
+
+fn texts_of(frame: &menel_render::Frame) -> Vec<&str> {
+    frame.texts.iter().map(|t| t.text.as_str()).collect()
+}
+
+#[test]
+fn the_settings_tab_is_drawn_after_the_tabs_with_a_close_mark_only_when_focused() {
+    let cfg = cfg(1.0);
+    for focused in [false, true] {
+        let vm = with_settings(settings_view(SettingsSection::Workspaces, focused));
+        let (frame, hits) = build(&vm, W, H, &cfg, &mut measure);
+        assert!(texts_of(&frame).contains(&"⚙ Settings"));
+        let tab_rect = hits
+            .iter()
+            .find(|h| h.hit == Hit::SettingsTab)
+            .expect("the tab is clickable")
+            .rect;
+        let plus = hits
+            .iter()
+            .find(|h| matches!(h.hit, Hit::NewTabIn(_)) && h.rect.y < tab_rect.y + tab_rect.h)
+            .expect("the plus button of the tab bar")
+            .rect;
+        let session = hits
+            .iter()
+            .find(|h| matches!(h.hit, Hit::Tab(_)) && h.rect.y < tab_rect.y + tab_rect.h)
+            .expect("a session tab")
+            .rect;
+        assert!(
+            tab_rect.x >= session.x + session.w,
+            "after the session tabs"
+        );
+        assert!(tab_rect.x + tab_rect.w <= plus.x, "before the plus");
+        assert_eq!(has_hit(&hits, Hit::CloseSettings), focused);
+    }
+}
+
+#[test]
+fn no_settings_tab_without_the_view() {
+    let vm = with_bar(bar(vec![tab_view(1, "s1", 0, false, true)]));
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    assert!(!texts_of(&frame).contains(&"⚙ Settings"));
+    assert!(!has_hit(&hits, Hit::SettingsTab));
+}
+
+#[test]
+fn a_focused_settings_tab_replaces_the_panes_and_an_unfocused_one_does_not() {
+    let cfg = cfg(1.0);
+    let pane_hits = |hits: &[HitRegion]| hits.iter().any(|h| matches!(h.hit, Hit::Pane(_)));
+    let (_, shown) = build(
+        &with_settings(settings_view(SettingsSection::Workspaces, false)),
+        W,
+        H,
+        &cfg,
+        &mut measure,
+    );
+    assert!(
+        pane_hits(&shown),
+        "the panes are there while Settings is behind them"
+    );
+    assert!(!has_hit(&shown, Hit::Settings(SettingsHit::NewWorkspace)));
+
+    let (frame, hits) = build(
+        &with_settings(settings_view(SettingsSection::Workspaces, true)),
+        W,
+        H,
+        &cfg,
+        &mut measure,
+    );
+    assert!(!pane_hits(&hits), "no pane is drawn or clickable");
+    assert!(has_hit(&hits, Hit::Settings(SettingsHit::NewWorkspace)));
+    assert!(frame.grids.is_empty(), "no terminal grid is drawn");
+    assert!(
+        has_hit(&hits, Hit::Session(SessionId(1))),
+        "the sidebar stays clickable"
+    );
+}
+
+#[test]
+fn the_tree_offers_every_workspace_the_open_ones_sessions_and_the_buttons() {
+    let (frame, hits) = build(
+        &with_settings(settings_view(SettingsSection::Workspaces, true)),
+        W,
+        H,
+        &cfg(1.0),
+        &mut measure,
+    );
+    let texts = texts_of(&frame);
+    for t in [
+        "2 running",
+        "stopped",
+        "tyt",
+        "↳ api",
+        "↳ worker",
+        "+ Add session",
+    ] {
+        assert!(texts.contains(&t), "{t}");
+    }
+    for hit in [
+        Hit::Editor(EditorHit::Header),
+        Hit::Settings(SettingsHit::Workspace(1)),
+        Hit::Editor(EditorHit::Session(0)),
+        Hit::Editor(EditorHit::Session(2)),
+        Hit::Editor(EditorHit::Field(EditorField::AddSession)),
+        Hit::Settings(SettingsHit::NewWorkspace),
+        Hit::Settings(SettingsHit::SaveOpenTabs),
+        Hit::Editor(EditorHit::Save),
+        Hit::Editor(EditorHit::SaveAndStart),
+    ] {
+        assert!(has_hit(&hits, hit.clone()), "{hit:?}");
+    }
+    assert!(
+        !has_hit(&hits, Hit::Settings(SettingsHit::Workspace(0))),
+        "the open workspace selects its own row instead"
+    );
+}
+
+#[test]
+fn the_section_control_has_one_hit_per_section_and_a_dot_on_updates() {
+    let cfg = cfg(1.0);
+    let mut s = settings_view(SettingsSection::Workspaces, true);
+    let (plain, hits) = build(&with_settings(s.clone()), W, H, &cfg, &mut measure);
+    for section in SettingsSection::ALL {
+        assert!(has_hit(&hits, Hit::Settings(SettingsHit::Section(section))));
+    }
+    s.update_available = true;
+    let (dotted, _) = build(&with_settings(s), W, H, &cfg, &mut measure);
+    let cyan_dots = |f: &menel_render::Frame| {
+        f.rects
+            .iter()
+            .filter(|r| r.color == CYAN && r.radius > 0.0 && (r.rect.w - r.rect.h).abs() < 0.5)
+            .count()
+    };
+    assert_eq!(cyan_dots(&dotted), cyan_dots(&plain) + 1);
+}
+
+#[test]
+fn a_general_form_that_cannot_open_says_why_and_offers_the_file() {
+    let mut view = settings_view(SettingsSection::General, true);
+    view.general = GeneralState::Failed("config.toml: expected `=`".into());
+    let (frame, hits) = build(&with_settings(view), W, H, &cfg(1.0), &mut measure);
+    assert!(texts_of(&frame).iter().any(|t| t.contains("expected")));
+    assert!(has_hit(&hits, Hit::Settings(SettingsHit::OpenInPane)));
+    assert!(has_hit(
+        &hits,
+        Hit::Settings(SettingsHit::Section(SettingsSection::General))
+    ));
+    assert!(!has_hit(&hits, Hit::Settings(SettingsHit::NewWorkspace)));
+}
+
+#[test]
+fn the_general_form_and_its_toml_draw_side_by_side() {
+    let mut view = settings_view(SettingsSection::General, true);
+    let mut general = GeneralView {
+        path: "/h/config.toml".into(),
+        focus: GeneralField::FontFamily,
+        caret: 0,
+        font_family: String::new(),
+        font_size: "14".into(),
+        size_error: false,
+        shell: ChoiceView {
+            label: "Default".into(),
+            other: None,
+            error: false,
+        },
+        warn_multiline: true,
+        copy_on_select: true,
+        check_updates: true,
+        editor_command: String::new(),
+        editor_hint: "nano".into(),
+        restart: RestartFields::default(),
+        status: StatusLine {
+            text: "Saved".into(),
+            kind: StatusKind::Saved,
+        },
+        conflict: false,
+        toml: TomlPanel {
+            file: "config.toml".into(),
+            text: "[font]\nsize = 14\n".into(),
+            scroll: 0,
+            mark: None,
+            error_line: None,
+        },
+    };
+    general.toml.text = "[font]\nsize = 14\n".into();
+    view.general = GeneralState::Ready(Box::new(general));
+    let (frame, hits) = build(&with_settings(view), 1800.0, H, &cfg(1.0), &mut measure);
+    let texts = texts_of(&frame);
+    assert!(texts.contains(&"config.toml") && texts.contains(&"live"));
+    assert!(
+        texts.contains(&"Interface") || texts.iter().any(|t| t.eq_ignore_ascii_case("interface"))
+    );
+    assert!(has_hit(&hits, Hit::Settings(SettingsHit::GeneralSave)));
+    assert!(has_hit(&hits, Hit::Settings(SettingsHit::OpenInPane)));
+    assert!(has_hit(
+        &hits,
+        Hit::Settings(SettingsHit::General(GeneralField::CheckUpdates))
+    ));
+}
+
+#[test]
+fn a_narrow_window_switches_the_centre_between_the_form_and_the_toml() {
+    let cfg = cfg(1.0);
+    let mut view = settings_view(SettingsSection::Workspaces, true);
+    let (frame, hits) = build(&with_settings(view.clone()), 1100.0, H, &cfg, &mut measure);
+    assert!(texts_of(&frame).contains(&"Form") && texts_of(&frame).contains(&"TOML"));
+    assert!(has_hit(&hits, Hit::Settings(SettingsHit::ShowToml(true))));
+    assert!(has_hit(&hits, Hit::Settings(SettingsHit::ShowToml(false))));
+    assert!(has_hit(&hits, Hit::Editor(EditorHit::Save)), "the form");
+    assert!(!has_hit(&hits, Hit::Settings(SettingsHit::OpenInPane)));
+
+    view.centre_toml = true;
+    let (frame, hits) = build(&with_settings(view), 1100.0, H, &cfg, &mut measure);
+    assert!(texts_of(&frame).contains(&"echo.toml"));
+    assert!(has_hit(&hits, Hit::Settings(SettingsHit::OpenInPane)));
+    assert!(!has_hit(&hits, Hit::Editor(EditorHit::Save)), "the TOML");
+
+    let wide = with_settings(settings_view(SettingsSection::Workspaces, true));
+    let (_, hits) = build(&wide, 1800.0, H, &cfg, &mut measure);
+    assert!(!has_hit(&hits, Hit::Settings(SettingsHit::ShowToml(true))));
+}
+
+#[test]
+fn the_tree_rows_have_a_handle_and_the_drop_target_is_drawn() {
+    let cfg = cfg(1.0);
+    let mut view = settings_view(SettingsSection::Workspaces, true);
+    let (_, hits) = build(&with_settings(view.clone()), 1800.0, H, &cfg, &mut measure);
+    for n in 0..3 {
+        assert!(has_hit(&hits, Hit::Settings(SettingsHit::TreeHandle(n))));
+        assert!(has_hit(&hits, Hit::Editor(EditorHit::Session(n))));
+    }
+    let has_preview = |f: &menel_render::Frame| {
+        f.rects
+            .iter()
+            .chain(&f.overlay)
+            .any(|p| p.color == super::theme::DROP_FILL)
+    };
+    let plain = build(&with_settings(view.clone()), 1800.0, H, &cfg, &mut measure).0;
+    assert!(!has_preview(&plain));
+    view.drag = Some(TreeDrag {
+        session: 2,
+        target: Some((0, TreeZone::Into)),
+    });
+    let dragging = build(&with_settings(view), 1800.0, H, &cfg, &mut measure).0;
+    assert!(
+        has_preview(&dragging),
+        "the Into target shows the drop preview"
+    );
+}
+
+#[test]
+fn the_toml_column_shows_the_file_and_hides_in_a_narrow_window() {
+    let cfg = cfg(1.0);
+    let vm = with_settings(settings_view(SettingsSection::Workspaces, true));
+    let (wide, _) = build(&vm, 1800.0, H, &cfg, &mut measure);
+    let texts = texts_of(&wide);
+    assert!(texts.contains(&"echo.toml") && texts.contains(&"live"));
+    assert!(texts.contains(&"Open in pane ↗"));
+    assert!(super::settings_toml(1800.0, H, true, &cfg).is_some());
+
+    let (narrow, hits) = build(&vm, 1100.0, H, &cfg, &mut measure);
+    let texts = texts_of(&narrow);
+    assert!(!texts.contains(&"echo.toml") && !texts.contains(&"live"));
+    assert!(super::settings_toml(1100.0, H, true, &cfg).is_none());
+    assert!(
+        has_hit(&hits, Hit::Editor(EditorHit::Save)),
+        "the form stays"
+    );
+}
+
+#[test]
+fn the_columns_keep_the_form_at_least_its_minimum_and_never_overlap() {
+    for scale in [1.0_f32, 1.5] {
+        for w in [700.0_f32, 900.0, 1000.0, 1300.0, 2000.0] {
+            let area = Rect {
+                x: 10.0,
+                y: 10.0,
+                w: w * scale,
+                h: 600.0,
+            };
+            let c = super::settings::columns(area, scale);
+            assert!(c.tree.x + c.tree.w <= c.form.x);
+            if let Some(t) = c.toml {
+                assert!(c.form.x + c.form.w <= t.x);
+                assert!(t.x + t.w <= area.x + area.w + 0.5);
+                assert!(
+                    c.form.w >= geometry::px(theme::size::SETTINGS_FORM_MIN_W, scale) - 0.5,
+                    "{w}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_discard_question_has_its_buttons_over_the_tab() {
+    let mut s = settings_view(SettingsSection::Workspaces, true);
+    s.discard = true;
+    let (frame, hits) = build(&with_settings(s), W, H, &cfg(1.0), &mut measure);
+    assert!(has_hit(&hits, Hit::Settings(SettingsHit::Discard)));
+    assert!(has_hit(&hits, Hit::Settings(SettingsHit::KeepEditing)));
+    assert!(
+        frame
+            .popup
+            .texts
+            .iter()
+            .any(|t| t.text == "Discard changes?")
+    );
+}
+
+#[test]
+fn the_toml_error_line_and_the_marked_block_are_drawn_in_their_colours() {
+    let cfg = cfg(1.0);
+    let mut s = settings_view(SettingsSection::Workspaces, true);
+    s.workspaces.toml.mark = Some((0, 1));
+    let (marked, _) = build(&with_settings(s.clone()), 1800.0, H, &cfg, &mut measure);
+    assert!(marked.rects.iter().any(|r| r.color == CYAN));
+    s.workspaces.toml.error_line = Some(1);
+    let (failed, _) = build(&with_settings(s), 1800.0, H, &cfg, &mut measure);
+    assert!(failed.rects.iter().any(|r| r.color == theme::FAILED));
+}
+
+fn updates_section(update: UpdateView, focus: Option<UpdatesFocus>) -> ViewModel {
+    let mut s = settings_view(SettingsSection::Updates, true);
+    s.updates = UpdatesView {
+        update,
+        checked_minutes: Some(3),
+        check_enabled: true,
+        focus,
+        error: None,
+    };
+    with_settings(s)
+}
+
+#[test]
+fn the_updates_section_draws_its_controls_and_their_hits() {
+    let update = update_vm(available(false), false).update;
+    let vm = updates_section(update, None);
+    let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let texts = texts_of(&frame);
+    for want in [
+        "v0.1.0",
+        "checked 3 min ago",
+        "Check now",
+        "Check for updates",
+        "v0.2.0",
+        "3 sessions keep running",
+        "Settings is now a tab.",
+        "Download size 18 MB",
+        "Update",
+        "Installed v0.1.0",
+        "All release notes ↗",
+    ] {
+        assert!(texts.contains(&want), "{want}");
+    }
+    for h in [
+        Hit::Settings(SettingsHit::CheckNow),
+        Hit::Settings(SettingsHit::ToggleCheck),
+        Hit::Settings(SettingsHit::AllNotes),
+        Hit::UpdateConfirm,
+    ] {
+        assert!(has_hit(&hits, h.clone()), "{h:?}");
+    }
+}
+
+#[test]
+fn the_updates_section_warns_when_the_host_restarts_and_shows_progress() {
+    let vm = updates_section(update_vm(available(true), false).update, None);
+    let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    let texts = texts_of(&frame);
+    assert!(texts.contains(&"restarts the host"));
+    assert!(texts.contains(&"Update now"));
+
+    let down = UpdateState::Downloading {
+        version: "0.2.0".into(),
+        fraction: 0.4,
+    };
+    let (frame, hits) = build(
+        &updates_section(update_vm(down, false).update, None),
+        W,
+        H,
+        &cfg(1.0),
+        &mut measure,
+    );
+    assert!(texts_of(&frame).contains(&"Downloading… 40%"));
+    assert!(!has_hit(&hits, Hit::UpdateConfirm));
+}
+
+#[test]
+fn the_updates_section_without_a_release_says_so() {
+    let update = update_vm(UpdateState::Idle, false).update;
+    let (frame, hits) = build(
+        &updates_section(update, None),
+        W,
+        H,
+        &cfg(1.0),
+        &mut measure,
+    );
+    assert!(texts_of(&frame).contains(&"MENEL v0.1.0 is up to date."));
+    assert!(!has_hit(&hits, Hit::UpdateConfirm));
+}
+
+#[test]
+fn the_updates_switch_follows_the_setting_and_the_focus_draws_a_ring() {
+    let update = update_vm(available(false), false).update;
+    let knob_x = |on: bool, focus: Option<UpdatesFocus>| {
+        let mut vm = updates_section(update.clone(), focus);
+        vm.settings.as_mut().unwrap().updates.check_enabled = on;
+        let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+        let toggle = hits
+            .iter()
+            .find(|r| r.hit == Hit::Settings(SettingsHit::ToggleCheck))
+            .unwrap()
+            .rect;
+        let on_track = frame
+            .rects
+            .iter()
+            .any(|r| r.color == CYAN && inside(&r.rect, &toggle) && r.rect.w < 40.0);
+        (on_track, frame.overlay.len() + frame.rects.len())
+    };
+    assert!(knob_x(true, None).0);
+    assert!(!knob_x(false, None).0);
+    assert!(knob_x(true, Some(UpdatesFocus::Switch)).1 > knob_x(true, None).1);
 }
