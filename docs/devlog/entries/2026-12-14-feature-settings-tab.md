@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude, sonnet (T5, T6, T7, T8, T9), opencode deepseek-v4.1-flash-free (T9 finish, T10)
 pr: pending
-version: unreleased
+version: v0.3.0
 ---
 
 # A Settings tab with live TOML, and updates as a chip

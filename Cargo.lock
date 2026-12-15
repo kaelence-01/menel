@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "menel"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "embed-resource",
@@ -1268,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "menel-agent"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "menel-ipc",
  "serde",
@@ -1277,14 +1277,14 @@ dependencies = [
 
 [[package]]
 name = "menel-bench"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "menel-cli"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "crossterm",
  "menel-agent",
@@ -1298,7 +1298,7 @@ dependencies = [
 
 [[package]]
 name = "menel-client"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "menel-host",
  "menel-ipc",
@@ -1307,14 +1307,14 @@ dependencies = [
 
 [[package]]
 name = "menel-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "alacritty_terminal",
 ]
 
 [[package]]
 name = "menel-guest"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "menel-ipc",
  "menel-proc",
@@ -1324,7 +1324,7 @@ dependencies = [
 
 [[package]]
 name = "menel-host"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "menel-agent",
  "menel-core",
@@ -1337,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "menel-ipc"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "libc",
  "postcard",
@@ -1347,7 +1347,7 @@ dependencies = [
 
 [[package]]
 name = "menel-proc"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "rustix 1.1.6",
  "windows",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "menel-pty"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "menel-proc",
  "rustix 1.1.6",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "menel-render"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "glyphon",
@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "menel-update"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "menel-client",
  "menel-ipc",
@@ -1390,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "menel-workspace"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "menel-ipc",
  "serde",
