@@ -16,8 +16,8 @@ pub use git::{GitBranch, GitError, GitErrorKind, GitInfo, GitWorktree};
 /// Version 3 added `group`, `parent`, `declared` and `color` to `SessionSpec` and `SessionInfo`
 /// (ADR-0012).
 /// Version 4 made decoding tolerant and added `HostMsg::Hello::features` (ADR-0014). Later
-/// additions are gated by a feature instead of a new version: [`FEATURE_GIT`] and
-/// [`FEATURE_ADOPT`] (ADR-0016).
+/// additions are gated by a feature instead of a new version: [`FEATURE_GIT`],
+/// [`FEATURE_ADOPT`] (ADR-0016) and [`FEATURE_RESTART`] (ADR-0018).
 pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Host feature: it answers the Git requests of ADR-0014 (`GitStatus`, `GitBranches`,
@@ -27,6 +27,10 @@ pub const FEATURE_GIT: &str = "git";
 /// Host feature: it answers `ClientMsg::Adopt` and announces changes with
 /// `HostMsg::SessionUpdated` (ADR-0016).
 pub const FEATURE_ADOPT: &str = "adopt";
+
+/// Host feature: it answers `ClientMsg::Restart` and announces the new session with
+/// `HostMsg::SessionReplaced` (ADR-0018).
+pub const FEATURE_RESTART: &str = "restart";
 
 /// Identifier of a terminal session, unique within a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -60,6 +64,16 @@ pub enum SessionKind {
         distro: String,
     },
 }
+
+/// Program and arguments that start the user's login shell in a WSL session: `sh` looks the
+/// shell up in the guest's passwd database, so it works whatever the user's shell is.
+pub const WSL_LOGIN_SHELL: (&str, [&str; 2]) = (
+    "sh",
+    [
+        "-c",
+        "exec \"$(getent passwd \"$(id -un)\" | cut -d: -f7)\" -l",
+    ],
+);
 
 /// Entry of the project palette (ADR-0012). The UI maps each one to a colour token.
 /// Variant order is part of the wire format: append only.
@@ -404,6 +418,11 @@ pub enum ClientMsg {
         parent: Option<SessionId>,
         color: Option<ProjectColor>,
     },
+    /// Start a finished (`Exited`, `Killed`) or `Lost` session again as a new session with the
+    /// program it ran. Once the new one runs, the host broadcasts `SessionReplaced` and removes
+    /// the old one; a failed spawn leaves the old one and answers `SpawnFailed`. Feature
+    /// [`FEATURE_RESTART`].
+    Restart { session: SessionId },
 }
 
 /// Error category in [`HostMsg::Error`].
@@ -538,6 +557,9 @@ pub enum HostMsg {
     /// The full new metadata of a session whose group, name, parent, declared flag or colour
     /// changed. Older clients skip it as an unknown frame.
     SessionUpdated(SessionInfo),
+    /// `new` was started by `Restart` of `old` and takes its place. Sent after
+    /// `SessionCreated(new)` and before `SessionRemoved { old }`. Older clients skip it.
+    SessionReplaced { old: SessionId, new: SessionId },
 }
 
 /// Shortest time between two [`HostMsg::Bell`] of the same session, in milliseconds.
@@ -997,6 +1019,26 @@ mod tests {
                 cwd: String::new()
             }),
             17
+        );
+    }
+
+    #[test]
+    fn restart_messages_round_trip_and_are_appended() {
+        let m = ClientMsg::Restart {
+            session: SessionId(7),
+        };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(postcard::from_bytes::<ClientMsg>(&bytes).unwrap(), m);
+        assert_eq!(bytes[0], 18, "Restart stays appended after Adopt");
+        let m = HostMsg::SessionReplaced {
+            old: SessionId(7),
+            new: SessionId(9),
+        };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+        assert_eq!(
+            bytes[0], 22,
+            "SessionReplaced stays appended after SessionUpdated"
         );
     }
 }

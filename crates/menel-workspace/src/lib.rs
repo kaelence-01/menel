@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 use menel_ipc::msg::{
     ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+    WSL_LOGIN_SHELL,
 };
 use serde::Deserialize;
 
@@ -540,11 +541,8 @@ pub fn resolve_shell(shell: &str, os: &str) -> (SessionKind, String, Vec<String>
             SessionKind::Wsl {
                 distro: distro.to_string(),
             },
-            "sh".to_string(),
-            vec![
-                "-c".to_string(),
-                "exec \"$(getent passwd \"$(id -un)\" | cut -d: -f7)\" -l".to_string(),
-            ],
+            WSL_LOGIN_SHELL.0.to_string(),
+            WSL_LOGIN_SHELL.1.map(str::to_string).to_vec(),
         )
     };
     let native = |p: &str| (SessionKind::Native, p.to_string(), Vec::new());
