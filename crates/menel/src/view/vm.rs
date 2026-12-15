@@ -589,8 +589,19 @@ pub struct EditorView {
     pub toml: String,
     /// The line of `toml` an error is about, when the message names one.
     pub toml_error_line: Option<usize>,
+    /// The draft does not render: `toml` is the last text that did.
+    pub toml_stale: bool,
+    /// The error that stops saving, when its field is on the form shown.
+    pub problem: Option<FieldProblem>,
     /// The open list of the focused select.
     pub dropdown: Option<DropdownView>,
+}
+
+/// An error of the form in plain words, drawn under `field`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldProblem {
+    pub field: EditorField,
+    pub text: String,
 }
 
 /// The open list of a select, under the focused one.
@@ -675,6 +686,8 @@ pub struct TomlPanel {
     /// First and last line of the selected session's block, inclusive.
     pub mark: Option<(usize, usize)>,
     pub error_line: Option<usize>,
+    /// `text` is the last version that was valid, not what the form holds now.
+    pub stale: bool,
 }
 
 /// A control of the General form that can take the keyboard focus.

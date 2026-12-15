@@ -657,9 +657,15 @@ fn toml_column(c: &mut Canvas<'_>, t: &TomlPanel, column: Rect) {
     let mut x = column.x;
     let room = (btn.x - gap - column.x).max(0.0);
     x += c.text(x, cy, &t.file, text::DATA, Some(room * 0.6)) + gap;
-    ui::status_mark(c, x + c.px(size::STATUS_MARK) / 2.0, cy, Dot::Done);
+    // While the form does not render, the text is the last valid one and must not read as live.
+    let (dot, state) = if t.stale {
+        (Dot::Waiting, "last valid version")
+    } else {
+        (Dot::Done, "live")
+    };
+    ui::status_mark(c, x + c.px(size::STATUS_MARK) / 2.0, cy, dot);
     x += c.px(size::STATUS_MARK) + c.px(space::S);
-    c.text(x, cy, "live", text::META, Some((btn.x - gap - x).max(0.0)));
+    c.text(x, cy, state, text::META, Some((btn.x - gap - x).max(0.0)));
 
     let (body, _) = toml_body(column, scale);
     let lines: Vec<TomlLine> = highlight_toml(&t.text);

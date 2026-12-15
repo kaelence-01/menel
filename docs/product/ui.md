@@ -55,8 +55,10 @@ de diseño*.
   focus stays CYAN. Fills and guide lines use it at low alpha (`project_tint`).
 - **Spacing** (`space`): 4, 6, 8, 10, 16, 24.
 - **Radius** (`radius`): CONTROL 6, CARD 8.
-- **Text roles** (`text`): BRAND, TITLE, BODY, LABEL, META, SECTION and DATA. Change only the
-  colour of a role (`text::META.color(WAITING)`); if no role fits, add one to `theme.rs`.
+- **Text roles** (`text`): BRAND, TITLE, BODY, LABEL, META, SECTION, PROMPT and DATA. Change only
+  the colour of a role (`text::META.color(WAITING)`); if no role fits, add one to `theme.rs`.
+  Titles are in sentence case (*Projects*, *Session*): SECTION draws them as given. Only the
+  palette's prompt (PROMPT) and the wordmark are in capitals.
 
 | Status | Colour | Shape |
 | --- | --- | --- |
@@ -257,9 +259,15 @@ Three columns: the tree, the form and the live TOML.
     text field beside the select.
   - The header says *Workspace* in TITLE with the name, the file's path in DATA, and *Kept, not
     editable here: …* when the file has keys the form does not edit (the M5 keys).
-- **Footer.** The first validation error in FAILED, its field drawn in the error state (a parent
-  error marks Parent and every session of a cycle); else the warnings in WAITING, else *Saved*
-  or *Not saved*. **Save** (`Ctrl+S`) and **Save and start** (`Ctrl+Enter`, Primary). When a
+- **Errors.** The first validation error is written in plain words under the field it is about,
+  in FAILED (`field_error`), and the field is drawn in the error state (a parent error marks
+  Parent and every session of a cycle). The row grows to fit the message. A name that breaks the
+  rule gets a valid one to try (*Lowercase letters, digits and . _ - only. Try "menel".*). An
+  environment error replaces the *N more* note beside *Environment*.
+- **Footer.** *Fix the field in red to save.* in FAILED when the error's field is on the form,
+  *Session "x" needs a fix before saving.* when it is on another row (that row is marked in the
+  tree), or the file's own message when no field is named; else the warnings in WAITING, else
+  *Saved* or *Not saved*. **Save** (`Ctrl+S`) and **Save and start** (`Ctrl+Enter`, Primary). When a
   running session's declaration changed: *N running session keeps its old settings until
   restarted.* with **Restart now** for that session and **Restart changed (N)**; nothing restarts
   without a click.
@@ -267,7 +275,9 @@ Three columns: the tree, the form and the live TOML.
   `Document` with the draft applied. It follows every keystroke, keeps comments and kept keys,
   and highlights comments, keys, strings and tables. The selected session's block is marked with
   a CYAN edge and scrolled into view; a validation error marks its line in FAILED. The header
-  shows the file name, *live* and **Open in pane ↗**. The panel is read-only.
+  shows the file name, *live* and **Open in pane ↗**; while the draft does not render, the panel
+  keeps the last text that did and says *last valid version* with a WAITING mark. The panel is
+  read-only.
 - **A narrow window** hides the TOML column and shows a `Form | TOML` switch above the centre
   column.
 - **Building the tree.** Drag a session by its handle (six dots) onto another row: the middle

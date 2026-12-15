@@ -61,6 +61,30 @@ impl Form<'_> {
         self.e.focus == f
     }
 
+    /// The message of the form's error when it is about `field`.
+    fn problem(&self, field: EditorField) -> Option<&str> {
+        self.e
+            .problem
+            .as_ref()
+            .filter(|p| p.field == field)
+            .map(|p| p.text.as_str())
+    }
+
+    /// Room for the message under `field`, `w` wide: its lines and the gap above them.
+    fn problem_h(&self, c: &mut Canvas<'_>, field: EditorField, w: f32) -> f32 {
+        self.problem(field).map_or(0.0, |t| {
+            let lines = ui::wrap_lines(c, t, text::META, w).len().max(1);
+            self.m.tight + lines as f32 * self.m.line
+        })
+    }
+
+    /// The message of the form's error under `r` when it is about one of `fields`.
+    fn problem_under(&self, c: &mut Canvas<'_>, r: Rect, w: f32, fields: &[EditorField]) {
+        if let Some(t) = fields.iter().find_map(|f| self.problem(*f)) {
+            ui::field_error(c, r.x, r.y + r.h + self.m.tight, w, t);
+        }
+    }
+
     /// A label at `(x, y)` and the box of the field under it, `w` wide.
     fn labelled(&self, c: &mut Canvas<'_>, x: f32, y: f32, w: f32, label: &str) -> Rect {
         ui::field_label(c, x, y, label);
@@ -117,6 +141,9 @@ struct Grid {
     col_w: f32,
     gap: f32,
     row_h: f32,
+    /// A row taller by `extra` for an error message under one of its fields.
+    tall_row: Option<usize>,
+    extra: f32,
 }
 
 impl Grid {
@@ -133,13 +160,31 @@ impl Grid {
             col_w: ((w - (cols - 1) as f32 * m.wide_gap) / cols as f32).max(0.0),
             gap: m.wide_gap,
             row_h: m.cell_h() + m.group,
+            tall_row: None,
+            extra: 0.0,
         }
     }
 
+    /// Makes the row of cell `i` taller by `h`, for the message under its field.
+    fn grow(&mut self, i: usize, h: f32) {
+        if h > 0.0 {
+            self.tall_row = Some(i / self.cols);
+            self.extra = h;
+        }
+    }
+
+    /// What rows above row `row` add to its top.
+    fn shift(&self, row: usize) -> f32 {
+        self.tall_row
+            .filter(|t| *t < row)
+            .map_or(0.0, |_| self.extra)
+    }
+
     fn at(&self, i: usize) -> (f32, f32) {
+        let row = i / self.cols;
         (
             self.x + (i % self.cols) as f32 * (self.col_w + self.gap),
-            self.y + (i / self.cols) as f32 * self.row_h,
+            self.y + row as f32 * self.row_h + self.shift(row),
         )
     }
 
@@ -150,7 +195,8 @@ impl Grid {
 
     /// Where the rows that `n` cells fill end.
     fn bottom(&self, n: usize) -> f32 {
-        self.y + n.div_ceil(self.cols) as f32 * self.row_h
+        let rows = n.div_ceil(self.cols);
+        self.y + rows as f32 * self.row_h + self.shift(rows)
     }
 }
 
@@ -245,12 +291,17 @@ fn header(c: &mut Canvas<'_>, e: &EditorView, inner: Rect) -> f32 {
 fn project(c: &mut Canvas<'_>, f: &Form<'_>, x: f32, y: f32, w: f32) {
     let (e, m) = (f.e, f.m);
     let title = ui::group_title(c, x, y, w, "Project");
-    let grid = Grid::new(c, &m, x, title.y + title.h + m.gap, w);
+    let mut grid = Grid::new(c, &m, x, title.y + title.h + m.gap, w);
+    for (i, field) in [(0, EditorField::Name), (3, EditorField::DefaultShellOther)] {
+        let h = f.problem_h(c, field, grid.col_w);
+        grid.grow(i, h);
+    }
     let p = &e.project;
 
     let (cx, cy) = grid.at(0);
     let r = f.labelled(c, cx, cy, grid.col_w, "Name");
     f.text(c, r, EditorField::Name, &p.name, "my-project", p.name_error);
+    f.problem_under(c, r, grid.col_w, &[EditorField::Name]);
 
     let (cx, cy) = grid.at(1);
     let r = f.labelled(c, cx, cy, grid.col_w, "Colour");
@@ -282,6 +333,7 @@ fn project(c: &mut Canvas<'_>, f: &Form<'_>, x: f32, y: f32, w: f32) {
         EditorField::DefaultShell,
         EditorField::DefaultShellOther,
     );
+    f.problem_under(c, r, grid.col_w, &[EditorField::DefaultShellOther]);
 }
 
 /// The selected session's fields, its environment and the buttons that act on it, down to
@@ -289,7 +341,19 @@ fn project(c: &mut Canvas<'_>, f: &Form<'_>, x: f32, y: f32, w: f32) {
 fn session(c: &mut Canvas<'_>, f: &Form<'_>, d: &SessionForm, x: f32, y: f32, w: f32, bottom: f32) {
     let m = f.m;
     let title = ui::group_title(c, x, y, w, "Session");
-    let grid = Grid::new(c, &m, x, title.y + title.h + m.gap, w);
+    let mut grid = Grid::new(c, &m, x, title.y + title.h + m.gap, w);
+    let before_command = if d.agent.is_some() { 6 } else { 5 };
+    let command_cell = grid.next_row(before_command);
+    for (i, field, fw) in [
+        (0, EditorField::SessionName, grid.col_w),
+        (1, EditorField::SessionParent, grid.col_w),
+        (2, EditorField::SessionShellOther, grid.col_w),
+        (5, EditorField::SessionAgentOther, grid.col_w),
+        (command_cell, EditorField::SessionCommand, w),
+    ] {
+        let h = f.problem_h(c, field, fw);
+        grid.grow(i, h);
+    }
 
     let (cx, cy) = grid.at(0);
     let r = f.labelled(c, cx, cy, grid.col_w, "Name");
@@ -301,6 +365,7 @@ fn session(c: &mut Canvas<'_>, f: &Form<'_>, d: &SessionForm, x: f32, y: f32, w:
         "name",
         d.name_error,
     );
+    f.problem_under(c, r, grid.col_w, &[EditorField::SessionName]);
     let (cx, cy) = grid.at(1);
     let r = f.labelled(c, cx, cy, grid.col_w, "Parent");
     f.select(
@@ -310,6 +375,7 @@ fn session(c: &mut Canvas<'_>, f: &Form<'_>, d: &SessionForm, x: f32, y: f32, w:
         &d.parent.label,
         d.parent.error,
     );
+    f.problem_under(c, r, grid.col_w, &[EditorField::SessionParent]);
     let (cx, cy) = grid.at(2);
     let r = f.labelled(c, cx, cy, grid.col_w, "Shell");
     f.choice(
@@ -319,6 +385,7 @@ fn session(c: &mut Canvas<'_>, f: &Form<'_>, d: &SessionForm, x: f32, y: f32, w:
         EditorField::SessionShell,
         EditorField::SessionShellOther,
     );
+    f.problem_under(c, r, grid.col_w, &[EditorField::SessionShellOther]);
     let (cx, cy) = grid.at(3);
     let r = f.labelled(c, cx, cy, grid.col_w, "Folder");
     f.text(
@@ -343,10 +410,11 @@ fn session(c: &mut Canvas<'_>, f: &Form<'_>, d: &SessionForm, x: f32, y: f32, w:
             EditorField::SessionAgent,
             EditorField::SessionAgentOther,
         );
+        f.problem_under(c, r, grid.col_w, &[EditorField::SessionAgentOther]);
         cells = 6;
     }
     if let Some(command) = &d.command {
-        let at = grid.next_row(cells);
+        let at = command_cell;
         let (cx, cy) = grid.at(at);
         let r = f.labelled(c, cx, cy, w, "Command");
         f.text(
@@ -357,6 +425,7 @@ fn session(c: &mut Canvas<'_>, f: &Form<'_>, d: &SessionForm, x: f32, y: f32, w:
             "program \"argument with spaces\"",
             d.command_error,
         );
+        f.problem_under(c, r, w, &[EditorField::SessionCommand]);
         cells = at + grid.cols;
     }
 
@@ -400,7 +469,13 @@ fn environment(
     };
     let first = focused_row.map_or(0, |i| (i + 1).saturating_sub(fit));
     let shown = d.env.len().saturating_sub(first).min(fit);
-    if d.env.len() > shown {
+    let env_problem =
+        f.e.problem
+            .as_ref()
+            .filter(|p| matches!(p.field, EditorField::EnvKey(_)));
+    if let Some(p) = env_problem {
+        c.text_right(x + w, y + m.line / 2.0, &p.text, text::META.color(FAILED));
+    } else if d.env.len() > shown {
         let note = format!("{} more", d.env.len() - shown);
         c.text_right(x + w, y + m.line / 2.0, &note, text::META);
     }
@@ -515,7 +590,7 @@ mod tests {
 
     use super::*;
     use crate::view::theme::VOID;
-    use crate::view::vm::{ProjectForm, SessionItem, StatusLine};
+    use crate::view::vm::{FieldProblem, ProjectForm, SessionItem, StatusLine};
 
     fn measure(t: &str, s: f32, _: FontRole, _: FontWeight, _: f32) -> f32 {
         t.chars().count() as f32 * s * 0.6
@@ -586,6 +661,8 @@ mod tests {
             saving: false,
             toml: String::new(),
             toml_error_line: None,
+            toml_stale: false,
+            problem: None,
             dropdown: None,
         }
     }
@@ -785,5 +862,58 @@ mod tests {
         );
         assert_eq!(name.0, parent.0, "one column");
         assert!(parent.1 > name.1);
+    }
+
+    #[test]
+    fn a_problem_is_written_under_its_field_and_pushes_the_next_row_down() {
+        let msg = "Another session already has this name.";
+        let layout = |problem: Option<FieldProblem>| {
+            let mut e = sample();
+            e.problem = problem;
+            let mut m = measure;
+            let mut c = Canvas::new(1.0, VOID, &mut m);
+            draw(&mut c, &e, rect(0.0, 0.0, 760.0, 800.0));
+            let at = |field| {
+                c.hits
+                    .iter()
+                    .find(|h| h.hit == Hit::Editor(f(field)))
+                    .map(|h| h.rect)
+                    .unwrap()
+            };
+            let (name, shell) = (at(EditorField::SessionName), at(EditorField::SessionShell));
+            let message = c
+                .frame
+                .texts
+                .iter()
+                .find(|t| t.text == msg)
+                .map(|t| (t.y, t.color));
+            (name, shell, message)
+        };
+        let (_, shell_before, none) = layout(None);
+        assert_eq!(none, None);
+        let (name, shell, message) = layout(Some(FieldProblem {
+            field: EditorField::SessionName,
+            text: msg.into(),
+        }));
+        let (y, colour) = message.expect("the message is drawn");
+        assert_eq!(colour, FAILED);
+        assert!(y > name.y + name.h, "under the field");
+        assert!(y < shell.y, "above the next row");
+        assert!(shell.y > shell_before.y, "the next row moves down");
+    }
+
+    #[test]
+    fn an_environment_problem_replaces_the_more_note() {
+        let mut e = sample();
+        e.problem = Some(FieldProblem {
+            field: EditorField::EnvKey(0),
+            text: "A variable has no name.".into(),
+        });
+        assert!(
+            drawn(&e)
+                .texts
+                .iter()
+                .any(|t| t == "A variable has no name.")
+        );
     }
 }

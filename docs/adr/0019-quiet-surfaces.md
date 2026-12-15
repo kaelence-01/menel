@@ -49,6 +49,17 @@ from WORKING, so focus would read as a status.
    NEBULA fill with no CYAN edge. The bell flash keeps its 2 px WAITING ring.
 5. **Radii** grow a little: CONTROL 6, CARD 8.
 6. **An empty attention queue takes one line;** the resources section moves up under it.
+7. **Section titles in sentence case** (phase 2, 2026-12-15). Section headings, form group
+   titles and switcher headings are written as given (*Projects*, *Session*) in SECTION, now
+   12 px Medium without tracking. Capitals stay only for the palette's prompt (`text::PROMPT`)
+   and the wordmark.
+8. **A form error sits under its field** (phase 2, 2026-12-15). The Settings form turns each
+   validation error into plain words (*Another session already has this name.*), with a valid
+   name to try when a name breaks the rule, and draws it in FAILED under the field it is about;
+   its row grows to make room. The footer then says *Fix the field in red to save.*, or which
+   session needs a fix when the field is on another row. An error the form cannot place keeps
+   the file's wording in the footer. While the draft does not render, the TOML column says *last
+   valid version* instead of *live*.
 
 ## Consequences
 
@@ -56,9 +67,8 @@ from WORKING, so focus would read as a status.
   structure. The UI gallery is the before/after record.
 - Tests that pinned the old outlines (the CYAN row edge, the chip border) change with them.
 - `docs/product/ui.md` describes the new rules.
-- Phase 2, not in this decision: inline validation messages in Settings, sentence-case section
-  titles, and a custom title bar with the tabs in it (that one needs its own ADR: window
-  dragging and Windows 11 snap layouts).
+- Phase 2 added decisions 7 and 8. The custom title bar with the tabs in it is not in this
+  decision: it needs its own ADR (window dragging, resizing and Windows 11 snap layouts).
 
 ## Alternatives considered
 

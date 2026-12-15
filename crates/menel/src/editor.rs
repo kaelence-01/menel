@@ -9,13 +9,15 @@
 use std::path::{Path, PathBuf};
 
 use menel_ipc::msg::{ProjectColor, SessionId};
-use menel_workspace::{Document, Draft, DraftSession, Run, Saved, WorkspaceError};
+use menel_workspace::{
+    Document, Draft, DraftSession, Run, Saved, WorkspaceError, slug, valid_name,
+};
 
 use crate::dropdown::{self, Dropdown, Step};
 use crate::input::{Key, Mods};
 use crate::view::vm::{
-    ChoiceView, EditorField, EditorHit, EditorView, ProjectForm, SessionForm, SessionItem,
-    StatusKind, StatusLine,
+    ChoiceView, EditorField, EditorHit, EditorView, FieldProblem, ProjectForm, SessionForm,
+    SessionItem, StatusKind, StatusLine,
 };
 use crate::workspace::unique_name;
 
@@ -171,6 +173,17 @@ struct Marks {
     name: bool,
     shell: bool,
     sessions: Vec<SessionMarks>,
+    /// The error in plain words and the one field it is shown under. `None` when the error is
+    /// not one the form can place, and the footer shows it as the file reports it.
+    problem: Option<Problem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Problem {
+    /// The session whose form has the field; `None` for the workspace's own fields.
+    session: Option<usize>,
+    field: EditorField,
+    text: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -202,6 +215,8 @@ pub struct Editor {
     header: bool,
     toml: String,
     toml_error_line: Option<usize>,
+    /// `toml` is the last text that rendered: the draft does not.
+    toml_stale: bool,
     sources: Vec<Option<SessionId>>,
     from_open: bool,
     command_raw: Option<(usize, String)>,
@@ -245,6 +260,7 @@ impl Editor {
             header: true,
             toml: String::new(),
             toml_error_line: None,
+            toml_stale: false,
             sources: Vec::new(),
             from_open: false,
             command_raw: None,
@@ -1195,8 +1211,12 @@ impl Editor {
             Ok(text) => {
                 self.toml = text;
                 self.toml_error_line = None;
+                self.toml_stale = false;
             }
-            Err(e) => self.toml_error_line = error_line(&error_text(&e)),
+            Err(e) => {
+                self.toml_error_line = error_line(&error_text(&e));
+                self.toml_stale = true;
+            }
         }
     }
 
@@ -1357,7 +1377,7 @@ impl Editor {
             return line("Saving…".into(), StatusKind::Busy);
         }
         let warnings = match &self.check {
-            Check::Failed(text) => return line(text.clone(), StatusKind::Error),
+            Check::Failed(text) => return line(self.failure_text(text), StatusKind::Error),
             Check::Ok(w) => w,
         };
         if self.conflict {
@@ -1381,6 +1401,29 @@ impl Editor {
         } else {
             line("Saved".into(), StatusKind::Saved)
         }
+    }
+
+    /// The footer's words for an error: a pointer to the field when the form shows its message,
+    /// where to look when the field is on another row, or `text` when no field is named.
+    fn failure_text(&self, text: &str) -> String {
+        let Some(p) = &self.marks.problem else {
+            return text.to_owned();
+        };
+        if self.shown_problem().is_some() {
+            return "Fix the field in red to save.".to_owned();
+        }
+        match p.session.and_then(|i| self.draft.sessions.get(i)) {
+            Some(s) => format!("Session \"{}\" needs a fix before saving.", s.name),
+            None => "The workspace needs a fix before saving.".to_owned(),
+        }
+    }
+
+    /// The problem when its field is on the form that shows.
+    fn shown_problem(&self) -> Option<&Problem> {
+        self.marks.problem.as_ref().filter(|p| match p.session {
+            None => self.header,
+            Some(i) => !self.header && i == self.selected,
+        })
     }
 
     /// Levels between session `i` and the root of its tree.
@@ -1530,6 +1573,11 @@ impl Editor {
             saving: self.phase == Phase::Saving,
             toml: self.toml.clone(),
             toml_error_line: self.toml_error_line,
+            toml_stale: self.toml_stale,
+            problem: self.shown_problem().map(|p| FieldProblem {
+                field: p.field,
+                text: p.text.clone(),
+            }),
             dropdown: self
                 .dropdown
                 .as_ref()
@@ -1831,6 +1879,11 @@ fn marks_for(msg: &str, draft: &Draft) -> Marks {
     };
     if msg.starts_with("workspace.name") {
         marks.name = true;
+        marks.problem = Some(Problem {
+            session: None,
+            field: EditorField::Name,
+            text: name_help(&draft.name),
+        });
     } else if let Some(cycle) = msg.strip_prefix("sessions form a cycle: ") {
         for (i, s) in draft.sessions.iter().enumerate() {
             if cycle.split(" → ").any(|n| n == s.name) {
@@ -1839,6 +1892,11 @@ fn marks_for(msg: &str, draft: &Draft) -> Marks {
                     parent: true,
                     ..SessionMarks::default()
                 };
+                marks.problem.get_or_insert(Problem {
+                    session: Some(i),
+                    field: EditorField::SessionParent,
+                    text: format!("These sessions are each other's parent: {cycle}."),
+                });
             }
         }
     } else if let Some(name) = first_backticked(msg) {
@@ -1852,10 +1910,77 @@ fn marks_for(msg: &str, draft: &Draft) -> Marks {
                     shell: false,
                     command: msg.contains("`command`"),
                 };
+                // A duplicated name lands on its last session: usually the one just added.
+                if let Some(problem) = session_problem(msg, s, i) {
+                    marks.problem = Some(problem);
+                }
             }
         }
     }
     marks
+}
+
+/// The field a load error about session `s` (at `i`) is shown under, and the error in plain
+/// words.
+fn session_problem(msg: &str, s: &DraftSession, i: usize) -> Option<Problem> {
+    let (field, text) = if msg.starts_with("duplicate session name") {
+        (
+            EditorField::SessionName,
+            "Another session already has this name.".to_owned(),
+        )
+    } else if msg.starts_with("session name") {
+        (EditorField::SessionName, name_help(&s.name))
+    } else if msg.contains("its own parent") {
+        (
+            EditorField::SessionParent,
+            "A session can't be its own parent.".to_owned(),
+        )
+    } else if msg.contains(": parent `") {
+        let parent = s.parent.as_deref().unwrap_or_default();
+        (
+            EditorField::SessionParent,
+            format!("There is no session called \"{parent}\"."),
+        )
+    } else if msg.contains("`command` is empty") {
+        (
+            EditorField::SessionCommand,
+            "Type the program to run.".to_owned(),
+        )
+    } else if msg.contains("`agent` is empty") {
+        (
+            EditorField::SessionAgentOther,
+            "Type the agent's program.".to_owned(),
+        )
+    } else {
+        return None;
+    };
+    Some(Problem {
+        session: Some(i),
+        field,
+        text,
+    })
+}
+
+/// Why `name` is not a valid name (`[a-z0-9][a-z0-9._-]{0,31}`), with a valid one to try when
+/// there is one.
+fn name_help(name: &str) -> String {
+    if name.is_empty() {
+        return "Type a name.".to_owned();
+    }
+    let rule = if name.len() > 32 {
+        "Use 32 characters at most."
+    } else if name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+    {
+        "Start with a letter or a digit."
+    } else {
+        "Lowercase letters, digits and . _ - only."
+    };
+    match slug(name).filter(|s| s != name && valid_name(s)) {
+        Some(s) => format!("{rule} Try \"{s}\"."),
+        None => rule.to_owned(),
+    }
 }
 
 fn about_parent(msg: &str) -> bool {
@@ -1869,28 +1994,56 @@ fn form_error(draft: &Draft) -> Option<(String, Marks)> {
         sessions: vec![SessionMarks::default(); draft.sessions.len()],
         ..Marks::default()
     };
+    const EMPTY_SHELL: &str = "Pick a shell or type a program.";
     if draft.default_shell.as_deref() == Some("") {
         marks.shell = true;
+        marks.problem = Some(Problem {
+            session: None,
+            field: EditorField::DefaultShellOther,
+            text: EMPTY_SHELL.to_owned(),
+        });
         return Some((
             "The default shell is empty. Pick one or type a program.".to_owned(),
             marks,
         ));
     }
     for (i, s) in draft.sessions.iter().enumerate() {
+        let unnamed = s.env.iter().position(|(k, _)| k.trim().is_empty());
+        let twice = s
+            .env
+            .iter()
+            .enumerate()
+            .position(|(n, (k, _))| s.env[..n].iter().any(|(o, _)| o == k));
         let problem = if s.shell.as_deref() == Some("") {
             marks.sessions[i].shell = true;
-            Some("the shell is empty. Pick one or type a program".to_owned())
-        } else if s.env.iter().any(|(k, _)| k.trim().is_empty()) {
-            Some("an environment variable has no name".to_owned())
+            Some((
+                "the shell is empty. Pick one or type a program".to_owned(),
+                EditorField::SessionShellOther,
+                EMPTY_SHELL.to_owned(),
+            ))
+        } else if let Some(n) = unnamed {
+            Some((
+                "an environment variable has no name".to_owned(),
+                EditorField::EnvKey(n),
+                "A variable has no name.".to_owned(),
+            ))
         } else {
-            s.env
-                .iter()
-                .enumerate()
-                .find(|(n, (k, _))| s.env[..*n].iter().any(|(o, _)| o == k))
-                .map(|(_, (k, _))| format!("`{k}` is set twice"))
+            twice.map(|n| {
+                let k = &s.env[n].0;
+                (
+                    format!("`{k}` is set twice"),
+                    EditorField::EnvKey(n),
+                    format!("\"{k}\" is set twice."),
+                )
+            })
         };
-        if let Some(problem) = problem {
+        if let Some((problem, field, text)) = problem {
             marks.sessions[i].any = true;
+            marks.problem = Some(Problem {
+                session: Some(i),
+                field,
+                text,
+            });
             return Some((format!("Session `{}`: {problem}.", s.name), marks));
         }
     }

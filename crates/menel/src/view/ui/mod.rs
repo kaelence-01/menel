@@ -47,8 +47,8 @@ pub(crate) fn card(c: &mut Canvas<'_>, r: Rect) {
     c.fill(r, OBSIDIAN, radius::CARD);
 }
 
-/// A `size::SECTION_H` band at the top of a card: `title` in capitals with `text::SECTION`, with
-/// no divider: the space under it separates it. Returns the band; the caller may put an action
+/// A `size::SECTION_H` band at the top of a card: `title` as given with `text::SECTION`, with no
+/// divider: the space under it separates it. Returns the band; the caller may put an action
 /// at its right.
 pub(crate) fn section_heading(c: &mut Canvas<'_>, card: Rect, title: &str) -> Rect {
     let band = rect(card.x, card.y, card.w, c.px(size::SECTION_H));
@@ -57,7 +57,7 @@ pub(crate) fn section_heading(c: &mut Canvas<'_>, card: Rect, title: &str) -> Re
     c.text(
         band.x + pad,
         cy,
-        &title.to_uppercase(),
+        title,
         text::SECTION,
         Some((band.w - 2.0 * pad).max(0.0)),
     );
@@ -860,19 +860,13 @@ pub(crate) fn text_button(
     r
 }
 
-/// The title of a group of fields, from `(x, y)`, `w` wide: `title` in capitals with
+/// The title of a group of fields, from `(x, y)`, `w` wide: `title` as given with
 /// `text::SECTION`, no line under it. Returns the band, `size::FORM_LINE_H` plus `size::BORDER`
 /// high, the space the line it no longer draws used to take, so forms keep their rhythm.
 pub(crate) fn group_title(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, title: &str) -> Rect {
     let h = c.px(size::FORM_LINE_H);
     let line = c.px(size::BORDER);
-    c.text(
-        x,
-        y + h / 2.0,
-        &title.to_uppercase(),
-        text::SECTION,
-        Some(w),
-    );
+    c.text(x, y + h / 2.0, title, text::SECTION, Some(w));
     rect(x, y, w, h + line)
 }
 

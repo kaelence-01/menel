@@ -277,6 +277,7 @@ mod tests {
                 scroll: 0,
                 mark: None,
                 error_line: None,
+                stale: false,
             },
             dropdown: None,
         }

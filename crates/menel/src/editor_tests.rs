@@ -444,7 +444,10 @@ fn an_empty_other_shell_is_an_error_on_the_field_and_blocks_saving() {
     let v = e.view(&[]);
     assert!(v.project.shell.error);
     assert_eq!(v.status.kind, StatusKind::Error);
-    assert!(v.status.text.contains("default shell is empty"));
+    assert_eq!(v.status.text, "Fix the field in red to save.");
+    let problem = v.problem.expect("the message goes under the field");
+    assert_eq!(problem.field, EditorField::DefaultShellOther);
+    assert_eq!(problem.text, "Pick a shell or type a program.");
     assert!(matches!(e.key(&Key::Char("s".into()), CTRL), Effect::None));
     assert!(e.doc.is_some(), "a refused save keeps the document");
 }
@@ -833,11 +836,12 @@ fn environment_rows_are_added_edited_and_removed() {
     assert_eq!(e.draft.sessions[1].env.len(), 2);
     e.click(&EditorHit::Field(EditorField::AddVariable));
     assert_eq!(e.focus, EditorField::EnvKey(2));
-    assert!(
-        e.status().text.contains("has no name"),
-        "{}",
-        e.status().text
-    );
+    let problem = e
+        .view(&[])
+        .problem
+        .expect("an unnamed variable is a problem");
+    assert_eq!(problem.field, EditorField::EnvKey(2));
+    assert_eq!(problem.text, "A variable has no name.");
     typed(&mut e, "B");
     press(&mut e, Key::Tab);
     assert_eq!(e.focus, EditorField::EnvValue(2));
@@ -861,8 +865,11 @@ fn a_variable_set_twice_is_an_error() {
     typed(&mut e, "A");
     let status = e.status();
     assert_eq!(status.kind, StatusKind::Error);
-    assert!(status.text.contains("`A` is set twice"), "{}", status.text);
-    assert!(e.view(&[]).sessions[1].error);
+    let v = e.view(&[]);
+    let problem = v.problem.expect("a repeated variable is a problem");
+    assert_eq!(problem.field, EditorField::EnvKey(2));
+    assert_eq!(problem.text, "\"A\" is set twice.");
+    assert!(v.sessions[1].error);
 }
 
 // ----- dirty check --------------------------------------------------------------------------
@@ -900,12 +907,70 @@ fn an_invalid_project_name_marks_the_name_field() {
     let v = e.view(&[]);
     assert!(v.project.name_error);
     assert_eq!(v.status.kind, StatusKind::Error);
-    assert!(
-        v.status.text.starts_with("workspace.name `shop-api Bad`"),
-        "{}",
-        v.status.text
+    assert_eq!(v.status.text, "Fix the field in red to save.");
+    let problem = v.problem.expect("the message goes under the name");
+    assert_eq!(problem.field, EditorField::Name);
+    assert_eq!(
+        problem.text,
+        "Lowercase letters, digits and . _ - only. Try \"shop-api-bad\"."
     );
     assert!(v.sessions.iter().all(|s| !s.error));
+}
+
+#[test]
+fn a_name_help_says_what_is_wrong_and_offers_a_valid_name() {
+    assert_eq!(name_help(""), "Type a name.");
+    assert_eq!(
+        name_help("Menel"),
+        "Lowercase letters, digits and . _ - only. Try \"menel\"."
+    );
+    assert_eq!(
+        name_help("-api"),
+        "Start with a letter or a digit. Try \"api\"."
+    );
+    let long = "a".repeat(33);
+    assert_eq!(
+        name_help(&long),
+        format!("Use 32 characters at most. Try \"{}\".", "a".repeat(32))
+    );
+    assert_eq!(name_help("¿?"), "Lowercase letters, digits and . _ - only.");
+}
+
+#[test]
+fn an_error_on_another_form_names_where_it_is() {
+    let (_d, mut e) = editor();
+    select_session(&mut e, 1);
+    focus(&mut e, EditorField::SessionName);
+    for _ in 0..5 {
+        press(&mut e, Key::Backspace);
+    }
+    typed(&mut e, "agent");
+    e.click(&EditorHit::Header);
+    let v = e.view(&[]);
+    assert_eq!(v.problem, None, "the field is not on the workspace form");
+    assert_eq!(v.status.kind, StatusKind::Error);
+    assert_eq!(
+        v.status.text,
+        "Session \"agent\" needs a fix before saving."
+    );
+}
+
+#[test]
+fn the_toml_is_stale_while_the_draft_does_not_render() {
+    let (_d, mut e) = editor();
+    assert!(!e.view(&[]).toml_stale);
+    typed(&mut e, " Bad");
+    let v = e.view(&[]);
+    assert!(v.toml_stale);
+    assert!(
+        v.toml.contains("name = \"shop-api\""),
+        "the last valid text stays"
+    );
+    press(&mut e, Key::Backspace);
+    press(&mut e, Key::Backspace);
+    press(&mut e, Key::Backspace);
+    press(&mut e, Key::Backspace);
+    assert!(!e.view(&[]).toml_stale);
 }
 
 #[test]
@@ -923,7 +988,9 @@ fn a_duplicate_session_name_marks_every_session_that_has_it() {
         [true, true, false]
     );
     assert!(v.detail.unwrap().name_error);
-    assert!(v.status.text.contains("duplicate session name `agent`"));
+    let problem = v.problem.expect("shown under the selected session's name");
+    assert_eq!(problem.field, EditorField::SessionName);
+    assert_eq!(problem.text, "Another session already has this name.");
     assert!(!v.project.name_error);
 }
 

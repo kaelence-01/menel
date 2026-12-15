@@ -178,7 +178,7 @@ fn list_rows(
                 c.text(
                     r.x + inset,
                     cy,
-                    &title.to_uppercase(),
+                    title,
                     st,
                     Some((r.w - 2.0 * inset).max(0.0)),
                 );

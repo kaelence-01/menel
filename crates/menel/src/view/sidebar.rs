@@ -808,7 +808,7 @@ mod tests {
     #[test]
     fn heading_says_projects() {
         let d = drawn(&blocks_model(false));
-        assert!(d.texts.iter().any(|t| t == "PROJECTS"));
+        assert!(d.texts.iter().any(|t| t == "Projects"));
     }
 
     #[test]
