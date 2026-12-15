@@ -15,8 +15,9 @@ fn hit(c: &mut Canvas<'_>, r: Rect, f: GeneralField) {
     c.hit(r, Hit::Settings(SettingsHit::General(f)));
 }
 
-/// Draws the form card over `area`.
-pub(super) fn draw(c: &mut Canvas<'_>, g: &GeneralView, area: Rect) {
+/// Draws the form card over `area`. Returns where the shell select is while its list is open,
+/// for [`dropdown`].
+pub(super) fn draw(c: &mut Canvas<'_>, g: &GeneralView, area: Rect) -> Option<Rect> {
     ui::card(c, area);
     let pad = c.px(space::XL);
     let inner = rect(
@@ -27,7 +28,17 @@ pub(super) fn draw(c: &mut Canvas<'_>, g: &GeneralView, area: Rect) {
     );
     let top = header(c, g, inner);
     let footer_top = footer(c, g, inner);
-    fields(c, g, inner.x, top, inner.w, footer_top - c.px(space::L));
+    fields(c, g, inner.x, top, inner.w, footer_top - c.px(space::L))
+}
+
+/// The open list of the shell select, under `anchor` and inside `bounds`.
+pub(super) fn dropdown(c: &mut Canvas<'_>, g: &GeneralView, anchor: Rect, bounds: Rect) {
+    let Some(d) = &g.dropdown else {
+        return;
+    };
+    for (i, r) in ui::dropdown(c, anchor, d, bounds) {
+        c.hit(r, Hit::Settings(SettingsHit::GeneralOption(i)));
+    }
 }
 
 fn header(c: &mut Canvas<'_>, g: &GeneralView, inner: Rect) -> f32 {
@@ -71,7 +82,15 @@ fn text_field(c: &mut Canvas<'_>, g: &GeneralView, r: Rect, f: GeneralField, v: 
     hit(c, r, f);
 }
 
-fn fields(c: &mut Canvas<'_>, g: &GeneralView, x: f32, y: f32, w: f32, bottom: f32) {
+/// The fields down to `bottom`. Returns the shell select while its list is open.
+fn fields(
+    c: &mut Canvas<'_>,
+    g: &GeneralView,
+    x: f32,
+    y: f32,
+    w: f32,
+    bottom: f32,
+) -> Option<Rect> {
     let line = c.px(size::FORM_LINE_H);
     let cell = line + c.px(space::XS) + c.px(size::FIELD_H);
     let (group, wide) = (c.px(space::L), c.px(space::XL));
@@ -98,10 +117,11 @@ fn fields(c: &mut Canvas<'_>, g: &GeneralView, x: f32, y: f32, w: f32, bottom: f
     text_field(c, g, r, GeneralField::FontSize, &g.font_size, "14");
     let (cx, cy) = at(2);
     let r = labelled(c, cx, cy, col_w, "Default shell", g.restart.shell);
-    match &g.shell.other {
+    let shell_at = match &g.shell.other {
         None => {
             ui::select(c, r, &g.shell.label, g.focus == GeneralField::Shell, false);
             hit(c, r, GeneralField::Shell);
+            r
         }
         Some(typed) => {
             let half = ((r.w - c.px(space::M)) / 2.0).max(0.0);
@@ -116,8 +136,9 @@ fn fields(c: &mut Canvas<'_>, g: &GeneralView, x: f32, y: f32, w: f32, bottom: f
             hit(c, sel, GeneralField::Shell);
             let other = rect(r.x + half + c.px(space::M), r.y, half, r.h);
             text_field(c, g, other, GeneralField::ShellOther, typed, "program");
+            sel
         }
-    }
+    };
     let (cx, cy) = at(3);
     let r = labelled(c, cx, cy, col_w, "Editor command", false);
     text_field(
@@ -160,6 +181,7 @@ fn fields(c: &mut Canvas<'_>, g: &GeneralView, x: f32, y: f32, w: f32, bottom: f
         hit(c, rect(x, sy, (lx + tw - x).max(sw.w), row_h), field);
         sy += row_h + c.px(space::XS);
     }
+    g.dropdown.is_some().then_some(shell_at)
 }
 
 /// The status line and the buttons. Returns the top of the footer.
@@ -256,6 +278,7 @@ mod tests {
                 mark: None,
                 error_line: None,
             },
+            dropdown: None,
         }
     }
 

@@ -14,6 +14,7 @@
 mod app;
 mod config;
 mod config_edit;
+mod dropdown;
 mod editor;
 mod editor_io;
 mod follow;

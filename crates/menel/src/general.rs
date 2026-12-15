@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{self, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::config_edit::{ConfigDoc, General, Saved};
+use crate::dropdown::{self, Dropdown, Step};
 use crate::editor::{
-    TextOp, apply_text, choice_of, is_other, shell_choices, slot_of, step, value_at,
+    DEFAULT_LABEL, OTHER_LABEL, TextOp, apply_text, choice_of, is_other, shell_choices, slot_of,
+    step, value_at,
 };
 use crate::follow::{self, Follow};
 use crate::input::{Key, Mods};
@@ -61,6 +63,8 @@ pub struct GeneralForm {
     io_error: Option<String>,
     toml: String,
     toml_error: Option<String>,
+    /// The open list of the shell select.
+    dropdown: Option<Dropdown>,
 }
 
 fn size_text_of(size: Option<f32>) -> String {
@@ -130,6 +134,7 @@ impl GeneralForm {
             io_error: None,
             toml: String::new(),
             toml_error: None,
+            dropdown: None,
         };
         form.recheck();
         form.set_focus(GeneralField::FontFamily);
@@ -146,6 +151,16 @@ impl GeneralForm {
 
     pub fn set_distros(&mut self, distros: Vec<String>) {
         self.distros = distros;
+        self.dropdown = None;
+    }
+
+    /// The shell list is open: a click anywhere else only closes it.
+    pub fn dropdown_open(&self) -> bool {
+        self.dropdown.is_some()
+    }
+
+    pub fn close_dropdown(&mut self) {
+        self.dropdown = None;
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -214,6 +229,7 @@ impl GeneralForm {
 
     /// Reads the file again: the form is the file's content.
     pub fn reload(&mut self) {
+        self.dropdown = None;
         match self.doc.reload() {
             Ok(general) => {
                 self.size_text = size_text_of(general.font_size);
@@ -283,6 +299,7 @@ impl GeneralForm {
     fn set_focus(&mut self, f: GeneralField) {
         self.focus = f;
         self.caret = self.text(f).map_or(0, |t| t.chars().count());
+        self.dropdown = None;
     }
 
     fn move_focus(&mut self, step: isize) {
@@ -341,6 +358,14 @@ impl GeneralForm {
     }
 
     pub fn key(&mut self, key: &Key, mods: Mods) -> Outcome {
+        if let Some(d) = self.dropdown.as_mut() {
+            match d.key(key) {
+                Step::Stay => {}
+                Step::Pick(i) => self.pick(i),
+                Step::Close => self.dropdown = None,
+            }
+            return Outcome::None;
+        }
         if mods.ctrl && !mods.alt {
             match key {
                 Key::Char(s) if s.eq_ignore_ascii_case("s") && !mods.shift => {
@@ -371,6 +396,7 @@ impl GeneralForm {
             match key {
                 Key::Left => self.cycle_shell(-1),
                 Key::Right => self.cycle_shell(1),
+                k if dropdown::opens(k) => self.open_dropdown(),
                 _ => {}
             }
         } else if is_switch(f) || matches!(f, GeneralField::Reload | GeneralField::Overwrite) {
@@ -387,9 +413,12 @@ impl GeneralForm {
     }
 
     pub fn click(&mut self, f: GeneralField) -> Outcome {
+        let was_open = self.dropdown.is_some() && self.focus == f;
         self.set_focus(f);
         if f == GeneralField::Shell {
-            self.cycle_shell(1);
+            if !was_open {
+                self.open_dropdown();
+            }
             Outcome::None
         } else {
             self.press(f)
@@ -411,6 +440,34 @@ impl GeneralForm {
         self.io_error = None;
         self.recheck();
         Outcome::None
+    }
+
+    /// Chooses option `i` of the open shell list.
+    pub fn click_option(&mut self, i: usize) {
+        if self.dropdown.is_some() {
+            self.pick(i);
+        }
+    }
+
+    fn open_dropdown(&mut self) {
+        let items = shell_choices(&self.distros);
+        let options = std::iter::once(DEFAULT_LABEL.to_owned())
+            .chain(items.iter().map(|(_, l)| l.clone()))
+            .chain(std::iter::once(OTHER_LABEL.to_owned()))
+            .collect();
+        let current = slot_of(self.draft.shell.as_deref(), &items, true);
+        self.dropdown = Some(Dropdown::new(options, current));
+    }
+
+    /// Chooses option `i` of the open list and closes it, stepping there with `cycle_shell` so
+    /// "Other…" keeps its remembered text.
+    fn pick(&mut self, i: usize) {
+        let Some(d) = self.dropdown.take() else {
+            return;
+        };
+        if i < d.options.len() && i != d.current {
+            self.cycle_shell(i as i32 - d.current as i32);
+        }
     }
 
     fn cycle_shell(&mut self, dir: i32) {
@@ -467,6 +524,7 @@ impl GeneralForm {
             None,
             self.env_editor.as_deref(),
             is_wsl_shell(effective_shell),
+            std::env::consts::OS,
         );
         GeneralView {
             path: self.path.display().to_string(),
@@ -494,6 +552,7 @@ impl GeneralForm {
                 mark: None,
                 error_line: None,
             },
+            dropdown: self.dropdown.as_ref().map(Dropdown::view),
         }
     }
 }
@@ -672,7 +731,16 @@ mod tests {
         let (_d, mut f) = form_for(None, "hint");
         assert_eq!(f.view(0).editor_hint, "vim");
         f.env_editor = None;
-        assert_eq!(f.view(0).editor_hint, "notepad", "the app shell is native");
+        assert_eq!(
+            f.view(0).editor_hint,
+            config::editor_command_for(None, None, false, std::env::consts::OS),
+            "the app shell is native"
+        );
+        assert_ne!(
+            f.view(0).editor_hint,
+            "notepad",
+            "a windowed editor leaves the pane empty"
+        );
         go(&mut f, GeneralField::Shell);
         f.key(&Key::Right, NONE);
         assert_eq!(f.draft.shell.as_deref(), Some("wsl"));
@@ -689,6 +757,43 @@ mod tests {
         assert!(f.order().contains(&GeneralField::ShellOther));
         f.key(&Key::Right, NONE);
         assert_eq!(f.view(0).shell.label, "Default");
+    }
+
+    #[test]
+    fn the_shell_select_opens_a_list_with_the_mouse_and_the_keyboard() {
+        let (_d, mut f) = form_for(None, "list");
+        f.set_distros(vec!["Ubuntu-24.04".into()]);
+        f.click(GeneralField::Shell);
+        assert_eq!(f.draft.shell, None, "opening changes nothing");
+        let d = f.view(0).dropdown.unwrap();
+        assert_eq!(
+            d.options[..3],
+            ["Default", "WSL (default distro)", "wsl:Ubuntu-24.04"]
+        );
+        assert_eq!(d.options.last().map(String::as_str), Some("Other…"));
+        assert_eq!(d.current, 0);
+        f.click_option(2);
+        assert_eq!(f.draft.shell.as_deref(), Some("wsl:Ubuntu-24.04"));
+        assert!(!f.dropdown_open());
+
+        f.click(GeneralField::Shell);
+        f.click(GeneralField::Shell);
+        assert!(!f.dropdown_open(), "a second click closes it");
+
+        f.key(&Key::Enter, NONE);
+        f.key(&Key::Up, NONE);
+        f.key(&Key::Up, NONE);
+        f.key(&Key::Char("s".into()), CTRL);
+        assert!(
+            f.dropdown_open(),
+            "Ctrl+S does not reach the form under the list"
+        );
+        f.key(&Key::Enter, NONE);
+        assert_eq!(f.draft.shell, None);
+        f.key(&Key::Char(" ".into()), NONE);
+        f.key(&Key::Escape, NONE);
+        assert!(!f.dropdown_open());
+        assert_eq!(f.draft.shell, None);
     }
 
     #[test]

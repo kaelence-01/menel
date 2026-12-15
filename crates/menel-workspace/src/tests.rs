@@ -18,6 +18,24 @@ fn minimal_file() {
 }
 
 #[test]
+fn a_linux_root_is_kept_for_a_file_on_a_windows_drive() {
+    let ws = |root: &str| {
+        let text =
+            format!("[workspace]\nname = \"t\"\nroot = \"{root}\"\n[[session]]\nname = \"main\"\n");
+        Workspace::parse(&text, Path::new(r"C:\ws\menel.toml"), Path::new(r"C:\ws"))
+            .unwrap()
+            .0
+    };
+    let cwd = |w: &Workspace| w.sessions("windows", "wsl")[0].spec.cwd.clone();
+    let w = ws("/home/x/code");
+    assert_eq!(w.root, Path::new("/home/x/code"));
+    assert_eq!(cwd(&w).as_deref(), Some("/home/x/code"));
+    let w = ws("~/code");
+    assert_eq!(w.root, Path::new("~/code"));
+    assert_eq!(cwd(&w).as_deref(), Some("~/code"));
+}
+
+#[test]
 fn full_file() {
     let (w, warn) = parse(
         r#"

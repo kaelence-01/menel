@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 use menel_ipc::msg::{
     ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+    WSL_LOGIN_SHELL,
 };
 use serde::Deserialize;
 
@@ -146,7 +147,8 @@ struct SessionDef {
 pub struct Workspace {
     /// Workspace name (`[a-z0-9][a-z0-9._-]{0,31}`).
     pub name: String,
-    /// Workspace root: the directory of the file joined with `workspace.root`.
+    /// Workspace root: `workspace.root` as written when absolute-like (`/x`, `~/x`, `C:\x`,
+    /// `\\server\x`), else the directory of the file joined with it.
     pub root: PathBuf,
     /// `defaults.shell`, if declared.
     pub default_shell: Option<String>,
@@ -281,6 +283,10 @@ impl Workspace {
         }
         let root = match raw.workspace.root.as_deref() {
             None | Some("" | ".") => dir.to_path_buf(),
+            // `Path::join` on Windows keeps the drive of `dir` for `/x`, so a Linux root of a file
+            // under `C:\` would become `C:\x` and a WSL session `/mnt/c/x`. `~/x` would be joined
+            // as a relative folder.
+            Some(r) if is_absolute_like(r) => PathBuf::from(r),
             Some(r) => dir.join(r),
         };
         let color = match raw.workspace.color.as_deref() {
@@ -535,11 +541,8 @@ pub fn resolve_shell(shell: &str, os: &str) -> (SessionKind, String, Vec<String>
             SessionKind::Wsl {
                 distro: distro.to_string(),
             },
-            "sh".to_string(),
-            vec![
-                "-c".to_string(),
-                "exec \"$(getent passwd \"$(id -un)\" | cut -d: -f7)\" -l".to_string(),
-            ],
+            WSL_LOGIN_SHELL.0.to_string(),
+            WSL_LOGIN_SHELL.1.map(str::to_string).to_vec(),
         )
     };
     let native = |p: &str| (SessionKind::Native, p.to_string(), Vec::new());

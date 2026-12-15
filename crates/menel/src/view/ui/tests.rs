@@ -1205,3 +1205,60 @@ fn select_in_error_has_a_failed_border_that_wins_over_focus() {
         assert_eq!(border_of(&c, 0), Some(FAILED));
     }
 }
+
+fn options(n: usize, highlighted: usize) -> DropdownView {
+    DropdownView {
+        options: (0..n).map(|i| format!("o{i}")).collect(),
+        highlighted,
+        current: 0,
+    }
+}
+
+#[test]
+fn a_dropdown_opens_under_its_select_on_the_popup_layer() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let anchor = rect(100.0, 100.0, 240.0, size::FIELD_H);
+    let rows = dropdown(&mut c, anchor, &options(4, 1), area(1000.0, 800.0));
+    assert_eq!(
+        rows.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+    assert!(rows[0].1.y > anchor.y + anchor.h, "below the select");
+    assert!(rows.iter().all(|(_, r)| r.h == size::FIELD_H));
+    assert_eq!(c.frame.popup.texts.len(), 4);
+    assert!(c.frame.texts.is_empty(), "nothing on the chrome layer");
+    let current = c.frame.popup.texts.iter().find(|t| t.text == "o0").unwrap();
+    assert_eq!(current.color, CYAN);
+}
+
+#[test]
+fn a_dropdown_near_the_bottom_opens_above_its_select() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let anchor = rect(100.0, 700.0, 240.0, size::FIELD_H);
+    let rows = dropdown(&mut c, anchor, &options(6, 0), area(1000.0, 760.0));
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().all(|(_, r)| r.y + r.h < anchor.y));
+}
+
+#[test]
+fn a_long_dropdown_shows_the_rows_around_the_highlight() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let anchor = rect(0.0, 0.0, 200.0, size::FIELD_H);
+    let bounds = area(400.0, size::FIELD_H + 5.0 * size::FIELD_H);
+    let rows = dropdown(&mut c, anchor, &options(30, 20), bounds);
+    let shown: Vec<usize> = rows.iter().map(|(i, _)| *i).collect();
+    assert!(!shown.is_empty() && shown.len() < 30);
+    assert_eq!(shown.last(), Some(&20));
+    assert!(rows.iter().all(|(_, r)| r.y + r.h <= bounds.y + bounds.h));
+}
+
+#[test]
+fn a_dropdown_without_room_draws_nothing() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let anchor = rect(0.0, 0.0, 200.0, size::FIELD_H);
+    assert!(dropdown(&mut c, anchor, &options(3, 0), anchor).is_empty());
+}

@@ -465,7 +465,8 @@ pub enum EditorField {
 /// What a click on a region of the workspace editor does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorHit {
-    /// Focus the field. A select also moves to its next value and a button acts.
+    /// Focus the field. A select also opens or closes its list (the colour moves to its next
+    /// value) and a button acts.
     Field(EditorField),
     /// Set the project colour (`None` is Auto).
     Colour(Option<ProjectColor>),
@@ -473,6 +474,8 @@ pub enum EditorHit {
     Session(usize),
     /// Select the workspace itself: the form shows its project fields.
     Header,
+    /// Choose this option of the open select's list.
+    Option(usize),
     Save,
     SaveAndStart,
     /// "Restart now": restart the selected running session with its saved declaration.
@@ -586,6 +589,18 @@ pub struct EditorView {
     pub toml: String,
     /// The line of `toml` an error is about, when the message names one.
     pub toml_error_line: Option<usize>,
+    /// The open list of the focused select.
+    pub dropdown: Option<DropdownView>,
+}
+
+/// The open list of a select, under the focused one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropdownView {
+    pub options: Vec<String>,
+    /// The option the keyboard is on.
+    pub highlighted: usize,
+    /// The select's value.
+    pub current: usize,
 }
 
 /// A part of the Settings tab, chosen with the segmented control at the top of its left column.
@@ -630,6 +645,8 @@ pub enum SettingsHit {
     ShowToml(bool),
     /// A control of the General form.
     General(GeneralField),
+    /// Choose this option of the open shell list of the General form.
+    GeneralOption(usize),
     /// "Save" of the General form.
     GeneralSave,
     /// The "Discard" button of the unsaved-changes question.
@@ -705,6 +722,8 @@ pub struct GeneralView {
     /// The file changed on disk while the form has unsaved edits.
     pub conflict: bool,
     pub toml: TomlPanel,
+    /// The open list of the shell select.
+    pub dropdown: Option<DropdownView>,
 }
 
 /// The General section: its form, or why there is none.

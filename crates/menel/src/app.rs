@@ -410,6 +410,8 @@ struct App {
     retry_tx: Option<Sender<()>>,
     retry_pending: bool,
     adopt_enabled: bool,
+    /// The lost sessions of this connection were announced (ADR-0018).
+    lost_noticed: bool,
     updater: Updater,
     closing_for_update: bool,
     update_check_tx: Option<Sender<()>>,
@@ -481,6 +483,7 @@ impl App {
             retry_tx: None,
             retry_pending: false,
             adopt_enabled: false,
+            lost_noticed: false,
             updater: Updater::new(menel_update::CURRENT),
             closing_for_update: false,
             update_check_tx: None,
@@ -638,12 +641,19 @@ impl App {
         }
         if closed {
             self.client = None;
+            self.lost_noticed = false;
             self.state
                 .on_disconnected("connection to the host was lost".into());
             if self.updater.is_busy() {
                 self.retry_pending = true;
             } else {
                 self.request_reconnect();
+            }
+        }
+        if got_list && !std::mem::replace(&mut self.lost_noticed, true) {
+            let lost = self.state.restart_lost().len();
+            if lost > 0 {
+                self.banner(lost_banner(lost));
             }
         }
         if got_list {
@@ -748,7 +758,14 @@ impl App {
             return;
         };
         if let Some(note) = self.state.focused_ended_note() {
-            self.banner(note);
+            // Enter in a finished session restarts it (ADR-0018); keypad Enter sends the same.
+            match self.state.restart_focused().filter(|_| bytes == b"\r") {
+                Some(msg) => {
+                    self.banner(restarting_banner(1));
+                    self.send(vec![msg]);
+                }
+                None => self.banner(note),
+            }
             self.redraw();
             return;
         }
@@ -1119,13 +1136,17 @@ impl App {
                 env_shell.as_deref(),
                 std::env::consts::OS,
             );
-            let entries = palette::entries(
+            let mut entries = palette::entries(
                 &self.default_shell(),
                 &self.config.profiles,
                 std::env::consts::OS,
                 here,
                 self.state.focused_has_git(),
             );
+            let lost = self.state.restart_lost().len();
+            if lost > 0 {
+                entries.insert(0, palette::restart_lost_entry(lost));
+            }
             self.palette = Some(Palette::new(entries));
             self.cancel_held();
             self.last_motion = None;
@@ -1203,6 +1224,11 @@ impl App {
                 });
             }
             Action::SaveAsWorkspace => self.save_as_workspace(),
+            Action::RestartLost => {
+                let msgs = self.state.restart_lost();
+                self.banner(restarting_banner(msgs.len()));
+                self.send(msgs);
+            }
             Action::SaveAsNamed { name } => self.save_as_named(name),
             Action::AddToWorkspace => self.add_to_workspace(),
             Action::AddToWorkspaceFile { path } => self.add_to_workspace_file(path),
@@ -1653,6 +1679,11 @@ impl App {
                     .map(|g| g.click(field));
                 if let Some(o) = outcome {
                     self.general_outcome(o);
+                }
+            }
+            SettingsHit::GeneralOption(i) => {
+                if let Some(g) = self.settings.as_mut().and_then(Settings::general_mut) {
+                    g.click_option(i);
                 }
             }
             SettingsHit::GeneralSave => {
@@ -2203,6 +2234,7 @@ impl App {
             self.config.editor_command.as_deref(),
             env_editor.as_deref(),
             open_pane::is_wsl_shell(&shell),
+            os,
         );
         let Some(cmd) = open_pane::edit_command(&editor, &file, &kind) else {
             return self.banner("The editor command is empty".to_owned());
@@ -2465,9 +2497,28 @@ impl App {
             .map(|h| h.hit.clone())
     }
 
+    /// A select list is open and shown. A list left open in a hidden Settings tab does not
+    /// count: it must not take clicks meant for the terminals.
+    fn dropdown_open(&self) -> bool {
+        self.in_settings()
+            && self.settings.as_ref().is_some_and(|s| {
+                s.editor().is_some_and(Editor::dropdown_open)
+                    || s.general().is_some_and(GeneralForm::dropdown_open)
+            })
+    }
+
     fn click(&mut self) {
         let (x, y) = self.cursor;
-        let Some(hit) = self.hit_at(x, y) else {
+        let hit = self.hit_at(x, y);
+        let on_option = matches!(
+            hit,
+            Some(Hit::Editor(EditorHit::Option(_)) | Hit::Settings(SettingsHit::GeneralOption(_)))
+        );
+        // An open select list is modal: a click outside it only closes it.
+        if !on_option && self.settings.as_mut().is_some_and(Settings::close_dropdown) {
+            return self.redraw();
+        }
+        let Some(hit) = hit else {
             return;
         };
         match hit {
@@ -2928,6 +2979,16 @@ impl App {
     fn mouse_press(&mut self, btn: MouseBtn) {
         self.last_motion = None;
         let (cx, cy) = self.cursor;
+        // An open select list takes the press before drags, panes and the tree start anything.
+        if self.dropdown_open() {
+            if btn == MouseBtn::Left {
+                self.click();
+            } else if let Some(s) = self.settings.as_mut() {
+                s.close_dropdown();
+                self.redraw();
+            }
+            return;
+        }
         if btn == MouseBtn::Left
             && self.in_settings()
             && self.settings.as_ref().and_then(Settings::asking).is_none()
@@ -3739,6 +3800,26 @@ fn pick_known(want: Option<&str>, list: &KnownList) -> Option<PathBuf> {
 fn dropped_banner(dropped: &[PathBuf]) -> String {
     let paths: Vec<String> = dropped.iter().map(|p| p.display().to_string()).collect();
     format!("Forgot missing workspaces: {}", paths.join(", "))
+}
+
+/// Said once per connection when the host lists lost sessions it can restart.
+fn lost_banner(n: usize) -> String {
+    let what = match n {
+        1 => "1 session was".to_owned(),
+        n => format!("{n} sessions were"),
+    };
+    format!(
+        "{what} lost when the host or WSL stopped · Enter restarts one, \"Restart lost sessions\" \
+         in the palette restarts all"
+    )
+}
+
+fn restarting_banner(n: usize) -> String {
+    match n {
+        0 => "No lost sessions to restart".to_owned(),
+        1 => "Restarting the session…".to_owned(),
+        n => format!("Restarting {n} sessions…"),
+    }
 }
 
 /// What "Save and start" spawns: the workspace as just written, against the host's sessions.

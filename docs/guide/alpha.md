@@ -379,8 +379,15 @@ What the states mean:
 - **Lost**: the host lost the process without seeing it exit. Either the WSL guest died, which
   takes every WSL session with it, or the host itself restarted.
 
-Typing into a finished session shows its state on the status line. When it happens, copy the
-lines around the time from the log into the report.
+Closing the MENEL window does not end sessions: the host keeps them and the next window attaches
+to them again. They are lost when the host stops (an update, or Windows signing out or
+restarting) or when WSL stops (`wsl --shutdown`, its idle shutdown).
+
+Typing into a finished session shows its state on the status line. **Enter** starts it again in
+the same tab and pane, with the same program and the folder it was last in; its screen starts
+empty. After a host restart, a banner counts the lost sessions and the palette offers
+**Restart lost sessions**. Nothing restarts on its own. When it happens, copy the lines around
+the time from the log into the report.
 
 ## What to note during the gate
 

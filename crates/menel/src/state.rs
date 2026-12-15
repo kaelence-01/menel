@@ -12,9 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use menel_core::{AlacrittyEngine, EngineEvent, Link, Modes, Rgb, TerminalEngine, Theme};
 use menel_ipc::msg::{
-    AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, ClientMsg, FEATURE_GIT, GitError,
-    GitInfo, HostMsg, MetricsScope, ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec,
-    SessionState, Size, check_session_name,
+    AgentId, AgentInfo, AgentState, AttentionId, AttentionItem, ClientMsg, FEATURE_GIT,
+    FEATURE_RESTART, GitError, GitInfo, HostMsg, MetricsScope, ProjectColor, SessionId,
+    SessionInfo, SessionKind, SessionSpec, SessionState, Size, check_session_name,
 };
 use menel_render::{GridSnapshot, Rect};
 
@@ -164,6 +164,8 @@ pub struct State {
     overhead: Overhead,
     home: Option<String>,
     git_enabled: bool,
+    /// The host has the `"restart"` feature (ADR-0018).
+    restart_enabled: bool,
     git_branches: BTreeMap<SessionId, Branches>,
     git_events: Vec<GitEvent>,
 }
@@ -379,34 +381,40 @@ fn session_status(s: SessionState) -> String {
     }
 }
 
+/// What a finished session offers: `Enter` only when the host can restart it (ADR-0018).
+fn ended_actions(restart: bool) -> &'static str {
+    if restart {
+        "Enter restarts it · Ctrl+Shift+W removes it"
+    } else {
+        "Ctrl+Shift+W removes it"
+    }
+}
+
 /// Text drawn in a pane that has no screen yet, from what the UI knows about the session.
-fn pane_note(s: SessionState) -> String {
+/// `restart`: the host has the `"restart"` feature.
+fn pane_note(s: SessionState, restart: bool) -> String {
+    let act = ended_actions(restart);
     match s {
         SessionState::Booting | SessionState::Running => "Attaching…".into(),
-        SessionState::Exited(Some(c)) => {
-            format!("Session ended (exit code {c}) · Ctrl+Shift+W removes it")
-        }
-        SessionState::Exited(None) => "Session ended · Ctrl+Shift+W removes it".into(),
-        SessionState::Killed => "Session killed · Ctrl+Shift+W removes it".into(),
+        SessionState::Exited(Some(c)) => format!("Session ended (exit code {c}) · {act}"),
+        SessionState::Exited(None) => format!("Session ended · {act}"),
+        SessionState::Killed => format!("Session killed · {act}"),
         SessionState::Lost => {
-            "Session lost (WSL stopped or the host restarted); its screen is gone · Ctrl+Shift+W \
-             removes it"
-                .into()
+            format!("Session lost (WSL stopped or the host restarted); its screen is gone · {act}")
         }
     }
 }
 
 /// Status-line text for typing into a finished session; `None` while it runs.
-fn ended_note(s: SessionState) -> Option<String> {
+fn ended_note(s: SessionState, restart: bool) -> Option<String> {
     match s {
         SessionState::Booting | SessionState::Running => None,
         // Unlike in `pane_note`, the screen may still be there: a guest that died leaves it.
-        SessionState::Lost => Some(
-            "Session lost (WSL stopped or the host restarted); the host log says why · \
-             Ctrl+Shift+W removes it"
-                .into(),
-        ),
-        other => Some(pane_note(other)),
+        SessionState::Lost => Some(format!(
+            "Session lost (WSL stopped or the host restarted); the host log says why · {}",
+            ended_actions(restart)
+        )),
+        other => Some(pane_note(other, restart)),
     }
 }
 
@@ -456,6 +464,7 @@ impl State {
             overhead: Overhead::default(),
             home: None,
             git_enabled: false,
+            restart_enabled: false,
             git_branches: BTreeMap::new(),
             git_events: Vec::new(),
         }
@@ -479,6 +488,7 @@ impl State {
             } => {
                 self.host_pid = Some(host_pid);
                 self.set_git_enabled(features.iter().any(|f| f == FEATURE_GIT));
+                self.restart_enabled = features.iter().any(|f| f == FEATURE_RESTART);
             }
             HostMsg::Sessions(list) => {
                 let mut old = std::mem::take(&mut self.sessions);
@@ -535,6 +545,7 @@ impl State {
                 }
             }
             HostMsg::SessionRemoved { session } => self.remove_session(session),
+            HostMsg::SessionReplaced { old, new } => self.replace_session(old, new),
             HostMsg::SessionRenamed { session, name } => {
                 if let Some(s) = self.sessions.get_mut(&session) {
                     s.info.name = name;
@@ -805,6 +816,53 @@ impl State {
         }
         self.fix_focus();
         self.place_focus(prev);
+    }
+
+    /// `new` restarted `old` (ADR-0018 §3): it takes `old`'s pane in every layout, its place in
+    /// the tab order, its children and the focus. `SessionRemoved { old }` follows and then only
+    /// drops `old`'s metadata.
+    fn replace_session(&mut self, old: SessionId, new: SessionId) {
+        if !self.sessions.contains_key(&old) || !self.sessions.contains_key(&new) {
+            return;
+        }
+        for l in self.layouts.values_mut() {
+            let Some(root) = l.root.take() else {
+                continue;
+            };
+            l.root = if layout::contains(&root, old) {
+                // `new` may already have a pane of its own, from `SessionCreated`.
+                let root = if layout::contains(&root, new) {
+                    layout::remove(root, new)
+                } else {
+                    Some(root)
+                };
+                root.map(|r| layout::replace(r, old, new))
+            } else {
+                Some(root)
+            };
+        }
+        // Without a saved order tabs sort by id, and `new` is the highest: write the order down
+        // so it lands where `old` was.
+        let project = self.sessions[&old].info.group.clone().unwrap_or_default();
+        let depths: BTreeMap<SessionId, u8> = self.sidebar_order().into_iter().collect();
+        if depths.get(&old) == Some(&0) {
+            let order: Vec<SessionId> = self
+                .project_tabs(&project)
+                .into_iter()
+                .filter(|t| *t != new && depths.get(t) == Some(&0))
+                .map(|t| if t == old { new } else { t })
+                .collect();
+            self.tab_order.insert(project, order);
+        }
+        for s in self.sessions.values_mut() {
+            if s.info.parent == Some(old) {
+                s.info.parent = Some(new);
+            }
+        }
+        if self.focused == Some(old) {
+            self.focused = Some(new);
+        }
+        self.layouts_changed += 1;
     }
 
     /// In a custom layout, a new tab lands on `side` of `source` when that is a pane of the tree;
@@ -1671,7 +1729,33 @@ impl State {
     /// Why input to the focused session goes nowhere, when it has finished.
     pub fn focused_ended_note(&self) -> Option<String> {
         let id = self.focused?;
-        ended_note(self.sessions.get(&id)?.info.state)
+        ended_note(self.sessions.get(&id)?.info.state, self.restart_enabled)
+    }
+
+    /// `Restart` of the focused session when it has finished and the host can restart it.
+    pub fn restart_focused(&self) -> Option<ClientMsg> {
+        let session = self.focused?;
+        let s = self.sessions.get(&session)?;
+        (self.restart_enabled && !is_active(s.info.state)).then_some(ClientMsg::Restart { session })
+    }
+
+    /// The `Restart` of every lost session, in id order; empty without the host's feature.
+    pub fn restart_lost(&self) -> Vec<ClientMsg> {
+        if !self.restart_enabled {
+            return Vec::new();
+        }
+        self.lost_sessions()
+            .into_iter()
+            .map(|session| ClientMsg::Restart { session })
+            .collect()
+    }
+
+    pub fn lost_sessions(&self) -> Vec<SessionId> {
+        self.sessions
+            .values()
+            .filter(|s| s.info.state == SessionState::Lost)
+            .map(|s| s.info.id)
+            .collect()
     }
 
     /// Message that closes the focused session: `Kill` while it runs, `Forget` once it has
@@ -2186,7 +2270,7 @@ impl State {
                 let note = self
                     .sessions
                     .get(&id)
-                    .map(|s| pane_note(s.info.state))
+                    .map(|s| pane_note(s.info.state, self.restart_enabled))
                     .unwrap_or_default();
                 let grid = self.sessions.get_mut(&id).and_then(|s| {
                     if let Some(e) = s.engine.as_mut()
@@ -5016,5 +5100,105 @@ mod tests {
         assert_eq!(here.cwd.as_deref(), Some("/home/u/web"));
         assert_eq!(here.group.as_deref(), Some("web"));
         assert!(st.here_for(sid(9), "bash", None, "linux").is_none());
+    }
+
+    fn with_restart(st: &mut State) {
+        st.apply(HostMsg::Hello {
+            version: 4,
+            host_pid: 1,
+            features: vec![FEATURE_RESTART.into()],
+        });
+    }
+
+    /// What the host sends when `new` restarts `old`.
+    fn restarted(st: &mut State, old: u64, new: SessionInfo) {
+        let new_id = new.id;
+        st.apply(HostMsg::SessionCreated(new));
+        st.apply(HostMsg::SessionReplaced {
+            old: sid(old),
+            new: new_id,
+        });
+        st.apply(HostMsg::SessionRemoved { session: sid(old) });
+    }
+
+    #[test]
+    fn a_restarted_session_takes_the_old_ones_pane_tab_and_focus() {
+        let mut st = tab_state();
+        make_custom(&mut st, &[1, 2, 3]);
+        st.move_tab(sid(3), Some(sid(1)));
+        st.focus(sid(2));
+        set_state(&mut st, 2, SessionState::Lost);
+        restarted(&mut st, 2, ginfo(9, "b", Some("g")));
+        assert_eq!(st.visible(), vec![sid(1), sid(9), sid(3)]);
+        assert_eq!(tabs_of(&st, "g"), [3, 1, 4, 9]);
+        assert_eq!(st.focused, Some(sid(9)));
+        assert!(!st.sessions.contains_key(&sid(2)));
+    }
+
+    #[test]
+    fn a_restarted_parent_keeps_its_children() {
+        let mut st = tab_state();
+        set_state(&mut st, 1, SessionState::Exited(Some(0)));
+        restarted(&mut st, 1, ginfo(9, "a", Some("g")));
+        assert_eq!(st.sessions[&sid(4)].info.parent, Some(sid(9)));
+        assert_eq!(tabs_of(&st, "g")[..2], [9, 4]);
+    }
+
+    #[test]
+    fn a_replacement_for_an_unknown_session_changes_nothing() {
+        let mut st = tab_state();
+        st.apply(HostMsg::SessionReplaced {
+            old: sid(77),
+            new: sid(2),
+        });
+        assert_eq!(tabs_of(&st, "g"), [1, 4, 2, 3]);
+        assert_eq!(st.focused, Some(sid(1)));
+    }
+
+    #[test]
+    fn enter_restarts_a_finished_session_only_when_the_host_can() {
+        let mut st = with_sessions(1);
+        set_state(&mut st, 1, SessionState::Lost);
+        assert_eq!(st.restart_focused(), None, "no feature, no restart");
+        assert!(st.restart_lost().is_empty());
+        assert!(!st.focused_ended_note().unwrap().contains("Enter"));
+        with_restart(&mut st);
+        assert_eq!(
+            st.restart_focused(),
+            Some(ClientMsg::Restart { session: sid(1) })
+        );
+        assert_eq!(
+            st.focused_ended_note().unwrap(),
+            "Session lost (WSL stopped or the host restarted); the host log says why · \
+             Enter restarts it · Ctrl+Shift+W removes it"
+        );
+        set_state(&mut st, 1, SessionState::Running);
+        assert_eq!(
+            st.restart_focused(),
+            None,
+            "a running session is not restarted"
+        );
+    }
+
+    #[test]
+    fn restart_lost_covers_only_lost_sessions() {
+        let mut st = with_sessions(3);
+        with_restart(&mut st);
+        set_state(&mut st, 1, SessionState::Lost);
+        set_state(&mut st, 2, SessionState::Exited(Some(1)));
+        set_state(&mut st, 3, SessionState::Lost);
+        assert_eq!(
+            st.restart_lost(),
+            [
+                ClientMsg::Restart { session: sid(1) },
+                ClientMsg::Restart { session: sid(3) }
+            ]
+        );
+        let vm = st.view_model(Instant::now());
+        assert!(
+            vm.panes
+                .iter()
+                .any(|p| p.note.contains("Enter restarts it"))
+        );
     }
 }

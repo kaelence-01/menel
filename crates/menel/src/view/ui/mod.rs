@@ -14,7 +14,7 @@ use super::theme::{
     SILVER, STAR, VOID, WAITING, WAITING_FILL, WORKING, project_color, project_tint, radius, size,
     space, status_color, status_icon, text,
 };
-use super::vm::{Dot, GitChip};
+use super::vm::{Dot, DropdownView, GitChip};
 use crate::layout::Side;
 
 mod catalogue;
@@ -694,6 +694,60 @@ pub(crate) fn select(c: &mut Canvas<'_>, r: Rect, value: &str, focused: bool, er
 }
 
 const SELECT_ARROW: &str = "▾";
+
+/// The open list of a [`select`] at `anchor`, on the popup layer: an OBSIDIAN card with a
+/// NEBULA_2 border, as wide as `anchor` and `space::XS` under it, or above it when more rows fit
+/// there, kept inside `bounds`. One `size::FIELD_H` row per option in `text::BODY`: the
+/// `highlighted` one on a [`list_row`], the `current` one in CYAN. When not every row fits, the
+/// rows shown follow `highlighted`. Returns each shown option's index and row, for hit regions.
+pub(crate) fn dropdown(
+    c: &mut Canvas<'_>,
+    anchor: Rect,
+    d: &DropdownView,
+    bounds: Rect,
+) -> Vec<(usize, Rect)> {
+    let n = d.options.len();
+    let (row, pad, gap) = (c.px(size::FIELD_H), c.px(space::XS), c.px(space::XS));
+    let fit = |room: f32| (((room - 2.0 * pad) / row).floor().max(0.0) as usize).min(n);
+    let below = fit(bounds.y + bounds.h - (anchor.y + anchor.h + gap));
+    let above = fit(anchor.y - gap - bounds.y);
+    let down = below == n || below >= above;
+    let rows = if down { below } else { above };
+    if rows == 0 {
+        return Vec::new();
+    }
+    let h = rows as f32 * row + 2.0 * pad;
+    let y = if down {
+        anchor.y + anchor.h + gap
+    } else {
+        anchor.y - gap - h
+    };
+    let card = rect(anchor.x, y, anchor.w, h);
+    let first = d.highlighted.saturating_sub(rows - 1).min(n - rows);
+    let inset = c.px(space::M);
+    c.set_popup(true);
+    c.fill_bordered(card, OBSIDIAN, radius::CARD, NEBULA_2);
+    let mut shown = Vec::with_capacity(rows);
+    for (k, i) in (first..first + rows).enumerate() {
+        let r = rect(
+            card.x + pad,
+            card.y + pad + k as f32 * row,
+            (card.w - 2.0 * pad).max(0.0),
+            row,
+        );
+        list_row(c, r, i == d.highlighted);
+        let st = if i == d.current {
+            text::BODY.color(CYAN)
+        } else {
+            text::BODY
+        };
+        let room = (r.w - 2.0 * inset).max(0.0);
+        c.text(r.x + inset, r.y + row / 2.0, &d.options[i], st, Some(room));
+        shown.push((i, r));
+    }
+    c.set_popup(false);
+    shown
+}
 
 /// The "Auto" choice and one swatch per project colour, from `x`, `size::SWATCH` high and centred
 /// on `cy`, `space::M` apart. "Auto" is a bordered chip with its label; a colour is a square in
