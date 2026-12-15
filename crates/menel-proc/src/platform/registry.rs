@@ -14,6 +14,12 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
 };
 use ::windows::core::PCWSTR;
 
+/// How long the `WM_SETTINGCHANGE` broadcast waits for each top-level window, in milliseconds.
+/// A broadcast applies the timeout per window, so slow but responsive windows add up and a long
+/// timeout stalls setup and uninstall. Explorer, which hands the new `Path` to the processes it
+/// starts, normally answers in a few milliseconds.
+const BROADCAST_TIMEOUT_MS: u32 = 300;
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -127,7 +133,7 @@ pub(super) fn set_user_path(value: &str) -> io::Result<()> {
     write_and_close(key, "Path", REG_EXPAND_SZ, value)?;
     let area = wide("Environment");
     // SAFETY: `area` is NUL-terminated UTF-16 that outlives the call, which blocks until every
-    // top-level window handled the message or the timeout passed.
+    // top-level window handled the message or its timeout passed.
     let _ = unsafe {
         SendMessageTimeoutW(
             HWND_BROADCAST,
@@ -135,7 +141,7 @@ pub(super) fn set_user_path(value: &str) -> io::Result<()> {
             WPARAM(0),
             LPARAM(area.as_ptr() as isize),
             SMTO_ABORTIFHUNG,
-            5000,
+            BROADCAST_TIMEOUT_MS,
             None,
         )
     };

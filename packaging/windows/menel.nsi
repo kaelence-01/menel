@@ -95,6 +95,12 @@ LangString UninstallText ${LANG_ENGLISH} "MENEL will be removed and its open ses
 LangString UninstallText ${LANG_SPANISH} "Se quitará MENEL y se cerrarán sus sesiones abiertas. Tu configuración y tu lista de sesiones se conservan."
 LangString CloseMenel ${LANG_ENGLISH} "Close every MENEL window, then click Retry."
 LangString CloseMenel ${LANG_SPANISH} "Cierra todas las ventanas de MENEL y pulsa Reintentar."
+LangString StoppingHost ${LANG_ENGLISH} "Stopping the session host..."
+LangString StoppingHost ${LANG_SPANISH} "Deteniendo el host de sesiones..."
+LangString UpdatingPath ${LANG_ENGLISH} "Removing MENEL from your Path..."
+LangString UpdatingPath ${LANG_SPANISH} "Quitando MENEL de tu Path..."
+LangString RemovingFiles ${LANG_ENGLISH} "Removing the program files..."
+LangString RemovingFiles ${LANG_SPANISH} "Quitando los archivos del programa..."
 
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -188,18 +194,37 @@ Section "MENEL"
 SectionEnd
 
 Section "Uninstall"
+  ; An open window starts a new host 2 s after losing its own, which keeps the binaries busy and
+  ; makes `shutdown` wait for its whole timeout: it must close first. A running exe cannot be
+  ; opened for writing, which is how an open window is detected.
+  closeui:
+  IfFileExists "$INSTDIR\bin\menel.exe" 0 uiclosed
+  ClearErrors
+  FileOpen $0 "$INSTDIR\bin\menel.exe" a
+  IfErrors 0 uifree
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(CloseMenel)" /SD IDCANCEL IDRETRY closeui
+    Abort
+  uifree:
+  FileClose $0
+  uiclosed:
+
+  DetailPrint "$(StoppingHost)"
   nsExec::ExecToStack '"$INSTDIR\bin\menel-cli.exe" shutdown'
   Pop $0
   Pop $1
+  DetailPrint "$(UpdatingPath)"
   nsExec::ExecToStack '"$INSTDIR\bin\menel-cli.exe" setup path remove "$INSTDIR\bin"'
   Pop $0
   Pop $1
 
+  DetailPrint "$(RemovingFiles)"
   retry:
   Delete "$INSTDIR\bin\menel.exe"
   Delete "$INSTDIR\bin\menel-host.exe"
   Delete "$INSTDIR\bin\menel-cli.exe"
+  ; Leftovers of in-app updates; any of them keeps `bin` from being removed.
   Delete "$INSTDIR\bin\*.old"
+  Delete "$INSTDIR\bin\*.new"
   IfFileExists "$INSTDIR\bin\menel.exe" 0 removed
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(CloseMenel)" /SD IDCANCEL IDRETRY retry
   removed:
