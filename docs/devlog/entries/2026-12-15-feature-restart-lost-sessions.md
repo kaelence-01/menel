@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude
 pr: pending
-version: unreleased
+version: v0.3.1
 ---
 
 # Restart a finished or lost session in place
