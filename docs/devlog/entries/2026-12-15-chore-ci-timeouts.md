@@ -5,7 +5,7 @@ type: chore
 author: Marcos Ramos
 agents: claude, opencode deepseek-v4.1-flash-free (C1, discarded)
 pr: pending
-version: unreleased
+version: v0.3.0
 ---
 
 # Timeouts in CI workflows
