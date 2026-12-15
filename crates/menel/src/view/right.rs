@@ -5,19 +5,27 @@ use menel_render::Rect;
 
 use super::canvas::{Canvas, rect};
 use super::theme::{
-    CYAN, NEBULA, SILVER, VOID, attention_color, format_cpu, format_mem, radius, size, space, text,
+    CYAN, NEBULA, OBSIDIAN, SILVER, attention_color, format_cpu, format_mem, radius, size, space,
+    text,
 };
 use super::ui::{self, ButtonKind};
 use super::vm::{AttentionRow, Dot, Hit, ResourceRow, ViewModel};
 
-/// Share of the panel the attention card may take; `panel_at` routes clicks with the same limit.
+/// Share of the panel the attention list may take; `panel_at` routes the wheel with the same
+/// limit. An empty list takes one line instead, and the wheel over the resources then scrolls
+/// that empty list, which does nothing.
 const ATTENTION_SHARE: f32 = 0.6;
 const MAX_RESOURCE_ROWS: usize = 8;
 
-/// Draws the right column into `area` (physical px): the attention card on top, resources below.
+/// Draws the right column into `area` (physical px), straight on the window background
+/// (ADR-0019 §3): the attention list on top, resources below.
 pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
     let gap = c.px(size::GAP);
-    let top_h = area.h * ATTENTION_SHARE;
+    let top_h = if vm.attention.is_empty() {
+        (c.px(size::SECTION_H) + c.px(space::XL)).min(area.h)
+    } else {
+        area.h * ATTENTION_SHARE
+    };
     let top = rect(area.x, area.y, area.w, top_h);
     let bottom_y = top.y + top.h + gap;
     let bottom = rect(area.x, bottom_y, area.w, area.y + area.h - bottom_y);
@@ -28,7 +36,6 @@ pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
 }
 
 fn attention(c: &mut Canvas<'_>, vm: &ViewModel, card: Rect) {
-    ui::card(c, card);
     let band = ui::section_heading(c, card, "Attention");
     let pad = c.px(space::L);
     let inset = c.px(space::M);
@@ -42,19 +49,19 @@ fn attention(c: &mut Canvas<'_>, vm: &ViewModel, card: Rect) {
         );
     }
 
-    let inner_w = card.w - 2.0 * inset;
-    let limit = card.y + card.h - inset;
-    let mut y = band.y + band.h + inset;
     if vm.attention.is_empty() {
         c.text(
             card.x + pad,
-            y + c.px(space::M),
+            band.y + band.h + c.px(space::XL) / 2.0,
             "Nothing needs you right now.",
             text::META,
             Some(card.w - 2.0 * pad),
         );
         return;
     }
+    let inner_w = card.w - 2.0 * inset;
+    let limit = card.y + card.h - inset;
+    let mut y = band.y + band.h + inset;
 
     let more_h = c.px(space::XL);
     let item_h = item_height(c);
@@ -111,7 +118,7 @@ fn chip_for(kind: AttentionKind) -> (Dot, &'static str) {
 }
 
 fn item_box(c: &mut Canvas<'_>, item: &AttentionRow, r: Rect) {
-    c.fill_bordered(r, VOID, radius::CONTROL, NEBULA);
+    c.fill(r, OBSIDIAN, radius::CONTROL);
     let corner = c.px(radius::CONTROL);
     c.fill(
         rect(
@@ -162,7 +169,6 @@ fn item_box(c: &mut Canvas<'_>, item: &AttentionRow, r: Rect) {
 }
 
 fn resources(c: &mut Canvas<'_>, vm: &ViewModel, card: Rect) {
-    ui::card(c, card);
     let band = ui::section_heading(c, card, "Resources");
     let pad = c.px(space::L);
     c.text_right(
@@ -243,6 +249,7 @@ mod tests {
     use menel_render::{FontRole, FontWeight, RectPrim, Rgba};
 
     use super::*;
+    use crate::view::theme::VOID;
     use crate::view::theme::{DONE, WAITING, WORKING};
     use crate::view::vm::HostStatus;
 

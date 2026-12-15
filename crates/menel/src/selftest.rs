@@ -10,7 +10,7 @@ use menel_render::{Frame, GridLayer, OffscreenRenderer, Rect, RectPrim, RenderEr
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 480;
 const FONT_PX: f32 = 14.0;
-const BG: u32 = 0x090B10;
+const BG: u32 = 0x101113;
 
 /// Runs the self-test and returns the exit code.
 pub fn run() -> ExitCode {

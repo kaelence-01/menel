@@ -159,16 +159,16 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// MENEL's identity palette (ADR-0009): Void background, Star foreground, Cyan cursor, and
-    /// ANSI colours tuned to the agent-state colours.
+    /// MENEL's identity palette (ADR-0009, ADR-0019): the pane's Obsidian surface as background,
+    /// Star foreground, Cyan cursor, and ANSI colours tuned to the agent-state colours.
     pub const fn menel() -> Self {
         Self {
-            foreground: Rgb::hex(0xE8EDF5),
-            background: Rgb::hex(0x090B10),
+            foreground: Rgb::hex(0xE5E7EB),
+            background: Rgb::hex(0x17191C),
             cursor: Rgb::hex(0x64C7D8),
             selection: Rgb::hex(0x2F3A52),
             ansi: [
-                Rgb::hex(0x1B2230), // black (Nebula)
+                Rgb::hex(0x22262B), // black (Nebula)
                 Rgb::hex(0xE0767A), // red (failed)
                 Rgb::hex(0x6CC28E), // green (done)
                 Rgb::hex(0xE3B55B), // yellow (waiting)
@@ -176,14 +176,14 @@ impl Theme {
                 Rgb::hex(0xB48EDC), // magenta
                 Rgb::hex(0x64C7D8), // cyan
                 Rgb::hex(0xC9D1DC), // white
-                Rgb::hex(0x5C6678), // bright black
+                Rgb::hex(0x80878F), // bright black (Dim)
                 Rgb::hex(0xF09A9D), // bright red
                 Rgb::hex(0x8FD9AA), // bright green
                 Rgb::hex(0xF0CB80), // bright yellow
                 Rgb::hex(0x93B7EE), // bright blue
                 Rgb::hex(0xCCAEEA), // bright magenta
                 Rgb::hex(0x8ADBE8), // bright cyan
-                Rgb::hex(0xE8EDF5), // bright white (Star)
+                Rgb::hex(0xE5E7EB), // bright white (Star)
             ],
         }
     }

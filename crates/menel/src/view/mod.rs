@@ -30,8 +30,7 @@ use menel_render::{FontRole, FontWeight, Frame, Rect};
 
 use canvas::{Canvas, rect};
 use theme::{
-    CYAN, DIM, NEBULA, NEBULA_2, OBSIDIAN, VOID, WAITING, format_cpu, format_mem, radius, size,
-    space, text,
+    CYAN, DIM, OBSIDIAN, VOID, WAITING, format_cpu, format_mem, radius, size, space, text,
 };
 use ui::ButtonKind;
 use vm::{Dot, Hit, HitRegion, HostStatus, UpdateView, ViewConfig, ViewModel};
@@ -120,7 +119,7 @@ pub enum Panel {
 }
 
 /// Which side panel contains `(x, y)`, if any. `Attention` is the top 60 % of the right panel,
-/// the same limit `right.rs` gives the attention cards; the resources section below is `None`.
+/// the most `right.rs` gives the attention list; the resources section below is `None`.
 pub fn panel_at(
     x: f32,
     y: f32,
@@ -173,8 +172,9 @@ pub fn build(
         let ctr = reg.centre;
         c.text_centred(ctr.x, ctr.w, ctr.y + ctr.h / 2.0, msg, text::META);
     }
+    let several = geoms.len() > 1;
     for (pane, geom) in vm.panes.iter().zip(&geoms) {
-        panes::draw(&mut c, pane, geom, cfg.term_font_px);
+        panes::draw(&mut c, pane, geom, cfg.term_font_px, several);
     }
 
     let chip = command_line(&mut c, vm, reg.status);
@@ -243,13 +243,11 @@ fn version_mark(c: &mut Canvas<'_>, u: &UpdateView, x: f32, cy: f32, right: f32)
 /// Draws the command line; returns the update chip, which the popover is anchored to.
 fn command_line(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) -> Option<Rect> {
     c.fill(area, VOID, 0.0);
-    let line = c.px(size::BORDER);
-    c.fill(rect(area.x, area.y, area.w, line), NEBULA, 0.0);
-    let cy = area.y + line + (area.h - line) / 2.0;
+    let cy = area.y + area.h / 2.0;
 
     let (pad, h) = (c.px(space::M), c.px(size::CONTROL_H));
     let button = rect(area.x + pad, cy - h / 2.0, c.px(size::COMMAND_W), h);
-    c.fill_bordered(button, OBSIDIAN, radius::CONTROL, NEBULA_2);
+    c.fill(button, OBSIDIAN, radius::CONTROL);
     let prompt = c.text(
         button.x + pad,
         cy,

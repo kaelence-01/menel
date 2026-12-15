@@ -10,9 +10,9 @@ use menel_render::{Icon, Rect, Rgba};
 
 use super::canvas::{Canvas, Style, rect};
 use super::theme::{
-    CYAN, DIM, DONE, DONE_FILL, DROP_FILL, FAILED, FAILED_FILL, NEBULA, NEBULA_2, OBSIDIAN, SCRIM,
-    SILVER, STAR, VOID, WAITING, WAITING_FILL, WORKING, project_color, project_tint, radius, size,
-    space, status_color, status_icon, text,
+    CYAN, DIM, DONE, DONE_FILL, DROP_FILL, ELEVATED, FAILED, FAILED_FILL, NEBULA, NEBULA_2,
+    OBSIDIAN, SCRIM, SILVER, STAR, VOID, WAITING, WAITING_FILL, WORKING, project_color,
+    project_tint, radius, size, space, status_color, status_icon, text,
 };
 use super::vm::{Dot, DropdownView, GitChip};
 use crate::layout::Side;
@@ -41,13 +41,15 @@ pub(crate) enum ButtonKind {
     Secondary,
 }
 
-/// A card: OBSIDIAN fill, NEBULA border, `radius::CARD`.
+/// A card: an OBSIDIAN surface with `radius::CARD` and no border; the change of surface
+/// separates it from the window (ADR-0019 §3).
 pub(crate) fn card(c: &mut Canvas<'_>, r: Rect) {
-    c.fill_bordered(r, OBSIDIAN, radius::CARD, NEBULA);
+    c.fill(r, OBSIDIAN, radius::CARD);
 }
 
-/// A `size::SECTION_H` band at the top of a card: `title` in capitals with `text::SECTION`, and a
-/// NEBULA divider under it. Returns the band; the caller may put an action at its right.
+/// A `size::SECTION_H` band at the top of a card: `title` in capitals with `text::SECTION`, with
+/// no divider: the space under it separates it. Returns the band; the caller may put an action
+/// at its right.
 pub(crate) fn section_heading(c: &mut Canvas<'_>, card: Rect, title: &str) -> Rect {
     let band = rect(card.x, card.y, card.w, c.px(size::SECTION_H));
     let pad = c.px(space::L);
@@ -58,12 +60,6 @@ pub(crate) fn section_heading(c: &mut Canvas<'_>, card: Rect, title: &str) -> Re
         &title.to_uppercase(),
         text::SECTION,
         Some((band.w - 2.0 * pad).max(0.0)),
-    );
-    let line = c.px(size::BORDER);
-    c.fill(
-        rect(band.x, band.y + band.h - line, band.w, line),
-        NEBULA,
-        0.0,
     );
     band
 }
@@ -87,31 +83,24 @@ fn mark_in(c: &mut Canvas<'_>, cx: f32, cy: f32, dot: Dot, color: Rgba) {
     c.icon(r, status_icon(dot), color);
 }
 
-/// A status chip from its left edge `x`: NEBULA_2 border, `radius::CONTROL`, `size::CHIP_H` high,
-/// the status mark and `label` in `text::LABEL` at 11 px, both in the status colour, except Shell
-/// and Ended labels in SILVER.
+/// A status from its left edge `x`, `size::CHIP_H` high: the status mark in its colour and
+/// `label` in `text::LABEL` at 11 px, SILVER. No border or fill: the mark's colour and shape and
+/// the word tell the status (ADR-0019 §3).
 pub(crate) fn status_chip(c: &mut Canvas<'_>, x: f32, cy: f32, dot: Dot, label: &str) -> Rect {
-    let color = status_color(dot);
-    let label_color = if matches!(dot, Dot::Shell | Dot::Ended) {
-        SILVER
-    } else {
-        color
-    };
-    let st = chip_label_style().color(label_color);
-    let (pad, gap, mark) = (c.px(space::S), c.px(space::XS), c.px(size::STATUS_MARK));
+    let st = chip_label_style().color(SILVER);
+    let (gap, mark) = (c.px(space::XS), c.px(size::STATUS_MARK));
     let h = c.px(size::CHIP_H);
     let w = status_chip_width(c, label);
     let r = rect(x, cy - h / 2.0, w, h);
-    c.fill_bordered(r, transparent(), radius::CONTROL, NEBULA_2);
-    status_mark(c, r.x + pad + mark / 2.0, cy, dot);
-    c.text(r.x + pad + mark + gap, cy, label, st, None);
+    status_mark(c, r.x + mark / 2.0, cy, dot);
+    c.text(r.x + mark + gap, cy, label, st, None);
     r
 }
 
 /// The width [`status_chip`] takes for `label`, to lay out a row before drawing it.
 pub(crate) fn status_chip_width(c: &mut Canvas<'_>, label: &str) -> f32 {
-    let (pad, gap, mark) = (c.px(space::S), c.px(space::XS), c.px(size::STATUS_MARK));
-    pad + mark + gap + c.width(label, chip_label_style()) + pad
+    let (gap, mark) = (c.px(space::XS), c.px(size::STATUS_MARK));
+    mark + gap + c.width(label, chip_label_style())
 }
 
 fn chip_label_style() -> Style {
@@ -197,8 +186,7 @@ fn git_parts(c: &mut Canvas<'_>, chip: &GitChip) -> (Vec<GitPart>, f32) {
 const GIT_GLYPH: &str = "⎇";
 
 /// A button whose right edge is `right` and top is `top`, `size::CONTROL_H` high, label in
-/// `text::LABEL`. Primary: CYAN fill, VOID label. Secondary: NEBULA fill, NEBULA_2 border, STAR
-/// label.
+/// `text::LABEL`. Primary: CYAN fill, VOID label. Secondary: NEBULA fill, no border, STAR label.
 pub(crate) fn button(
     c: &mut Canvas<'_>,
     right: f32,
@@ -217,7 +205,7 @@ pub(crate) fn button(
             VOID
         }
         ButtonKind::Secondary => {
-            c.fill_bordered(r, NEBULA, radius::CONTROL, NEBULA_2);
+            c.fill(r, NEBULA, radius::CONTROL);
             STAR
         }
     };
@@ -268,23 +256,23 @@ pub(crate) fn monogram(
 }
 
 /// A square `size::SYMBOL` control whose right edge is `right`, centred on `cy`, with `glyph` in
-/// `text::LABEL`: the Secondary button's fill and border.
+/// `text::LABEL`: the Secondary button's fill.
 pub(crate) fn icon_button(c: &mut Canvas<'_>, right: f32, cy: f32, glyph: &str) -> Rect {
     let s = c.px(size::SYMBOL);
     let r = rect(right - s, cy - s / 2.0, s, s);
-    c.fill_bordered(r, NEBULA, radius::CONTROL, NEBULA_2);
+    c.fill(r, NEBULA, radius::CONTROL);
     c.text_centred(r.x, r.w, cy, glyph, text::LABEL);
     r
 }
 
-/// A keyboard shortcut from its left edge `x`: `keys` in `text::DATA` SILVER, NEBULA_2 border,
+/// A keyboard shortcut from its left edge `x`: `keys` in `text::DATA` SILVER on NEBULA,
 /// `radius::CONTROL`.
 pub(crate) fn kbd(c: &mut Canvas<'_>, x: f32, cy: f32, keys: &str) -> Rect {
     let st = text::DATA.color(SILVER);
     let pad = c.px(space::S);
     let h = c.px(size::CHIP_H);
     let r = rect(x, cy - h / 2.0, c.width(keys, st) + 2.0 * pad, h);
-    c.fill_bordered(r, transparent(), radius::CONTROL, NEBULA_2);
+    c.fill(r, NEBULA, radius::CONTROL);
     c.text(r.x + pad, cy, keys, st, None);
     r
 }
@@ -334,14 +322,12 @@ pub(crate) fn sparkline(c: &mut Canvas<'_>, r: Rect, samples: &[f32], color: Rgb
     }
 }
 
-/// A list row background: NEBULA with a CYAN `size::ROW_EDGE` left edge when `selected`, nothing
-/// otherwise. `radius::CONTROL`.
+/// A list row background: NEBULA with `radius::CONTROL` when `selected`, nothing otherwise. The
+/// change of tone is the selection; no CYAN edge (ADR-0019 §4).
 pub(crate) fn list_row(c: &mut Canvas<'_>, r: Rect, selected: bool) {
-    if !selected {
-        return;
+    if selected {
+        c.fill(r, NEBULA, radius::CONTROL);
     }
-    c.fill(r, NEBULA, radius::CONTROL);
-    c.fill(rect(r.x, r.y, c.px(size::ROW_EDGE), r.h), CYAN, 0.0);
 }
 
 /// The brand lockup from its left edge `x`: the symbol (`size::SYMBOL`, CYAN) and `MENEL` in
@@ -413,9 +399,9 @@ pub(crate) fn tab(
     r
 }
 
-/// A row of small buttons, `labels` left to right, ending at `right` and centred on `cy`; the
-/// `selected` one has a CYAN border and STAR text, the others NEBULA_2 and SILVER. Returns one
-/// rectangle per label.
+/// A segmented control, `labels` left to right, ending at `right` and centred on `cy`: one
+/// OBSIDIAN track behind the segments, the `selected` one on NEBULA_2 with STAR text, the others
+/// SILVER on the track. Returns one rectangle per label.
 pub(crate) fn segmented(
     c: &mut Canvas<'_>,
     right: f32,
@@ -424,23 +410,36 @@ pub(crate) fn segmented(
     selected: Option<usize>,
 ) -> Vec<Rect> {
     let st = chip_label_style();
-    let (pad, gap, h) = (c.px(space::M), c.px(space::XS), c.px(size::SEGMENT_H));
-    let mut edge = right;
+    let (pad, inset, h) = (
+        c.px(space::M),
+        c.px(size::SEGMENT_INSET),
+        c.px(size::SEGMENT_H),
+    );
+    let widths: Vec<f32> = labels.iter().map(|l| c.width(l, st) + 2.0 * pad).collect();
+    let total: f32 = widths.iter().sum();
+    let track = rect(
+        right - total - 2.0 * inset,
+        cy - h / 2.0 - inset,
+        total + 2.0 * inset,
+        h + 2.0 * inset,
+    );
+    if !labels.is_empty() {
+        c.fill(track, OBSIDIAN, radius::CONTROL);
+    }
+    let mut x = track.x + inset;
     let mut rects = Vec::with_capacity(labels.len());
-    for (i, label) in labels.iter().enumerate().rev() {
-        let w = c.width(label, st) + 2.0 * pad;
-        let r = rect(edge - w, cy - h / 2.0, w, h);
-        let (border, ink) = if selected == Some(i) {
-            (CYAN, STAR)
+    for (i, (label, w)) in labels.iter().zip(widths).enumerate() {
+        let r = rect(x, cy - h / 2.0, w, h);
+        let ink = if selected == Some(i) {
+            c.fill(r, NEBULA_2, radius::CONTROL);
+            STAR
         } else {
-            (NEBULA_2, SILVER)
+            SILVER
         };
-        c.fill_bordered(r, NEBULA, radius::CONTROL, border);
         c.text_centred(r.x, r.w, cy, label, st.color(ink));
-        edge = r.x - gap;
+        x += w;
         rects.push(r);
     }
-    rects.reverse();
     rects
 }
 
@@ -477,7 +476,7 @@ pub(crate) fn direction_picker(c: &mut Canvas<'_>, pane: Rect) -> [(Side, Rect);
     ];
     let buttons = arrows.map(|(side, col, row, glyph)| {
         let r = rect(x0 + col * (btn + gap), y0 + row * (btn + gap), btn, btn);
-        c.fill_bordered(r, NEBULA, radius::CONTROL, NEBULA_2);
+        c.fill(r, NEBULA, radius::CONTROL);
         c.text_centred(r.x, r.w, r.y + r.h / 2.0, glyph, text::LABEL);
         (side, r)
     });
@@ -695,8 +694,8 @@ pub(crate) fn select(c: &mut Canvas<'_>, r: Rect, value: &str, focused: bool, er
 
 const SELECT_ARROW: &str = "▾";
 
-/// The open list of a [`select`] at `anchor`, on the popup layer: an OBSIDIAN card with a
-/// NEBULA_2 border, as wide as `anchor` and `space::XS` under it, or above it when more rows fit
+/// The open list of a [`select`] at `anchor`, on the popup layer: an ELEVATED card with a
+/// NEBULA border, as wide as `anchor` and `space::XS` under it, or above it when more rows fit
 /// there, kept inside `bounds`. One `size::FIELD_H` row per option in `text::BODY`: the
 /// `highlighted` one on a [`list_row`], the `current` one in CYAN. When not every row fits, the
 /// rows shown follow `highlighted`. Returns each shown option's index and row, for hit regions.
@@ -726,7 +725,7 @@ pub(crate) fn dropdown(
     let first = d.highlighted.saturating_sub(rows - 1).min(n - rows);
     let inset = c.px(space::M);
     c.set_popup(true);
-    c.fill_bordered(card, OBSIDIAN, radius::CARD, NEBULA_2);
+    c.fill_bordered(card, ELEVATED, radius::CARD, NEBULA);
     let mut shown = Vec::with_capacity(rows);
     for (k, i) in (first..first + rows).enumerate() {
         let r = rect(
@@ -770,7 +769,7 @@ pub(crate) fn swatches(
     let (ink, border) = if selected.is_none() {
         (STAR, CYAN)
     } else {
-        (SILVER, NEBULA_2)
+        (SILVER, NEBULA)
     };
     c.fill_bordered(auto, NEBULA, radius::CONTROL, border);
     c.text_centred(auto.x, auto.w, cy, "Auto", label.color(ink));
@@ -838,8 +837,8 @@ pub(crate) fn key_value_row_at(
 }
 
 /// A small button from its left edge `x`, `size::SEGMENT_H` high and centred on `cy`, for actions
-/// that sit next to a list or a form row: NEBULA fill, `text::LABEL`. The border is NEBULA_2, CYAN
-/// when `focused`; a disabled one has DIM text. Returns the button.
+/// that sit next to a list or a form row: NEBULA fill, `text::LABEL`, a CYAN border only when
+/// `focused`; a disabled one has DIM text. Returns the button.
 pub(crate) fn text_button(
     c: &mut Canvas<'_>,
     x: f32,
@@ -851,15 +850,19 @@ pub(crate) fn text_button(
     let st = chip_label_style();
     let (pad, h) = (c.px(space::M), c.px(size::SEGMENT_H));
     let r = rect(x, cy - h / 2.0, c.width(label, st) + 2.0 * pad, h);
-    let border = if focused { CYAN } else { NEBULA_2 };
-    c.fill_bordered(r, NEBULA, radius::CONTROL, border);
+    if focused {
+        c.fill_bordered(r, NEBULA, radius::CONTROL, CYAN);
+    } else {
+        c.fill(r, NEBULA, radius::CONTROL);
+    }
     let ink = if enabled { STAR } else { DIM };
     c.text_centred(r.x, r.w, cy, label, st.color(ink));
     r
 }
 
 /// The title of a group of fields, from `(x, y)`, `w` wide: `title` in capitals with
-/// `text::SECTION` over a NEBULA line. Returns the band, `size::FORM_LINE_H` plus the line high.
+/// `text::SECTION`, no line under it. Returns the band, `size::FORM_LINE_H` plus `size::BORDER`
+/// high, the space the line it no longer draws used to take, so forms keep their rhythm.
 pub(crate) fn group_title(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, title: &str) -> Rect {
     let h = c.px(size::FORM_LINE_H);
     let line = c.px(size::BORDER);
@@ -870,12 +873,11 @@ pub(crate) fn group_title(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, title: &st
         text::SECTION,
         Some(w),
     );
-    c.fill(rect(x, y + h, w, line), NEBULA, 0.0);
     rect(x, y, w, h + line)
 }
 
-/// A sheet over `area`: a SCRIM over all of it so what is under keeps showing dimmed, and a
-/// [`card`] inset by `space::XXL`. Returns the card's content rectangle, `space::XL` inside it.
+/// A sheet over `area`: a SCRIM over all of it so what is under keeps showing dimmed, and an
+/// ELEVATED card inset by `space::XXL`. Returns the card's content rectangle, `space::XL` inside it.
 /// Draw it in the popup layer when `area` covers terminals.
 #[allow(dead_code, reason = "kept for modal dialogs (ADR-0017 §6)")]
 pub(crate) fn sheet(c: &mut Canvas<'_>, area: Rect) -> Rect {
@@ -887,7 +889,7 @@ pub(crate) fn sheet(c: &mut Canvas<'_>, area: Rect) -> Rect {
         (area.w - 2.0 * inset).max(0.0),
         (area.h - 2.0 * inset).max(0.0),
     );
-    card(c, frame);
+    c.fill_bordered(frame, ELEVATED, radius::CARD, NEBULA);
     rect(
         frame.x + pad,
         frame.y + pad,
@@ -1022,10 +1024,10 @@ pub(crate) fn chip_button(
 }
 
 /// A card on the popup layer above `anchor`, `space::M` clear of it and right-aligned to it, kept
-/// inside `bounds`; `w` and `h` are shrunk to fit. NEBULA_2 border. Returns the content area,
+/// inside `bounds`; `w` and `h` are shrunk to fit. ELEVATED fill, NEBULA border. Returns the content area,
 /// `space::XL` inside the card.
 pub(crate) fn popover(c: &mut Canvas<'_>, anchor: Rect, w: f32, h: f32, bounds: Rect) -> Rect {
-    popover_bordered(c, anchor, w, h, bounds, NEBULA_2)
+    popover_bordered(c, anchor, w, h, bounds, NEBULA)
 }
 
 /// [`popover`] with another border, WAITING or FAILED when the popover warns.
@@ -1043,7 +1045,7 @@ pub(crate) fn popover_bordered(
         (anchor.y - c.px(space::M) - h).clamp(bounds.y, (bounds.y + bounds.h - h).max(bounds.y));
     let card = rect(x, y, w, h);
     c.set_popup(true);
-    c.fill_bordered(card, OBSIDIAN, radius::CARD, border);
+    c.fill_bordered(card, ELEVATED, radius::CARD, border);
     c.set_popup(false);
     let pad = c.px(space::XL);
     rect(

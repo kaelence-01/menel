@@ -6,8 +6,8 @@ use menel_render::Rect;
 
 use super::canvas::{Canvas, rect};
 use super::theme::{
-    BLOCK_FILL, NEBULA, NEBULA_2, SILVER, WAITING, format_mem, project_color, project_tint, radius,
-    size, space, status_color, text,
+    NEBULA_2, OBSIDIAN, SILVER, WAITING, format_mem, project_color, project_tint, radius, size,
+    space, status_color, text,
 };
 use super::ui::{self, ButtonKind};
 use super::vm::{Dot, Hit, ProjectView, SessionRow, ViewModel, monogram};
@@ -180,8 +180,8 @@ fn plan(blocks: &[Block<'_>], start: usize, mut y: f32, limit: f32, m: Metrics) 
 }
 
 /// Draws the sidebar card into `area` (physical px).
+/// Draws the sidebar straight on the window background, with no card (ADR-0019 §3).
 pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
-    ui::card(c, area);
     let brand = brand_band(c, vm, area);
     let below = rect(
         area.x,
@@ -248,11 +248,13 @@ pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
     }
 }
 
-/// One project block in `r`: frame, header, summary and the rows in `rows` (the ones that fit).
+/// One project block in `r`: header, summary and the rows in `rows` (the ones that fit). It has
+/// no frame; the block of the focused tab is an OBSIDIAN surface.
 fn block(c: &mut Canvas<'_>, b: &Block<'_>, rows: &[SessionRow], r: Rect, m: Metrics) {
     let p = &b.project;
-    let border = if p.active { NEBULA_2 } else { NEBULA };
-    c.fill_bordered(r, BLOCK_FILL, radius::CARD, border);
+    if p.active {
+        c.fill(r, OBSIDIAN, radius::CARD);
+    }
     let color = p.color.map(project_color);
     if let Some(color) = color {
         let corner = c.px(radius::CARD);
@@ -409,17 +411,12 @@ fn status_word(dot: Dot) -> &'static str {
     }
 }
 
-/// The lockup, the version mark and the workspace name across the top of the card. The
+/// The lockup, the version mark and the workspace name across the top of the sidebar. The
 /// workspace name is dropped when less than `space::XXL` is left for it.
 fn brand_band(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) -> Rect {
     let band = rect(area.x, area.y, area.w, c.px(size::BRAND_H).min(area.h));
     let line = c.px(size::BORDER);
-    c.fill(
-        rect(band.x, band.y + band.h - line, band.w, line),
-        NEBULA,
-        0.0,
-    );
-    let cy = band.y + (band.h - line) / 2.0;
+    let cy = band.y + band.h / 2.0;
     let pad = c.px(space::L);
     let right = band.x + band.w - pad;
 
@@ -514,7 +511,7 @@ mod tests {
     use menel_render::{FontRole, FontWeight, Icon, IconPrim, RectPrim};
 
     use super::*;
-    use crate::view::theme::{CYAN, FAILED, PROJECT_LIME, WORKING};
+    use crate::view::theme::{FAILED, NEBULA, PROJECT_LIME, WORKING};
     use crate::view::vm::{HostStatus, ResourceRow};
 
     fn measure(t: &str, s: f32, _: FontRole, _: FontWeight, _: f32) -> f32 {
@@ -625,13 +622,14 @@ mod tests {
     }
 
     #[test]
-    fn selected_row_has_the_cyan_edge() {
+    fn selected_row_has_the_nebula_fill() {
         let mut s = session(1, Dot::Working);
         s.focused = true;
-        let d = drawn(&model(vec![s]));
-        assert!(d.rects.iter().any(|r| r.color == CYAN && r.rect.w == 2.0));
-        let d = drawn(&model(vec![session(1, Dot::Working)]));
-        assert!(!d.rects.iter().any(|r| r.color == CYAN && r.rect.w == 2.0));
+        // Buttons are NEBULA too: the selection adds exactly one NEBULA fill.
+        let fills = |d: &Drawn| d.rects.iter().filter(|r| r.color == NEBULA).count();
+        let selected = fills(&drawn(&model(vec![s])));
+        let plain = fills(&drawn(&model(vec![session(1, Dot::Working)])));
+        assert_eq!(selected, plain + 1);
     }
 
     #[test]

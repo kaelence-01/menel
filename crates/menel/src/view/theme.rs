@@ -1,4 +1,4 @@
-//! Design tokens of the MENEL identity (ADR-0009, `docs/product/ui.md`). Every colour, size and
+//! Design tokens of the MENEL identity (ADR-0009, values from ADR-0019, `docs/product/ui.md`). Every colour, size and
 //! text style the view draws comes from here; components in `super::ui` combine them. Sizes are
 //! logical pixels (the canvas scales them).
 
@@ -8,27 +8,30 @@ use menel_render::{FontRole, FontWeight, Icon, Rgba};
 use super::canvas::Style;
 use super::vm::Dot;
 
-/// Window background and terminal background.
-pub const VOID: Rgba = Rgba::hex(0x090B10);
-/// Cards: sidebar, panes, right panel, palette.
-pub const OBSIDIAN: Rgba = Rgba::hex(0x11151C);
-/// Card borders, dividers, hover and selected rows, meter tracks.
-pub const NEBULA: Rgba = Rgba::hex(0x1B2230);
-/// Controls: button fill and border, chip border.
-pub const NEBULA_2: Rgba = Rgba::hex(0x252E40);
+/// Window background; the sidebar and the right column are drawn straight on it.
+pub const VOID: Rgba = Rgba::hex(0x101113);
+/// Surfaces: panes and the terminal in them, cards, the project block of the focused tab.
+pub const OBSIDIAN: Rgba = Rgba::hex(0x17191C);
+/// What floats over the rest: palette, switcher, popovers, dropdowns, sheets.
+pub const ELEVATED: Rgba = Rgba::hex(0x1D2024);
+/// Hairlines, hover and selected rows, meter tracks, Secondary button fills.
+pub const NEBULA: Rgba = Rgba::hex(0x22262B);
+/// The selected segment, tracks of switches, separators that must show on NEBULA.
+pub const NEBULA_2: Rgba = Rgba::hex(0x2B3036);
 /// Primary text (the brand's Starlight).
-pub const STAR: Rgba = Rgba::hex(0xE8EDF5);
+pub const STAR: Rgba = Rgba::hex(0xE5E7EB);
 /// Secondary text.
-pub const SILVER: Rgba = Rgba::hex(0x929DAC);
-/// Ended sessions and other inactive marks.
-pub const DIM: Rgba = Rgba::hex(0x5C6678);
+pub const SILVER: Rgba = Rgba::hex(0xA1A6AD);
+/// Ended sessions and other inactive marks; 4.5:1 on OBSIDIAN and ELEVATED, so still readable.
+pub const DIM: Rgba = Rgba::hex(0x80878F);
 /// The functional accent: focus, the primary action, links, the symbol. Never decoration.
 pub const CYAN: Rgba = Rgba::hex(0x64C7D8);
 pub const WORKING: Rgba = Rgba::hex(0x5DB5A8);
 pub const WAITING: Rgba = Rgba::hex(0xE3B55B);
 pub const DONE: Rgba = Rgba::hex(0x6CC28E);
 pub const FAILED: Rgba = Rgba::hex(0xE0767A);
-pub const IDLE: Rgba = Rgba::hex(0x929DAC);
+/// Idle reads as secondary text, so it follows SILVER.
+pub const IDLE: Rgba = SILVER;
 /// Project palette (ADR-0012 §5): identifies a project's monogram and pane edge. Each entry keeps
 /// 35° of hue from CYAN and the status colours and 4.5:1 contrast on OBSIDIAN; a test checks it.
 pub const PROJECT_PERIWINKLE: Rgba = Rgba::hex(0x8A9CF0);
@@ -42,13 +45,14 @@ pub const PROJECT_TINT_ALPHA: u8 = 56;
 pub const SCRIM: Rgba = VOID.with_alpha(140);
 /// The drop preview's fill: CYAN at about 19 %, so the pane under it still reads.
 pub const DROP_FILL: Rgba = CYAN.with_alpha(48);
+/// The focused pane's outline when several panes show: CYAN at about 60 %, a hint rather than a
+/// frame (ADR-0019 §4).
+pub const FOCUS_SOFT: Rgba = CYAN.with_alpha(150);
 /// Chip fills: the status colour at about 18 % over OBSIDIAN, opaque so a chip reads the same on
 /// any card. A test keeps the status colour at 4.5:1 on each.
-pub const WAITING_FILL: Rgba = Rgba::hex(0x373227);
-pub const DONE_FILL: Rgba = Rgba::hex(0x213430);
-pub const FAILED_FILL: Rgba = Rgba::hex(0x36262D);
-/// A sidebar project block: NEBULA at 35 %, a little lighter than the card under it.
-pub const BLOCK_FILL: Rgba = NEBULA.with_alpha(90);
+pub const WAITING_FILL: Rgba = Rgba::hex(0x3C3527);
+pub const DONE_FILL: Rgba = Rgba::hex(0x263731);
+pub const FAILED_FILL: Rgba = Rgba::hex(0x3B2A2D);
 
 pub mod space {
     pub const XS: f32 = 4.0;
@@ -60,10 +64,10 @@ pub mod space {
 }
 
 pub mod radius {
-    /// Buttons, chips, kbd, rows, attention items.
-    pub const CONTROL: f32 = 4.0;
-    /// Cards.
-    pub const CARD: f32 = 6.0;
+    /// Buttons, chips, kbd, rows, fields, attention items.
+    pub const CONTROL: f32 = 6.0;
+    /// Panes, cards and floating surfaces.
+    pub const CARD: f32 = 8.0;
 }
 
 /// Fixed chrome sizes.
@@ -82,6 +86,8 @@ pub mod size {
     pub const TAB_MAX_W: f32 = 180.0;
     /// A button of the segmented control, such as the layout preset switcher.
     pub const SEGMENT_H: f32 = 22.0;
+    /// Between the segmented control's track and its segments.
+    pub const SEGMENT_INSET: f32 = 2.0;
     pub const PANE_HEADER_H: f32 = 30.0;
     /// Between a pane's frame and its terminal cells.
     pub const PANE_INSET: f32 = 6.0;
@@ -93,10 +99,9 @@ pub mod size {
     /// The status summary line of an expanded project block.
     pub const SUMMARY_H: f32 = 20.0;
     pub const BORDER: f32 = 1.0;
-    /// The focused pane's outline.
+    /// Underlines and rings that mark focus or a warning: the focused tab, a field's caret, the
+    /// bell flash around a pane.
     pub const FOCUS_RING: f32 = 2.0;
-    /// The selected row's left edge.
-    pub const ROW_EDGE: f32 = 2.0;
     /// The attention item's left bar.
     pub const ACCENT_BAR: f32 = 3.0;
     pub const STATUS_MARK: f32 = 7.0;
@@ -234,8 +239,10 @@ pub fn format_mem(bytes: u64) -> String {
     }
 }
 
-/// CPU as `"12.3%"`.
+/// CPU as `"12.3%"`. A sample just below zero (the difference of two readings) shows as `0.0%`,
+/// never `-0.0%`.
 pub fn format_cpu(pct: f32) -> String {
+    let pct = if pct > 0.0 { pct } else { 0.0 };
     format!("{pct:.1}%")
 }
 
@@ -275,6 +282,27 @@ mod tests {
     fn contrast(a: Rgba, b: Rgba) -> f32 {
         let (la, lb) = (luminance(a), luminance(b));
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn cpu_never_shows_a_negative_zero() {
+        assert_eq!(format_cpu(-0.0), "0.0%");
+        assert_eq!(format_cpu(-0.01), "0.0%");
+        assert_eq!(format_cpu(12.34), "12.3%");
+    }
+
+    #[test]
+    fn text_reads_on_every_surface() {
+        for (name, ink) in [("STAR", STAR), ("SILVER", SILVER), ("DIM", DIM)] {
+            for (surface, fill) in [
+                ("VOID", VOID),
+                ("OBSIDIAN", OBSIDIAN),
+                ("ELEVATED", ELEVATED),
+            ] {
+                let ratio = contrast(ink, fill);
+                assert!(ratio >= 4.5, "{name} on {surface} has contrast {ratio:.2}");
+            }
+        }
     }
 
     #[test]
