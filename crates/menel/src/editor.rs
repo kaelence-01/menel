@@ -1,12 +1,12 @@
-//! Model of the workspace editor sheet (ADR-0015): a form over a `menel.toml`. Pure state and key
-//! handling. `view::editor` draws [`Editor::view`]; the file work (open, reload, save, known
-//! workspaces, WSL distros) runs on worker threads in `editor_io`, which the app starts from the
-//! [`Effect`]s this model returns and whose answers it feeds back.
+//! Model of the workspace form (ADR-0015): a form over a `menel.toml`, shown in the Settings tab
+//! (ADR-0017). Pure state and key handling. `view::editor` draws [`Editor::view`]; the file work
+//! (open, reload, save, known workspaces, WSL distros) runs on worker threads in `editor_io`,
+//! which the app starts from the [`Effect`]s this model returns and whose answers it feeds back.
 //!
 //! The model owns the [`Document`] except while a worker has it: a save or reload moves the
-//! document into a job and the sheet takes no input until the answer brings it back.
+//! document into a job and the form takes no input until the answer brings it back.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use menel_ipc::msg::{ProjectColor, SessionId};
 use menel_workspace::{Document, Draft, DraftSession, Run, Saved, WorkspaceError};
@@ -49,12 +49,24 @@ enum Phase {
 #[derive(Debug)]
 pub enum Effect {
     None,
-    /// Close the sheet.
-    Close,
-    /// Run the job on a worker thread, then call [`Editor::finish_save`].
     Save(SaveJob),
-    /// Run the job on a worker thread, then call [`Editor::finish_reload`].
     Reload(ReloadJob),
+    Restart(RestartScope),
+}
+
+/// Which running sessions a restart covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartScope {
+    Selected,
+    Changed,
+}
+
+/// Where a session dropped on another one lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Into,
+    Before,
+    After,
 }
 
 /// A save for a worker thread. `start` asks the app to spawn the missing sessions afterwards.
@@ -77,13 +89,9 @@ pub enum SaveOutcome {
     Written {
         path: PathBuf,
         start: bool,
-        /// The open sessions the saved file now declares; empty for a draft that did not come
-        /// from open sessions.
         adopt: Adoption,
     },
-    /// The sheet shows the conflict and its buttons.
     Conflict,
-    /// The sheet shows the error in its status line.
     Failed,
 }
 
@@ -91,10 +99,8 @@ pub enum SaveOutcome {
 /// in this order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Adoption {
-    /// The workspace's name, which is the group of its sessions.
     pub group: String,
     pub color: Option<ProjectColor>,
-    /// Parents come before their children, so the host knows a parent when its child arrives.
     pub items: Vec<AdoptItem>,
 }
 
@@ -102,8 +108,6 @@ pub struct Adoption {
 pub struct AdoptItem {
     pub session: SessionId,
     pub name: String,
-    /// The open session of the draft parent; `None` when the session is a root or its parent
-    /// did not come from an open session.
     pub parent: Option<SessionId>,
 }
 
@@ -177,33 +181,25 @@ pub struct Editor {
     path: PathBuf,
     doc: Option<Document>,
     draft: Draft,
-    /// The draft as last read or written: what the dirty check compares with.
     saved: Draft,
-    /// The draft as the sheet opened: the settings running sessions were started with.
     baseline: Draft,
-    /// The file exists on disk (a new workspace has none until it is saved).
+    restarted: Vec<(String, Draft)>,
     exists: bool,
     kept: Vec<String>,
     check: Check,
     marks: Marks,
     focus: EditorField,
-    /// Caret of the focused text field, in characters.
     caret: usize,
     selected: usize,
-    /// The open session behind each draft session, aligned with `draft.sessions`: set when the
-    /// draft came from open sessions (ADR-0016) and followed by every add, remove and move.
+    header: bool,
+    toml: String,
+    toml_error_line: Option<usize>,
     sources: Vec<Option<SessionId>>,
-    /// The draft came from open sessions that have not been adopted yet.
     from_open: bool,
-    /// The command line as typed, for the selected session. Splitting and joining it on every
-    /// key would reformat what the user is still typing.
     command_raw: Option<(usize, String)>,
     distros: Vec<String>,
-    /// Text of the last "Other…" value that was left, restored when a select comes back to it.
     memo: String,
-    confirm_discard: bool,
     conflict: bool,
-    /// The conflict came from "Save and start": Overwrite starts too.
     conflict_start: bool,
     io_error: Option<String>,
 }
@@ -219,7 +215,7 @@ fn empty_draft() -> Draft {
 }
 
 impl Editor {
-    /// The sheet while its file loads.
+    /// The form while its file loads.
     pub fn loading(path: PathBuf) -> Self {
         Self {
             phase: Phase::Loading,
@@ -228,6 +224,7 @@ impl Editor {
             draft: empty_draft(),
             saved: empty_draft(),
             baseline: empty_draft(),
+            restarted: Vec::new(),
             exists: false,
             kept: Vec::new(),
             check: Check::Ok(Vec::new()),
@@ -235,12 +232,14 @@ impl Editor {
             focus: EditorField::Name,
             caret: 0,
             selected: 0,
+            header: true,
+            toml: String::new(),
+            toml_error_line: None,
             sources: Vec::new(),
             from_open: false,
             command_raw: None,
             distros: Vec::new(),
             memo: String::new(),
-            confirm_discard: false,
             conflict: false,
             conflict_start: false,
             io_error: None,
@@ -255,10 +254,12 @@ impl Editor {
         self.doc = Some(doc);
         self.saved = draft.clone();
         self.baseline = draft.clone();
+        self.restarted.clear();
         self.draft = draft;
         self.exists = exists;
         self.phase = Phase::Ready;
         self.selected = 0;
+        self.header = true;
         self.sources = vec![None; self.draft.sessions.len()];
         self.from_open = false;
         self.command_raw = None;
@@ -285,6 +286,7 @@ impl Editor {
         self.sources.push(Some(source));
         self.from_open = true;
         self.selected = self.draft.sessions.len() - 1;
+        self.header = false;
         self.command_raw = None;
         self.changed();
         self.set_focus(EditorField::SessionList);
@@ -296,7 +298,7 @@ impl Editor {
         self.changed();
     }
 
-    /// The workspace's name when the sheet opened: the project the running sessions belong to.
+    /// The workspace's name when the form opened: the project the running sessions belong to.
     pub fn opened_name(&self) -> &str {
         &self.baseline.name
     }
@@ -305,29 +307,79 @@ impl Editor {
         self.draft != self.saved
     }
 
+    pub fn is_saving(&self) -> bool {
+        self.phase == Phase::Saving
+    }
+
+    /// The file the form edits.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file exists on disk: a new workspace has none until it is first saved.
+    pub fn exists(&self) -> bool {
+        self.exists
+    }
+
+    /// The workspace's default shell as saved, `None` when it sets none.
+    pub fn default_shell(&self) -> Option<&str> {
+        self.saved.default_shell.as_deref()
+    }
+
+    /// The form is ready for input: not loading and not saving.
+    pub fn is_ready(&self) -> bool {
+        self.phase == Phase::Ready
+    }
+
+    /// The session list has the keyboard focus.
+    pub fn tree_focused(&self) -> bool {
+        self.focus == EditorField::SessionList
+    }
+
+    /// The selected session's index, `None` while the workspace row is selected.
+    pub fn selected_index(&self) -> Option<usize> {
+        (!self.header && self.selected < self.draft.sessions.len()).then_some(self.selected)
+    }
+
+    /// The file changed on disk while the draft has unsaved edits: the footer offers Reload and
+    /// Overwrite.
+    pub fn disk_conflict(&mut self) {
+        if self.phase == Phase::Ready && !self.conflict {
+            self.conflict = true;
+            self.conflict_start = false;
+        }
+    }
+
+    /// Reads the file again without asking: for a file that changed while the draft is clean.
+    pub fn reload_now(&mut self) -> Effect {
+        self.reload()
+    }
+
+    /// The sessions that were restarted from the form now run the saved declaration.
+    pub fn mark_started(&mut self, names: &[String]) {
+        for n in names {
+            self.restarted.retain(|(r, _)| r != n);
+            self.restarted.push((n.clone(), self.saved.clone()));
+        }
+    }
+
+    /// The selected session's name, `None` while the workspace row is selected.
+    pub fn selected_session(&self) -> Option<&str> {
+        self.session()
+            .filter(|_| !self.header)
+            .map(|s| s.name.as_str())
+    }
+
+    /// The file as the draft would write it, and the line an error is about.
+    pub fn toml(&self) -> (&str, Option<usize>) {
+        (&self.toml, self.toml_error_line)
+    }
+
     // ----- input ------------------------------------------------------------------------------
 
     pub fn key(&mut self, key: &Key, mods: Mods) -> Effect {
-        match self.phase {
-            Phase::Loading => {
-                return if *key == Key::Escape {
-                    Effect::Close
-                } else {
-                    Effect::None
-                };
-            }
-            Phase::Saving => return Effect::None,
-            Phase::Ready => {}
-        }
-        if self.confirm_discard {
-            return match key {
-                Key::Enter => Effect::Close,
-                Key::Escape => {
-                    self.confirm_discard = false;
-                    Effect::None
-                }
-                _ => Effect::None,
-            };
+        if self.phase != Phase::Ready {
+            return Effect::None;
         }
         if mods.ctrl && !mods.alt {
             match key {
@@ -339,7 +391,6 @@ impl Editor {
             }
         }
         match key {
-            Key::Escape => return self.request_close(),
             Key::Tab if !mods.ctrl && !mods.alt => self.move_focus(if mods.shift { -1 } else { 1 }),
             _ => return self.field_key(key, mods),
         }
@@ -348,7 +399,7 @@ impl Editor {
 
     /// Committed text (IME, paste) for the focused text field; only its first line is used.
     pub fn insert_text(&mut self, text: &str) {
-        if self.phase != Phase::Ready || self.confirm_discard || !is_text(self.focus) {
+        if self.phase != Phase::Ready || !is_text(self.focus) {
             return;
         }
         let line = text.lines().next().unwrap_or("");
@@ -359,16 +410,6 @@ impl Editor {
     pub fn click(&mut self, hit: &EditorHit) -> Effect {
         if self.phase != Phase::Ready {
             return Effect::None;
-        }
-        if self.confirm_discard {
-            return match hit {
-                EditorHit::Discard => Effect::Close,
-                EditorHit::KeepEditing => {
-                    self.confirm_discard = false;
-                    Effect::None
-                }
-                _ => Effect::None,
-            };
         }
         match *hit {
             EditorHit::Field(f) => {
@@ -393,19 +434,15 @@ impl Editor {
                 self.set_focus(EditorField::SessionList);
                 Effect::None
             }
+            EditorHit::Header => {
+                self.select_header();
+                self.set_focus(EditorField::SessionList);
+                Effect::None
+            }
             EditorHit::Save => self.save(false, false),
             EditorHit::SaveAndStart => self.save(false, true),
-            EditorHit::Close => self.request_close(),
-            EditorHit::Discard | EditorHit::KeepEditing => Effect::None,
-        }
-    }
-
-    fn request_close(&mut self) -> Effect {
-        if self.is_dirty() {
-            self.confirm_discard = true;
-            Effect::None
-        } else {
-            Effect::Close
+            EditorHit::RestartSelected => Effect::Restart(RestartScope::Selected),
+            EditorHit::RestartChanged => Effect::Restart(RestartScope::Changed),
         }
     }
 
@@ -432,13 +469,29 @@ impl Editor {
                 _ => {}
             }
         } else if f == EditorField::SessionList {
-            let last = self.draft.sessions.len().saturating_sub(1);
-            match key {
-                Key::Up => self.select(self.selected.saturating_sub(1)),
-                Key::Down => self.select((self.selected + 1).min(last)),
-                Key::Home => self.select(0),
-                Key::End => self.select(last),
-                _ => {}
+            if mods.alt && !mods.ctrl && !mods.shift && matches!(key, Key::Left | Key::Right) {
+                if matches!(key, Key::Right) {
+                    self.nest_selected();
+                } else {
+                    self.outdent_selected();
+                }
+                return Effect::None;
+            }
+            // The tree rows in order: the workspace, then its sessions.
+            let rows = self.draft.sessions.len() + 1;
+            let at = if self.header { 0 } else { self.selected + 1 };
+            let to = match key {
+                Key::Up => at.saturating_sub(1),
+                Key::Down => (at + 1).min(rows - 1),
+                Key::Home => 0,
+                Key::End => rows - 1,
+                _ => at,
+            };
+            if to != at {
+                match to {
+                    0 => self.select_header(),
+                    n => self.select(n - 1),
+                }
             }
         } else if is_button(f) {
             let pressed = match key {
@@ -459,12 +512,13 @@ impl Editor {
     fn order(&self) -> Vec<EditorField> {
         use EditorField::*;
         let shells = self.shell_items();
-        let mut v = vec![Name, Colour, Root, DefaultShell];
-        if is_other(self.draft.default_shell.as_deref(), &shells) {
-            v.push(DefaultShellOther);
-        }
-        v.extend([SessionList, AddSession]);
-        if let Some(s) = self.session() {
+        let mut v = vec![SessionList, AddSession];
+        if self.header {
+            v.extend([Name, Colour, Root, DefaultShell]);
+            if is_other(self.draft.default_shell.as_deref(), &shells) {
+                v.push(DefaultShellOther);
+            }
+        } else if let Some(s) = self.session() {
             v.extend([
                 RemoveSession,
                 MoveUp,
@@ -542,8 +596,20 @@ impl Editor {
     }
 
     fn select(&mut self, i: usize) {
-        if i < self.draft.sessions.len() && i != self.selected {
+        if i >= self.draft.sessions.len() {
+            return;
+        }
+        if i != self.selected || self.header {
             self.selected = i;
+            self.header = false;
+            self.command_raw = None;
+            self.fix_focus();
+        }
+    }
+
+    fn select_header(&mut self) {
+        if !self.header {
+            self.header = true;
             self.command_raw = None;
             self.fix_focus();
         }
@@ -694,24 +760,14 @@ impl Editor {
         self.selected = self
             .selected
             .min(self.draft.sessions.len().saturating_sub(1));
+        self.header |= self.draft.sessions.is_empty();
         self.io_error = None;
         self.fix_focus();
         self.recheck();
     }
 
     fn shell_items(&self) -> Items {
-        let mut items: Items = vec![(WSL.0.to_owned(), WSL.1.to_owned())];
-        items.extend(
-            self.distros
-                .iter()
-                .map(|d| (format!("wsl:{d}"), format!("wsl:{d}"))),
-        );
-        items.extend(
-            NATIVE
-                .iter()
-                .map(|(v, l)| ((*v).to_owned(), (*l).to_owned())),
-        );
-        items
+        shell_choices(&self.distros)
     }
 
     fn cycle(&mut self, f: EditorField, dir: i32) {
@@ -834,6 +890,7 @@ impl Editor {
         self.draft.sessions.push(DraftSession::new(&name));
         self.sources.resize(self.draft.sessions.len(), None);
         self.selected = self.draft.sessions.len() - 1;
+        self.header = false;
         self.command_raw = None;
         self.changed();
         self.set_focus(EditorField::SessionName);
@@ -868,6 +925,101 @@ impl Editor {
         self.selected = to as usize;
         self.command_raw = None;
         self.changed();
+    }
+
+    /// Whether session `from` may be dropped on session `onto`: never on itself or on one of its
+    /// descendants, which would make a cycle.
+    pub fn can_drop(&self, from: usize, onto: usize) -> bool {
+        let n = self.draft.sessions.len();
+        from < n && onto < n && from != onto && !self.descendants(from).contains(&onto)
+    }
+
+    /// Moves session `from` and everything below it. [`Place::Into`] makes it a child of `onto`,
+    /// after the rest of `onto`'s subtree; the others put it next to `onto` with `onto`'s parent.
+    /// The sessions keep their relative order and the open-session sources follow them. The moved
+    /// session becomes the selected one. False, and nothing changes, when the drop is refused.
+    pub fn move_to(&mut self, from: usize, onto: usize, place: Place) -> bool {
+        if !self.can_drop(from, onto) {
+            return false;
+        }
+        self.sources.resize(self.draft.sessions.len(), None);
+        let name = self.draft.sessions[from].name.clone();
+        let onto_name = self.draft.sessions[onto].name.clone();
+        let parent = match place {
+            Place::Into => Some(onto_name.clone()),
+            Place::Before | Place::After => self.draft.sessions[onto].parent.clone(),
+        };
+        let mut block = self.descendants(from);
+        block.push(from);
+        block.sort_unstable();
+        let mut moved = Vec::new();
+        for &i in block.iter().rev() {
+            moved.push((self.draft.sessions.remove(i), self.sources.remove(i)));
+        }
+        moved.reverse();
+        let at_onto = self
+            .draft
+            .sessions
+            .iter()
+            .position(|s| s.name == onto_name)
+            .unwrap_or(0);
+        let at = match place {
+            Place::Before => at_onto,
+            Place::Into | Place::After => {
+                self.descendants(at_onto)
+                    .into_iter()
+                    .fold(at_onto, usize::max)
+                    + 1
+            }
+        };
+        for (k, (s, src)) in moved.into_iter().enumerate() {
+            self.draft.sessions.insert(at + k, s);
+            self.sources.insert(at + k, src);
+        }
+        if let Some(s) = self.draft.sessions.iter_mut().find(|s| s.name == name) {
+            s.parent = parent;
+        }
+        self.selected = self
+            .draft
+            .sessions
+            .iter()
+            .position(|s| s.name == name)
+            .unwrap_or(0);
+        self.header = false;
+        self.command_raw = None;
+        self.changed();
+        true
+    }
+
+    /// Alt+→: the selected session becomes a child of the session above it at its level (its
+    /// previous sibling). False when it has none.
+    pub fn nest_selected(&mut self) -> bool {
+        let Some(at) = self.selected_index() else {
+            return false;
+        };
+        let parent = &self.draft.sessions[at].parent;
+        let Some(sibling) = self.draft.sessions[..at]
+            .iter()
+            .rposition(|s| s.parent == *parent)
+        else {
+            return false;
+        };
+        self.move_to(at, sibling, Place::Into)
+    }
+
+    /// Alt+←: the selected session moves up one level, to sit under its former parent with that
+    /// parent's own parent. False for a root.
+    pub fn outdent_selected(&mut self) -> bool {
+        let Some(at) = self.selected_index() else {
+            return false;
+        };
+        let Some(parent) = self.draft.sessions[at].parent.clone() else {
+            return false;
+        };
+        let Some(above) = self.draft.sessions.iter().position(|s| s.name == parent) else {
+            return false;
+        };
+        self.move_to(at, above, Place::After)
     }
 
     fn add_variable(&mut self) {
@@ -911,6 +1063,13 @@ impl Editor {
         };
         self.check = check;
         self.marks = marks;
+        match doc.render(&self.draft) {
+            Ok(text) => {
+                self.toml = text;
+                self.toml_error_line = None;
+            }
+            Err(e) => self.toml_error_line = error_line(&error_text(&e)),
+        }
     }
 
     // ----- saving -----------------------------------------------------------------------------
@@ -992,6 +1151,7 @@ impl Editor {
     pub fn finish_reload(&mut self, doc: Document, result: Result<Draft, WorkspaceError>) {
         self.phase = Phase::Ready;
         self.doc = Some(doc);
+        let asked = self.conflict;
         match result {
             Ok(draft) => {
                 self.saved = draft.clone();
@@ -1008,7 +1168,9 @@ impl Editor {
                     .map(Document::kept_keys)
                     .unwrap_or_default();
                 self.changed();
-                self.set_focus(EditorField::Name);
+                if asked {
+                    self.set_focus(EditorField::Name);
+                }
             }
             Err(e) => self.io_error = Some(error_text(&e)),
         }
@@ -1016,15 +1178,32 @@ impl Editor {
 
     // ----- drawing ----------------------------------------------------------------------------
 
-    /// Number of running sessions of the project whose settings differ from what they were
-    /// started with, judging by the draft when the sheet opened. `running` are the names of the
-    /// project's declared sessions that are booting or running.
+    /// Number of running sessions of the project whose saved declaration differs from what they
+    /// were started with. `running` are the names of the project's declared sessions that are
+    /// booting or running.
     pub fn stale_running(&self, running: &[String]) -> usize {
-        running.iter().filter(|n| self.is_stale(n)).count()
+        self.stale_names(running).len()
     }
 
+    /// The names among `running` that are stale.
+    pub fn stale_names(&self, running: &[String]) -> Vec<String> {
+        running
+            .iter()
+            .filter(|n| self.is_stale(n))
+            .cloned()
+            .collect()
+    }
+
+    /// The host does not say what a session was started with. The saved declaration is compared
+    /// with the draft as the form first loaded the file, or as it was when the session was last
+    /// restarted from here.
     fn is_stale(&self, name: &str) -> bool {
-        let (old, new) = (&self.baseline, &self.draft);
+        let old = self
+            .restarted
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or(&self.baseline, |(_, d)| d);
+        let new = &self.saved;
         if old.name != new.name || old.root != new.root || old.color != new.color {
             return true;
         }
@@ -1054,7 +1233,11 @@ impl Editor {
             Check::Ok(w) => w,
         };
         if self.conflict {
-            return line("menel.toml changed on disk.".into(), StatusKind::Warning);
+            let file = self.path.file_name().map_or_else(
+                || "menel.toml".to_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            return line(format!("{file} changed on disk."), StatusKind::Warning);
         }
         if let Some(e) = &self.io_error {
             return line(e.clone(), StatusKind::Error);
@@ -1072,9 +1255,8 @@ impl Editor {
         }
     }
 
-    /// The list label of session `i`: its name, behind `↳ ` and two spaces per level above the
-    /// first, as the sidebar marks children.
-    fn list_label(&self, i: usize) -> String {
+    /// Levels between session `i` and the root of its tree.
+    fn depth(&self, i: usize) -> u8 {
         let mut depth = 0;
         let mut at = &self.draft.sessions[i];
         while let Some(parent) = at
@@ -1083,15 +1265,12 @@ impl Editor {
             .and_then(|p| self.draft.sessions.iter().find(|s| s.name == p))
         {
             depth += 1;
-            if depth > self.draft.sessions.len() {
+            if depth as usize > self.draft.sessions.len() {
                 break;
             }
             at = parent;
         }
-        match depth {
-            0 => self.draft.sessions[i].name.clone(),
-            n => format!("{}↳ {}", "  ".repeat(n - 1), self.draft.sessions[i].name),
-        }
+        depth
     }
 
     fn kept_note(&self) -> String {
@@ -1116,19 +1295,7 @@ impl Editor {
         has_default: bool,
         error: bool,
     ) -> ChoiceView {
-        let (label, other) = match value {
-            None if has_default => ("Default".to_owned(), None),
-            None => (String::new(), None),
-            Some(v) => match items.iter().find(|(x, _)| x == v) {
-                Some((_, label)) => (label.clone(), None),
-                None => ("Other…".to_owned(), Some(v.to_owned())),
-            },
-        };
-        ChoiceView {
-            label,
-            other,
-            error,
-        }
+        choice_of(value, items, has_default, error)
     }
 
     /// What the view draws. `running` are the names of the project's declared sessions that are
@@ -1136,12 +1303,15 @@ impl Editor {
     pub fn view(&self, running: &[String]) -> EditorView {
         let shells = self.shell_items();
         let stale = self.stale_running(running);
+        let restart_selected = self
+            .selected_session()
+            .is_some_and(|n| running.iter().any(|r| r == n) && self.is_stale(n));
         let note = match stale {
             0 => String::new(),
             1 => "1 running session keeps its old settings until restarted.".to_owned(),
             n => format!("{n} running sessions keep their old settings until restarted."),
         };
-        let detail = self.session().map(|s| {
+        let detail = self.session().filter(|_| !self.header).map(|s| {
             let marks = self
                 .marks
                 .sessions
@@ -1216,18 +1386,22 @@ impl Editor {
                 .enumerate()
                 .map(|(i, s)| SessionItem {
                     name: s.name.clone(),
-                    label: self.list_label(i),
+                    depth: self.depth(i),
                     running: running.contains(&s.name),
                     error: self.marks.sessions.get(i).is_some_and(|m| m.any),
                 })
                 .collect(),
-            selected: (!self.draft.sessions.is_empty()).then_some(self.selected),
+            header: self.header,
+            selected: (!self.header && !self.draft.sessions.is_empty()).then_some(self.selected),
             detail,
             status: self.status(),
             note,
+            restart_selected,
+            restart_changed: stale,
             conflict: self.conflict && matches!(self.check, Check::Ok(_)),
-            confirm_discard: self.confirm_discard,
             saving: self.phase == Phase::Saving,
+            toml: self.toml.clone(),
+            toml_error_line: self.toml_error_line,
         }
     }
 }
@@ -1275,6 +1449,45 @@ fn is_button(f: EditorField) -> bool {
 
 // ----- selects ------------------------------------------------------------------------------
 
+/// What a select shows for `value`: the label of its choice, or "Other…" with the typed text.
+pub(crate) fn choice_of(
+    value: Option<&str>,
+    items: &Items,
+    has_default: bool,
+    error: bool,
+) -> ChoiceView {
+    let (label, other) = match value {
+        None if has_default => ("Default".to_owned(), None),
+        None => (String::new(), None),
+        Some(v) => match items.iter().find(|(x, _)| x == v) {
+            Some((_, label)) => (label.clone(), None),
+            None => ("Other…".to_owned(), Some(v.to_owned())),
+        },
+    };
+    ChoiceView {
+        label,
+        other,
+        error,
+    }
+}
+
+/// The shells every shell select offers, without "Default" and "Other…": WSL, the WSL
+/// `distros`, then the native ones.
+pub(crate) fn shell_choices(distros: &[String]) -> Items {
+    let mut items: Items = vec![(WSL.0.to_owned(), WSL.1.to_owned())];
+    items.extend(
+        distros
+            .iter()
+            .map(|d| (format!("wsl:{d}"), format!("wsl:{d}"))),
+    );
+    items.extend(
+        NATIVE
+            .iter()
+            .map(|(v, l)| ((*v).to_owned(), (*l).to_owned())),
+    );
+    items
+}
+
 fn agent_items() -> Items {
     AGENTS
         .iter()
@@ -1283,13 +1496,13 @@ fn agent_items() -> Items {
 }
 
 /// A value that is none of the choices (and is not the absent "Default").
-fn is_other(value: Option<&str>, items: &Items) -> bool {
+pub(crate) fn is_other(value: Option<&str>, items: &Items) -> bool {
     value.is_some_and(|v| !items.iter().any(|(x, _)| x == v))
 }
 
 /// Position of `value` among the slots: "Default" first when there is one, then the items, then
 /// "Other…".
-fn slot_of(value: Option<&str>, items: &Items, has_default: bool) -> usize {
+pub(crate) fn slot_of(value: Option<&str>, items: &Items, has_default: bool) -> usize {
     let lead = usize::from(has_default);
     match value {
         None => 0,
@@ -1300,7 +1513,12 @@ fn slot_of(value: Option<&str>, items: &Items, has_default: bool) -> usize {
     }
 }
 
-fn value_at(slot: usize, items: &Items, has_default: bool, other: &str) -> Option<String> {
+pub(crate) fn value_at(
+    slot: usize,
+    items: &Items,
+    has_default: bool,
+    other: &str,
+) -> Option<String> {
     let lead = usize::from(has_default);
     if has_default && slot == 0 {
         return None;
@@ -1313,14 +1531,14 @@ fn value_at(slot: usize, items: &Items, has_default: bool, other: &str) -> Optio
 }
 
 /// `at` moved `dir` places around `n` slots.
-fn step(at: usize, n: usize, dir: i32) -> usize {
+pub(crate) fn step(at: usize, n: usize, dir: i32) -> usize {
     (at as i64 + i64::from(dir)).rem_euclid(n as i64) as usize
 }
 
 // ----- text editing -------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TextOp<'a> {
+pub(crate) enum TextOp<'a> {
     Insert(&'a str),
     Backspace,
     Delete,
@@ -1337,7 +1555,7 @@ fn byte_at(text: &str, chars: usize) -> usize {
 }
 
 /// Applies `op` to `text` with the caret after `caret` characters.
-fn apply_text(op: TextOp<'_>, text: &mut String, caret: &mut usize) {
+pub(crate) fn apply_text(op: TextOp<'_>, text: &mut String, caret: &mut usize) {
     let len = text.chars().count();
     *caret = (*caret).min(len);
     match op {
@@ -1456,6 +1674,14 @@ fn error_text(e: &WorkspaceError) -> String {
         | WorkspaceError::Io { msg, .. } => msg.trim_end().to_owned(),
         WorkspaceError::NotFound(p) => format!("{}: no menel.toml found", p.display()),
     }
+}
+
+/// The line number an error message names (`line 7`), counted from 1 as the message does and
+/// returned from 0.
+pub fn error_line(msg: &str) -> Option<usize> {
+    let at = msg.find("line ")? + "line ".len();
+    let digits: String = msg[at..].chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<usize>().ok()?.checked_sub(1)
 }
 
 fn first_backticked(msg: &str) -> Option<&str> {

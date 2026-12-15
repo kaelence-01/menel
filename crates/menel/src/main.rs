@@ -13,18 +13,24 @@
 
 mod app;
 mod config;
+mod config_edit;
 mod editor;
 mod editor_io;
+mod follow;
 mod gallery;
+mod general;
 mod input;
 mod keys;
 mod layout;
 mod layout_store;
 mod links;
+mod open_pane;
 mod palette;
+mod restart;
 mod search;
 mod selection;
 mod selftest;
+mod settings;
 mod state;
 mod switcher;
 mod update;
@@ -54,20 +60,13 @@ Options:
 /// What the command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
-    /// Open the window and connect to the host.
     Run {
-        /// Host name.
         host: String,
-        /// Workspace (directory or `menel.toml`) to start, if any.
         workspace: Option<PathBuf>,
     },
-    /// Off-screen self-test.
     Selftest,
-    /// Off-screen render of the UI scenes into a directory.
     Gallery(PathBuf),
-    /// Print the help.
     Help,
-    /// Print the version.
     Version,
 }
 

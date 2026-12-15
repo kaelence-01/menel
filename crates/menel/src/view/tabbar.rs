@@ -1,12 +1,12 @@
-//! The project tab bar above the panes (ADR-0013 §5): project pill, tabs, `+`, and the layout
-//! preset switcher.
+//! The project tab bar above the panes (ADR-0013 §5): project pill, tabs, the Settings tab while it
+//! is open (ADR-0017), `+`, and the layout preset switcher.
 
 use menel_render::Rect;
 
 use super::canvas::{Canvas, rect};
-use super::theme::{CYAN, NEBULA, SILVER, project_color, size, space, text};
+use super::theme::{CYAN, NEBULA, SILVER, STAR, project_color, size, space, text};
 use super::ui;
-use super::vm::{Hit, TabBarView, ViewModel};
+use super::vm::{Hit, SettingsView, TabBarView, ViewModel};
 use crate::layout::Preset;
 
 pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
@@ -26,17 +26,59 @@ pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
     let x = pill(c, bar, area.x + xs, cy, (presets_left - area.x) / 3.0) + m;
     let limit = presets_left - xl;
     let plus_w = c.px(size::SYMBOL);
-    let end = tabs(
+    let settings_w = vm
+        .settings
+        .as_ref()
+        .map_or(0.0, |s| settings_tab_width(c, s.focused) + xs);
+    let mut end = tabs(
         c,
         bar,
         x,
         cy,
-        (limit - x - plus_w - xs).max(0.0),
+        (limit - x - plus_w - xs - settings_w).max(0.0),
         vm.tab_insert,
     );
+    if let Some(s) = &vm.settings {
+        end = settings_tab(c, s, end + xs, cy);
+    }
 
     let plus = ui::icon_button(c, end + xs + plus_w, cy, "+");
     c.hit(plus, Hit::NewTabIn(bar.project.clone()));
+}
+
+const SETTINGS_LABEL: &str = "⚙ Settings";
+
+fn settings_tab_width(c: &mut Canvas<'_>, focused: bool) -> f32 {
+    let pad = c.px(space::M);
+    let label = c.width(SETTINGS_LABEL, text::LABEL);
+    let close = if focused {
+        c.px(space::XS) + c.px(size::BADGE)
+    } else {
+        0.0
+    };
+    2.0 * pad + label + close
+}
+
+/// The Settings tab: it has no status mark, only its label, and `×` while focused. Returns its
+/// right edge, `×` included.
+fn settings_tab(c: &mut Canvas<'_>, s: &SettingsView, x: f32, cy: f32) -> f32 {
+    let (pad, gap) = (c.px(space::M), c.px(space::XS));
+    let h = c.px(size::TAB_BAR_H);
+    let label_w = c.width(SETTINGS_LABEL, text::LABEL);
+    let r = rect(x, cy - h / 2.0, 2.0 * pad + label_w, h);
+    let ink = if s.focused { STAR } else { SILVER };
+    c.text(r.x + pad, cy, SETTINGS_LABEL, text::LABEL.color(ink), None);
+    c.hit(r, Hit::SettingsTab);
+    if !s.focused {
+        return r.x + r.w;
+    }
+    let ring = c.px(size::FOCUS_RING);
+    c.fill(rect(r.x, r.y + r.h - ring, r.w, ring), CYAN, 0.0);
+    let side = c.px(size::BADGE);
+    let b = rect(r.x + r.w + gap, cy - side / 2.0, side, side);
+    c.text_centred(b.x, b.w, cy, "×", text::LABEL.color(SILVER));
+    c.hit(b, Hit::CloseSettings);
+    b.x + b.w
 }
 
 /// The switcher with the Custom mark before it; returns the left edge of both.

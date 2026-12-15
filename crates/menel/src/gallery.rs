@@ -13,11 +13,14 @@ use menel_render::{GridSnapshot, OffscreenRenderer, RenderError, icons};
 
 use crate::layout::{self, Node, Preset};
 use crate::palette::Palette;
+use crate::settings::session_block_lines;
 use crate::view::vm::{
-    AttentionRow, CPU_HISTORY, ChoiceView, Dot, EditorField, EditorView, GitChip, HostStatus,
-    PaletteItem, PaletteView, PaneView, ProjectForm, ProjectView, ResourceRow, SessionForm,
-    SessionItem, SessionRow, StatusKind, StatusLine, TabBarView, TabView, UpdateState, UpdateView,
-    ViewConfig, ViewModel, monogram, session_label,
+    AttentionRow, CPU_HISTORY, ChoiceView, Dot, EditorField, EditorView, GeneralField,
+    GeneralState, GeneralView, GitChip, HostStatus, PaletteItem, PaletteView, PaneView,
+    ProjectForm, ProjectView, ReleaseInfo, ResourceRow, RestartFields, SessionForm, SessionItem,
+    SessionRow, SettingsSection, SettingsView, StatusKind, StatusLine, TabBarView, TabView,
+    TomlPanel, TreeDrag, TreeZone, UpdateState, UpdateView, UpdatesFocus, UpdatesView, ViewConfig,
+    ViewModel, WorkspaceRow, WorkspacesView, monogram, session_label,
 };
 use crate::view::{self, pane_rects};
 
@@ -42,9 +45,23 @@ enum SceneKind {
     SwitcherError,
     Empty,
     Catalogue,
-    Update,
+    Update(UpdateScene),
     Workspace,
     WorkspaceError,
+    Settings,
+    SettingsNarrow,
+    SettingsDrag,
+    SettingsGeneral,
+    SettingsUpdates,
+}
+
+/// The state of the update chip a scene shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateScene {
+    Available,
+    Restarts,
+    Downloading,
+    Failed,
 }
 
 /// Renders every scene into `dir` and returns the exit code.
@@ -70,9 +87,41 @@ fn render_all(dir: &Path) -> Result<(), String> {
         ("window-empty.png", 1.0, SceneKind::Empty),
         ("catalogue.png", 1.0, SceneKind::Catalogue),
         ("window-grid@1.5.png", 1.5, SceneKind::Grid),
-        ("window-update.png", 1.0, SceneKind::Update),
+        (
+            "window-update-available.png",
+            1.0,
+            SceneKind::Update(UpdateScene::Available),
+        ),
+        (
+            "window-update-restarts.png",
+            1.0,
+            SceneKind::Update(UpdateScene::Restarts),
+        ),
+        (
+            "window-update-downloading.png",
+            1.0,
+            SceneKind::Update(UpdateScene::Downloading),
+        ),
+        (
+            "window-update-failed.png",
+            1.0,
+            SceneKind::Update(UpdateScene::Failed),
+        ),
+        (
+            "window-settings-updates.png",
+            1.0,
+            SceneKind::SettingsUpdates,
+        ),
         ("window-workspace.png", 1.0, SceneKind::Workspace),
         ("window-workspace-error.png", 1.0, SceneKind::WorkspaceError),
+        ("window-settings.png", 1.0, SceneKind::Settings),
+        ("window-settings-narrow.png", 1.5, SceneKind::SettingsNarrow),
+        ("window-settings-drag.png", 1.0, SceneKind::SettingsDrag),
+        (
+            "window-settings-general.png",
+            1.0,
+            SceneKind::SettingsGeneral,
+        ),
     ] {
         let height = if kind == SceneKind::Catalogue {
             CATALOGUE_HEIGHT
@@ -97,9 +146,29 @@ fn render_all(dir: &Path) -> Result<(), String> {
             SceneKind::Switcher => Some(switcher_scene(&cfg, w, h, &theme, false)),
             SceneKind::SwitcherError => Some(switcher_scene(&cfg, w, h, &theme, true)),
             SceneKind::Empty => Some(empty_scene()),
-            SceneKind::Update => Some(update_scene(&cfg, w, h, &theme)),
+            SceneKind::Update(which) => Some(update_scene(&cfg, w, h, &theme, which)),
+            SceneKind::SettingsUpdates => Some(settings_updates_scene(&cfg, w, h, &theme)),
             SceneKind::Workspace => Some(workspace_scene(&cfg, w, h, &theme, false)),
             SceneKind::WorkspaceError => Some(workspace_scene(&cfg, w, h, &theme, true)),
+            SceneKind::Settings => Some(settings_workspaces_scene(&cfg, w, h, &theme, true, None)),
+            SceneKind::SettingsNarrow => {
+                Some(settings_workspaces_scene(&cfg, w, h, &theme, false, None))
+            }
+            SceneKind::SettingsDrag => {
+                let drag = TreeDrag {
+                    session: 2,
+                    target: Some((0, TreeZone::Into)),
+                };
+                Some(settings_workspaces_scene(
+                    &cfg,
+                    w,
+                    h,
+                    &theme,
+                    true,
+                    Some(drag),
+                ))
+            }
+            SceneKind::SettingsGeneral => Some(settings_general_scene(&cfg, w, h, &theme)),
             SceneKind::Catalogue => None,
         };
         let mut measure = |t: &str, s, role, wt, tr| r.measure(t, s, role, wt, tr);
@@ -283,7 +352,7 @@ fn base_vm() -> ViewModel {
         drop_preview: None,
         tab_insert: None,
         picker: None,
-        editor: None,
+        settings: None,
     }
 }
 
@@ -563,18 +632,92 @@ fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewM
     }
 }
 
-fn update_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
-    ViewModel {
-        update: UpdateView {
-            current: "0.1.0".into(),
-            state: UpdateState::Available {
-                version: "0.2.0".into(),
-                restarts_host: false,
-            },
-            dialog: true,
+/// Names of the sessions the update popover lists.
+const SESSION_NAMES: [&str; 6] = ["main", "sub-api", "deploy", "web-shop", "worker", "docs"];
+
+fn update_view_of(which: UpdateScene) -> UpdateView {
+    let (version, restarts_host) = match which {
+        UpdateScene::Restarts => ("0.3.0", true),
+        _ => ("0.2.3", false),
+    };
+    let state = match which {
+        UpdateScene::Available | UpdateScene::Restarts => UpdateState::Available {
+            version: version.into(),
+            restarts_host,
         },
+        UpdateScene::Downloading => UpdateState::Downloading {
+            version: version.into(),
+            fraction: 0.61,
+        },
+        UpdateScene::Failed => UpdateState::Failed {
+            version: version.into(),
+            message: "The download was interrupted: cannot reach GitHub".into(),
+        },
+    };
+    let sessions = match which {
+        UpdateScene::Restarts => SESSION_NAMES.iter().map(|s| (*s).to_owned()).collect(),
+        _ => SESSION_NAMES[..3].iter().map(|s| (*s).to_owned()).collect(),
+    };
+    UpdateView {
+        current: "0.2.2".into(),
+        state,
+        popover: !matches!(which, UpdateScene::Downloading),
+        release: Some(ReleaseInfo {
+            summary: vec![
+                "Settings is now a tab, with Workspaces, Updates and General.".into(),
+                "Updates show as a chip in the command line.".into(),
+                "Fewer redraws while agents stream output.".into(),
+            ],
+            size: 18 * 1024 * 1024,
+        }),
+        on_close: false,
+        sessions,
+        installed: None,
+    }
+}
+
+fn update_scene(
+    cfg: &ViewConfig,
+    width: f32,
+    height: f32,
+    theme: &Theme,
+    which: UpdateScene,
+) -> ViewModel {
+    ViewModel {
+        update: update_view_of(which),
         ..grid_scene(cfg, width, height, theme)
     }
+}
+
+/// Settings › Updates with a release that keeps the sessions running.
+fn settings_updates_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
+    let mut update = update_view_of(UpdateScene::Available);
+    update.popover = false;
+    let mut settings = settings_of(
+        SettingsSection::Updates,
+        WorkspacesView {
+            rows: Vec::new(),
+            open: None,
+            editor: None,
+            toml: TomlPanel {
+                file: String::new(),
+                text: String::new(),
+                scroll: 0,
+                mark: None,
+                error_line: None,
+            },
+        },
+    );
+    settings.updates = UpdatesView {
+        update: update.clone(),
+        checked_minutes: Some(3),
+        check_enabled: true,
+        focus: Some(UpdatesFocus::UpdateNow),
+        error: None,
+    };
+    let mut vm = settings_scene(cfg, width, height, theme, false, settings);
+    vm.update = update;
+    vm
 }
 
 fn choice(label: &str) -> ChoiceView {
@@ -585,8 +728,111 @@ fn choice(label: &str) -> ChoiceView {
     }
 }
 
-/// The workspace editor over the grid. `error`: the selected session took the name of another,
-/// as the editor's check reports it.
+const ACL_TOML: &str = r#"[workspace]
+name = "acl-financiero"
+color = "violet"
+
+[defaults]
+shell = "wsl:Ubuntu"
+
+[[session]]
+name = "agent"
+agent = "claude"
+
+[[session]]
+name = "api"
+parent = "agent"
+cwd = "services/api"
+command = ["cargo", "watch", "-x", "test"]
+env = { RUST_LOG = "info" }
+
+[[session]]
+name = "pwsh"
+shell = "pwsh"
+"#;
+
+const ECHO_TOML: &str = r#"# echo: the agents of the claudia project
+[workspace]
+name = "echo"
+color = "lilac"
+root = "~/work/echo"
+
+[defaults]
+shell = "wsl:Ubuntu"
+
+[[session]]
+name = "tyt"
+agent = "claude"
+
+[[session]]
+name = "api-financiero"
+parent = "tyt"
+cwd = "services/api-financiero"
+command = ["cargo", "watch", "-x", "test"]
+env = { RUST_LOG = "info" }
+
+[[session]]
+name = "worker-claudia"
+parent = "tyt"
+command = ["npm", "run", "worker"]
+"#;
+
+fn item(name: &str, depth: u8, running: bool) -> SessionItem {
+    SessionItem {
+        name: name.into(),
+        depth,
+        running,
+        error: false,
+    }
+}
+
+fn ws_row(name: &str, color: ProjectColor, running: usize) -> WorkspaceRow {
+    WorkspaceRow {
+        name: name.into(),
+        color,
+        running,
+    }
+}
+
+/// The grid with the Settings tab focused over it; the right panel is hidden when `wide`, which
+/// leaves the three columns their full width.
+fn settings_scene(
+    cfg: &ViewConfig,
+    width: f32,
+    height: f32,
+    theme: &Theme,
+    wide: bool,
+    settings: SettingsView,
+) -> ViewModel {
+    let mut vm = ViewModel {
+        settings: Some(settings),
+        ..grid_scene(cfg, width, height, theme)
+    };
+    vm.show_right_panel = !wide;
+    if let Some(bar) = vm.tab_bar.as_mut() {
+        for tab in &mut bar.tabs {
+            tab.focused = false;
+        }
+    }
+    vm
+}
+
+fn settings_of(section: SettingsSection, workspaces: WorkspacesView) -> SettingsView {
+    SettingsView {
+        focused: true,
+        section,
+        update_available: true,
+        discard: false,
+        workspaces,
+        updates: UpdatesView::default(),
+        general: GeneralState::Failed("Loading…".into()),
+        centre_toml: false,
+        drag: None,
+    }
+}
+
+/// The Workspaces section on `acl-financiero`. `error`: the selected session took the name of
+/// another, as the editor's check reports it.
 fn workspace_scene(
     cfg: &ViewConfig,
     width: f32,
@@ -594,14 +840,11 @@ fn workspace_scene(
     theme: &Theme,
     error: bool,
 ) -> ViewModel {
-    let item = |name: &str, running: bool| SessionItem {
-        name: name.into(),
-        label: name.into(),
-        running,
-        error: false,
-    };
-    let mut sessions = vec![item("agent", true), item("api", true), item("pwsh", false)];
-    sessions[1].label = "↳ api".into();
+    let mut sessions = vec![
+        item("agent", 0, true),
+        item("api", 1, true),
+        item("pwsh", 0, false),
+    ];
     let mut detail = SessionForm {
         name: "api".into(),
         name_error: false,
@@ -623,7 +866,6 @@ fn workspace_scene(
         sessions[0].error = true;
         sessions[1].error = true;
         sessions[1].name = "agent".into();
-        sessions[1].label = "↳ agent".into();
         let status = StatusLine {
             text: "duplicate session name `agent`".into(),
             kind: StatusKind::Error,
@@ -634,35 +876,196 @@ fn workspace_scene(
             text: "Not saved".into(),
             kind: StatusKind::Unsaved,
         };
-        let note = "1 running session keeps its old settings until restarted.".into();
+        let note = "Changes apply when the session restarts.".into();
         (EditorField::SessionCommand, 19, status, note)
     };
-    ViewModel {
-        editor: Some(EditorView {
-            loading: None,
+    let editor = EditorView {
+        loading: None,
+        name: "acl-financiero".into(),
+        path: "C:\\work\\acl-financiero\\menel.toml".into(),
+        kept: "Kept, not editable here: worktree, budget".into(),
+        focus,
+        caret,
+        project: ProjectForm {
             name: "acl-financiero".into(),
-            path: "C:\\work\\acl-financiero\\menel.toml".into(),
-            kept: "Kept, not editable here: worktree, budget".into(),
-            focus,
-            caret,
-            project: ProjectForm {
-                name: "acl-financiero".into(),
-                name_error: false,
-                colour: Some(ProjectColor::Violet),
-                root: String::new(),
-                shell: choice("wsl:Ubuntu"),
+            name_error: false,
+            colour: Some(ProjectColor::Violet),
+            root: String::new(),
+            shell: choice("wsl:Ubuntu"),
+        },
+        sessions,
+        header: false,
+        selected: Some(1),
+        detail: Some(detail),
+        status,
+        note,
+        restart_selected: false,
+        restart_changed: 0,
+        conflict: false,
+        saving: false,
+        toml: ACL_TOML.into(),
+        toml_error_line: error.then_some(11),
+    };
+    let toml = TomlPanel {
+        file: "menel.toml".into(),
+        text: ACL_TOML.into(),
+        scroll: 0,
+        mark: session_block_lines(ACL_TOML, "api"),
+        error_line: editor.toml_error_line,
+    };
+    let rows = vec![
+        ws_row("acl-financiero", ProjectColor::Violet, 2),
+        ws_row("menel", ProjectColor::Lime, 1),
+        ws_row("web-shop", ProjectColor::Orchid, 0),
+    ];
+    let workspaces = WorkspacesView {
+        rows,
+        open: Some(0),
+        editor: Some(editor),
+        toml,
+    };
+    settings_scene(
+        cfg,
+        width,
+        height,
+        theme,
+        false,
+        settings_of(SettingsSection::Workspaces, workspaces),
+    )
+}
+
+/// The Workspaces section on `echo`: a root session with two children, one of them selected, and
+/// its block marked in the TOML.
+fn settings_workspaces_scene(
+    cfg: &ViewConfig,
+    width: f32,
+    height: f32,
+    theme: &Theme,
+    wide: bool,
+    drag: Option<TreeDrag>,
+) -> ViewModel {
+    let detail = SessionForm {
+        name: "api-financiero".into(),
+        name_error: false,
+        parent: choice("tyt"),
+        shell: choice("Inherit from tyt"),
+        folder_hint: "Inherit from tyt".into(),
+        folder: "services/api-financiero".into(),
+        runs: "Command".into(),
+        agent: None,
+        command: Some("cargo watch -x test".into()),
+        command_error: false,
+        env: vec![("RUST_LOG".into(), "info".into())],
+        can_move_up: true,
+        can_move_down: true,
+    };
+    let editor = EditorView {
+        loading: None,
+        name: "echo".into(),
+        path: "C:\\Users\\claudia\\.menel\\workspaces\\echo.toml".into(),
+        kept: String::new(),
+        focus: EditorField::SessionFolder,
+        caret: 0,
+        project: ProjectForm {
+            name: "echo".into(),
+            name_error: false,
+            colour: Some(ProjectColor::Lilac),
+            root: "~/work/echo".into(),
+            shell: choice("wsl:Ubuntu"),
+        },
+        sessions: vec![
+            item("tyt", 0, true),
+            item("api-financiero", 1, true),
+            item("worker-claudia", 1, false),
+        ],
+        header: false,
+        selected: Some(1),
+        detail: Some(detail),
+        status: StatusLine {
+            text: "Saved".into(),
+            kind: StatusKind::Saved,
+        },
+        note: "1 running session keeps its old settings until restarted.".into(),
+        restart_selected: true,
+        restart_changed: 1,
+        conflict: false,
+        saving: false,
+        toml: ECHO_TOML.into(),
+        toml_error_line: None,
+    };
+    let workspaces = WorkspacesView {
+        rows: vec![
+            ws_row("echo", ProjectColor::Lilac, 2),
+            ws_row("acl-financiero", ProjectColor::Violet, 0),
+            ws_row("menel", ProjectColor::Lime, 1),
+            ws_row("web-shop", ProjectColor::Orchid, 0),
+        ],
+        open: Some(0),
+        toml: TomlPanel {
+            file: "echo.toml".into(),
+            text: ECHO_TOML.into(),
+            scroll: 0,
+            mark: session_block_lines(ECHO_TOML, "api-financiero"),
+            error_line: None,
+        },
+        editor: Some(editor),
+    };
+    let mut settings = settings_of(SettingsSection::Workspaces, workspaces);
+    settings.drag = drag;
+    settings_scene(cfg, width, height, theme, wide, settings)
+}
+
+/// The General section with a font that waits for a restart and an unsaved change.
+fn settings_general_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
+    let text = "# my settings\n[font]\nfamily = \"Cascadia Mono\"\nsize = 15\n\n[paste]\nwarn_multiline = true\n\n[selection]\ncopy_on_select = false\n";
+    let general = GeneralView {
+        path: "C:\\Users\\claudia\\AppData\\Roaming\\menel\\config.toml".into(),
+        focus: GeneralField::CopyOnSelect,
+        caret: 0,
+        font_family: "Cascadia Mono".into(),
+        font_size: "15".into(),
+        size_error: false,
+        shell: choice("Default"),
+        warn_multiline: true,
+        copy_on_select: false,
+        check_updates: true,
+        editor_command: String::new(),
+        editor_hint: "notepad".into(),
+        restart: RestartFields {
+            font_family: true,
+            font_size: true,
+            shell: false,
+        },
+        status: StatusLine {
+            text: "Not saved".into(),
+            kind: StatusKind::Unsaved,
+        },
+        conflict: false,
+        toml: TomlPanel {
+            file: "config.toml".into(),
+            text: text.into(),
+            scroll: 0,
+            mark: None,
+            error_line: None,
+        },
+    };
+    let mut settings = settings_of(
+        SettingsSection::General,
+        WorkspacesView {
+            rows: Vec::new(),
+            open: None,
+            editor: None,
+            toml: TomlPanel {
+                file: String::new(),
+                text: String::new(),
+                scroll: 0,
+                mark: None,
+                error_line: None,
             },
-            sessions,
-            selected: Some(1),
-            detail: Some(detail),
-            status,
-            note,
-            conflict: false,
-            confirm_discard: false,
-            saving: false,
-        }),
-        ..grid_scene(cfg, width, height, theme)
-    }
+        },
+    );
+    settings.general = GeneralState::Ready(Box::new(general));
+    settings_scene(cfg, width, height, theme, true, settings)
 }
 
 fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
@@ -813,11 +1216,29 @@ mod tests {
     }
 
     #[test]
-    fn update_scene_has_an_open_dialog() {
-        let vm = update_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
-        assert!(vm.update.dialog);
-        assert!(matches!(vm.update.state, UpdateState::Available { .. }));
-        assert_eq!(vm.panes.len(), 4);
+    fn update_scenes_show_their_chip_state() {
+        for (which, open) in [
+            (UpdateScene::Available, true),
+            (UpdateScene::Restarts, true),
+            (UpdateScene::Downloading, false),
+            (UpdateScene::Failed, true),
+        ] {
+            let vm = update_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel(), which);
+            assert_eq!(vm.update.popover, open);
+            assert_ne!(vm.update.state, UpdateState::Idle);
+            assert_eq!(vm.panes.len(), 4);
+        }
+    }
+
+    #[test]
+    fn the_updates_scene_focuses_the_settings_tab_on_its_section() {
+        let vm = settings_updates_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
+        let st = vm.settings.expect("open");
+        assert!(st.focused && st.section == SettingsSection::Updates);
+        assert!(matches!(
+            st.updates.update.state,
+            UpdateState::Available { .. }
+        ));
     }
 
     #[test]
@@ -917,9 +1338,11 @@ mod tests {
     }
 
     #[test]
-    fn workspace_scenes_show_the_editor_and_its_error() {
+    fn workspace_scenes_show_the_settings_tab_and_its_error() {
         let ok = workspace_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel(), false);
-        let e = ok.editor.expect("the sheet is open");
+        let st = ok.settings.expect("the Settings tab is open");
+        assert!(st.focused && st.section == SettingsSection::Workspaces);
+        let e = st.workspaces.editor.expect("a workspace is open");
         assert_eq!(e.name, "acl-financiero");
         assert_eq!(e.project.colour, Some(ProjectColor::Violet));
         assert_eq!(e.project.shell.label, "wsl:Ubuntu");
@@ -927,11 +1350,27 @@ mod tests {
         assert_eq!(names, ["agent", "api", "pwsh"]);
         assert!(e.sessions[0].running && !e.sessions[2].running);
         assert!(e.kept.starts_with("Kept, not editable here"));
-        assert!(!ok.panes.is_empty(), "the terminals stay under the sheet");
+        assert!(
+            !ok.panes.is_empty(),
+            "the terminals keep their panes under it"
+        );
         let bad = workspace_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel(), true);
-        let e = bad.editor.expect("the sheet is open");
+        let e = bad.settings.and_then(|s| s.workspaces.editor).unwrap();
         assert_eq!(e.status.kind, StatusKind::Error);
         assert!(e.detail.is_some_and(|d| d.name_error));
+    }
+
+    #[test]
+    fn the_settings_scene_marks_the_selected_session_in_the_toml() {
+        let vm = settings_workspaces_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel(), true, None);
+        let w = vm.settings.expect("open").workspaces;
+        let (a, b) = w.toml.mark.expect("the block is marked");
+        let lines: Vec<&str> = w.toml.text.lines().collect();
+        assert_eq!(lines[a], "[[session]]");
+        assert_eq!(lines[a + 1], "name = \"api-financiero\"");
+        assert!(b > a);
+        let depths: Vec<u8> = w.editor.unwrap().sessions.iter().map(|s| s.depth).collect();
+        assert_eq!(depths, [0, 1, 1]);
     }
 
     #[test]

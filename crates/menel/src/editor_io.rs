@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use menel_ipc::msg::SessionId;
+use menel_ipc::msg::{ProjectColor, SessionId};
 use menel_workspace::{Document, Draft, DraftSession, Saved, Workspace, WorkspaceError};
 
 use crate::config;
@@ -41,6 +41,8 @@ impl Opened {
 pub struct Known {
     pub name: String,
     pub path: PathBuf,
+    /// `workspace.color`, when the file parses and sets one.
+    pub color: Option<ProjectColor>,
 }
 
 /// The remembered workspaces that still exist, and the ones that were dropped because their
@@ -94,18 +96,16 @@ pub fn load_known(os: &str) -> KnownList {
             list.dropped.push(path);
             continue;
         }
-        known.push(Known {
-            name: name_of(&path),
-            path,
-        });
+        let (name, color) = describe(&path);
+        known.push(Known { name, path, color });
     }
     let home_files = menel_workspace::home(os, &|k| std::env::var(k).ok())
         .map(|h| menel_workspace::list_home(&h))
         .unwrap_or_default()
         .into_iter()
-        .map(|path| Known {
-            name: name_of(&path),
-            path,
+        .map(|path| {
+            let (name, color) = describe(&path);
+            Known { name, path, color }
         })
         .collect();
     list.items = merge_known(home_files, known);
@@ -114,10 +114,14 @@ pub fn load_known(os: &str) -> KnownList {
 
 /// The workspace's own name. A file that does not parse is named after its folder when it is a
 /// `menel.toml`, otherwise after its file stem.
-fn name_of(path: &Path) -> String {
+fn describe(path: &Path) -> (String, Option<ProjectColor>) {
     if let Ok((ws, _)) = Workspace::load(path) {
-        return ws.name;
+        return (ws.name, ws.color);
     }
+    (name_of(path), None)
+}
+
+fn name_of(path: &Path) -> String {
     let named = if path
         .file_name()
         .is_some_and(|n| n == menel_workspace::FILE_NAME)
@@ -259,6 +263,7 @@ mod tests {
         Known {
             name: name.into(),
             path: PathBuf::from(path),
+            color: None,
         }
     }
 
@@ -287,10 +292,12 @@ mod tests {
             vec![Known {
                 name: "a".into(),
                 path: file,
+                color: None,
             }],
             vec![Known {
                 name: "dup".into(),
                 path: alias,
+                color: None,
             }],
         );
         let _ = std::fs::remove_dir_all(&dir);

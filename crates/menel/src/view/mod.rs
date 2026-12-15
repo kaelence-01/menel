@@ -5,11 +5,13 @@
 
 mod canvas;
 mod editor;
+mod general;
 mod geometry;
 mod palette;
 mod panes;
 mod right;
 mod search;
+mod settings;
 mod sidebar;
 mod switcher;
 mod tabbar;
@@ -28,11 +30,11 @@ use menel_render::{FontRole, FontWeight, Frame, Rect};
 
 use canvas::{Canvas, rect};
 use theme::{
-    CYAN, DIM, FAILED, NEBULA, NEBULA_2, OBSIDIAN, VOID, WAITING, format_cpu, format_mem, radius,
-    size, space, text,
+    CYAN, DIM, NEBULA, NEBULA_2, OBSIDIAN, VOID, WAITING, format_cpu, format_mem, radius, size,
+    space, text,
 };
 use ui::ButtonKind;
-use vm::{Dot, Hit, HitRegion, HostStatus, UpdateState, UpdateView, ViewConfig, ViewModel};
+use vm::{Dot, Hit, HitRegion, HostStatus, UpdateView, ViewConfig, ViewModel};
 
 const COMMAND_HINT: &str = "Ctrl+Shift+P";
 
@@ -95,6 +97,19 @@ pub fn layout_gap(cfg: &ViewConfig) -> f32 {
     geometry::px(size::GAP, cfg.scale)
 }
 
+/// The code area of the Settings tab's TOML column and how many lines it shows, in physical
+/// pixels; `None` when the window is too narrow for the column.
+pub fn settings_toml(
+    width: f32,
+    height: f32,
+    show_right_panel: bool,
+    cfg: &ViewConfig,
+) -> Option<(Rect, usize)> {
+    let centre = geometry::regions(width, height, show_right_panel, cfg).centre;
+    let column = settings::columns(centre, cfg.scale).toml?;
+    Some(settings::toml_body(column, cfg.scale))
+}
+
 /// Side panel under the pointer, for wheel routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
@@ -145,8 +160,15 @@ pub fn build(
 
     tabbar::draw(&mut c, vm, reg.tabs);
 
-    let geoms = geometry::pane_geoms(width, height, vm.layout.as_ref(), vm.show_right_panel, cfg);
-    if geoms.is_empty() {
+    let in_settings = vm.settings.as_ref().filter(|s| s.focused);
+    let geoms = if in_settings.is_some() {
+        Vec::new()
+    } else {
+        geometry::pane_geoms(width, height, vm.layout.as_ref(), vm.show_right_panel, cfg)
+    };
+    if let Some(s) = in_settings {
+        settings::draw(&mut c, s, reg.centre);
+    } else if geoms.is_empty() {
         let msg = "No sessions yet — press Ctrl+Shift+T, or Ctrl+Shift+P for commands";
         let ctr = reg.centre;
         c.text_centred(ctr.x, ctr.w, ctr.y + ctr.h / 2.0, msg, text::META);
@@ -155,7 +177,7 @@ pub fn build(
         panes::draw(&mut c, pane, geom, cfg.term_font_px);
     }
 
-    command_line(&mut c, vm, reg.status);
+    let chip = command_line(&mut c, vm, reg.status);
     if let Some(s) = &vm.search
         && let Some((_, geom)) = vm
             .panes
@@ -178,24 +200,14 @@ pub fn build(
         c.set_popup(true);
         ui::drop_preview(&mut c, r);
     }
-    if let Some(e) = &vm.editor {
-        c.set_popup(true);
-        editor::draw(&mut c, e, reg.centre);
-    }
     // The palette and the search bar sit on top of terminal grids, which the chrome layer is
     // drawn under.
     if let Some(p) = &vm.palette {
         c.set_popup(true);
         palette::draw(&mut c, p, width, height);
     }
-    if vm.update.dialog
-        && matches!(
-            vm.update.state,
-            UpdateState::Available { .. } | UpdateState::Failed { .. }
-        )
-    {
-        c.set_popup(true);
-        update::draw(&mut c, &vm.update, width, height);
+    if let Some(anchor) = chip {
+        update::popover(&mut c, &vm.update, anchor, rect(0.0, 0.0, width, height));
     }
     (c.frame, c.hits)
 }
@@ -213,50 +225,23 @@ pub fn build_catalogue(
 }
 
 /// Draws the version mark with its left edge at `x`, ellipsized before `right`; returns its
-/// right edge.
+/// right edge. A click on it opens Settings › Updates.
 fn version_mark(c: &mut Canvas<'_>, u: &UpdateView, x: f32, cy: f32, right: f32) -> f32 {
-    let start = x;
-    let room = |x: f32| Some((right - x).max(0.0));
     let current = format!("v{}", u.current);
-    let clickable = match &u.state {
-        UpdateState::Idle => {
-            return x + c.text(x, cy, &current, text::META.color(DIM), room(x));
-        }
-        UpdateState::Downloading { version, fraction } => {
-            let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
-            // Short, so the percentage fits next to the lockup in the sidebar.
-            let label = format!("↓ v{version} · {pct}%");
-            return x + c.text(x, cy, &label, text::META, room(x));
-        }
-        UpdateState::Installing { version } => {
-            let label = format!("Installing v{version}…");
-            return x + c.text(x, cy, &label, text::META, room(x));
-        }
-        UpdateState::Available { version, .. } => {
-            let mut x = x + c.text(x, cy, &current, text::META.color(DIM), room(x));
-            x += c.px(space::XS);
-            let next = format!("→ v{version}");
-            x += c.text(x, cy, &next, text::META.color(CYAN), room(x));
-            x += c.px(space::S);
-            let d = c.px(size::STATUS_MARK);
-            c.fill(rect(x, cy - d / 2.0, d, d), CYAN, d / 2.0);
-            x + d
-        }
-        UpdateState::Failed { .. } => {
-            let mut x = x + c.text(x, cy, &current, text::META.color(DIM), room(x));
-            x += c.px(space::XS);
-            x + c.text(x, cy, "Update failed", text::META.color(FAILED), room(x))
-        }
-    };
-    let h = c.px(size::CONTROL_H);
-    c.hit(
-        rect(start, cy - h / 2.0, clickable - start, h),
-        Hit::UpdateOpen,
+    let w = c.text(
+        x,
+        cy,
+        &current,
+        text::META.color(DIM),
+        Some((right - x).max(0.0)),
     );
-    clickable
+    let h = c.px(size::CONTROL_H);
+    c.hit(rect(x, cy - h / 2.0, w, h), Hit::VersionMark);
+    x + w
 }
 
-fn command_line(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
+/// Draws the command line; returns the update chip, which the popover is anchored to.
+fn command_line(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) -> Option<Rect> {
     c.fill(area, VOID, 0.0);
     let line = c.px(size::BORDER);
     c.fill(rect(area.x, area.y, area.w, line), NEBULA, 0.0);
@@ -310,8 +295,19 @@ fn command_line(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
     c.text(tx, cy, &message, text::META, Some(max_text));
     ui::status_mark(c, tx - gap - mark / 2.0, cy, dot);
 
-    if let Some(b) = &vm.banner {
-        let room = (tx - gap - mark - c.px(space::XL) - x).max(0.0);
-        c.text(x, cy, b, text::META.color(WAITING), Some(room));
+    let mut left = tx - gap - mark - c.px(space::XL);
+    let chip = update::chip(c, &vm.update, left, cy);
+    if let Some(r) = chip {
+        left = r.x - c.px(space::XL);
     }
+    if let Some(b) = &vm.banner {
+        c.text(
+            x,
+            cy,
+            b,
+            text::META.color(WAITING),
+            Some((left - x).max(0.0)),
+        );
+    }
+    chip
 }
