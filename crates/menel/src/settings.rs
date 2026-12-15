@@ -235,12 +235,14 @@ impl Settings {
 
     /// Gives the focus back to the terminals; the draft stays. True when it had the focus.
     pub fn leave(&mut self) -> bool {
+        self.close_dropdown();
         std::mem::replace(&mut self.focused, false)
     }
 
     /// True when the tab may close now. Otherwise it asked about the unsaved changes, or a save
     /// is under way and it stays.
     pub fn request_close(&mut self) -> bool {
+        self.close_dropdown();
         if self.is_saving() {
             return false;
         }
@@ -264,6 +266,21 @@ impl Settings {
 
     pub fn set_section(&mut self, section: Section) {
         self.section = section;
+        self.close_dropdown();
+    }
+
+    /// Closes the open list of a select, in either form. False when none was open.
+    pub fn close_dropdown(&mut self) -> bool {
+        let editor = self.editor.as_mut().filter(|e| e.dropdown_open());
+        let general = self.general.as_mut().filter(|g| g.dropdown_open());
+        let open = editor.is_some() || general.is_some();
+        if let Some(e) = editor {
+            e.close_dropdown();
+        }
+        if let Some(g) = general {
+            g.close_dropdown();
+        }
+        open
     }
 
     pub fn section(&self) -> Section {

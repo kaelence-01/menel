@@ -23,7 +23,7 @@ de diseño*.
 | --- | --- | --- |
 | Tokens | `crates/menel/src/view/theme.rs` | colours, `space`, `radius`, `size`, `text` roles, `status_color`, `status_icon` |
 | Primitives | `crates/menel/src/view/canvas.rs` | `fill`, `fill_bordered`, `ring`, `icon`, `text`, `text_right`, `text_centred`, `set_popup`, hit regions |
-| Components | `crates/menel/src/view/ui/` | `card`, `section_heading`, `status_mark`, `status_chip`, `button`, `text_button`, `icon_button`, `badge`, `kbd`, `monogram`, `meter`, `sparkline`, `list_row`, `lockup`, `tab`, `segmented`, `git_chip`, `error_block`, `wrap_lines`, `drop_preview`, `direction_picker`, `text_field`, `field_label`, `field_hint`, `field_error`, `select`, `swatches`, `key_value_row`, `group_title`, `tree_row`, `chip_button`, `popover`, `toml_view`, `switch`, `sheet` |
+| Components | `crates/menel/src/view/ui/` | `card`, `section_heading`, `status_mark`, `status_chip`, `button`, `text_button`, `icon_button`, `badge`, `kbd`, `monogram`, `meter`, `sparkline`, `list_row`, `lockup`, `tab`, `segmented`, `git_chip`, `error_block`, `wrap_lines`, `drop_preview`, `direction_picker`, `text_field`, `field_label`, `field_hint`, `field_error`, `select`, `dropdown`, `swatches`, `key_value_row`, `group_title`, `tree_row`, `chip_button`, `popover`, `toml_view`, `switch`, `sheet` |
 | Screens | `crates/menel/src/view/*.rs` | sidebar (with the brand band and the version mark), panes, right panel, palette, search, the Settings tab (`settings.rs`, with the General form in `general.rs`), update chip and popover, command line |
 | Renderer | `crates/menel-render` | bundled fonts (`assets/fonts/`), weights and tracking, borders, vector icons (`icons.rs`) |
 
@@ -270,10 +270,15 @@ Three columns: the tree, the form and the live TOML.
   form and the TOML reload silently. With unsaved edits: *<file> changed on disk* with
   **Reload** and **Overwrite**.
 - **Open in pane ↗** opens the file in a new session running the editor: `[editor] command` when
-  set, else `$EDITOR`, else `nano` in WSL and `notepad` native. The command is split on spaces;
-  quoting inside it is not supported.
+  set, else `$EDITOR`, else a terminal editor that runs in the pane: `edit` (Microsoft Edit) in a
+  native Windows shell, `nano` in WSL, Linux and macOS. A windowed editor such as `notepad` is
+  never the default: it opens its own window and leaves the pane empty. The command is split on
+  spaces; quoting inside it is not supported.
 - **Keys.** `Tab`/`Shift+Tab` move the focus. Text fields edit in place; `←`/`→` cycle selects
-  and the colour; `↑`/`↓` move in the session list. `Ctrl+S` saves, `Ctrl+Enter` saves and
+  and the colour; `↑`/`↓` move in the session list. A click, `Enter`, `Space` or `↑`/`↓` opens a
+  select's list on its value: `↑`/`↓`, `PageUp`/`PageDown` and `Home`/`End` move, `Enter`,
+  `Space` or a click choose, `Esc` and `Tab` close it without a change. While it is open it takes
+  every key, and a click outside it only closes it. The colour has no list: a click steps it. `Ctrl+S` saves, `Ctrl+Enter` saves and
   starts. `Esc` closes, and with unsaved changes first asks *Discard changes?*.
 
 #### General
@@ -309,7 +314,12 @@ VOID fill: border NEBULA, CYAN when focused, FAILED when in error (error wins ov
   shows the end of a long value behind `…`, an unfocused one its start.
 - `field_label` (LABEL) above a field; `field_hint` (META, wrapped) and `field_error` (the same in
   FAILED) under it.
-- `select`: a field with a `▾` at the right; it draws only the closed state.
+- `select`: a field with a `▾` at the right, the closed state.
+- `dropdown`: the open list of a `select`, on the popup layer: an OBSIDIAN card with a NEBULA_2
+  border, as wide as the select and `space::XS` under it (above it when more rows fit there). One
+  `size::FIELD_H` row per option in BODY; the highlighted one on a `list_row`, the select's value
+  in CYAN. When the rows do not fit, the ones shown follow the highlight. The Settings tab draws
+  it after the TOML column, so its rows are on top for drawing and for hits.
 - `swatches`: "Auto" and one `size::SWATCH` square per project colour, the selected one ringed in
   CYAN.
 - `key_value_row`: two fields and an `×` icon button, for environment variables.

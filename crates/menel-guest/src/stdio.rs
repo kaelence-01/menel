@@ -282,10 +282,19 @@ fn spawn(
     let Some(size) = PtySize::new(size.rows, size.cols) else {
         return failed(events, "zero-sized terminal".into());
     };
+    let cwd = cwd.map(|c| PathBuf::from(expand_home(&c, std::env::var("HOME").ok().as_deref())));
+    // A missing folder fails the spawn with the same ENOENT as a missing program, which reads as
+    // "cannot spawn \"sh\"": name the folder instead.
+    if let Some(dir) = cwd.as_ref().filter(|d| !d.is_dir()) {
+        return failed(
+            events,
+            format!("cannot start in folder {:?}: not found", dir.display()),
+        );
+    }
     let cmd = PtyCommand {
         program: program.clone(),
         args: args.to_vec(),
-        cwd: cwd.map(|c| PathBuf::from(expand_home(&c, std::env::var("HOME").ok().as_deref()))),
+        cwd,
         env,
     };
     let (pty, output): (SharedPty, _) = match spawn_native(&cmd, size) {

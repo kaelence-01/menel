@@ -146,7 +146,8 @@ struct SessionDef {
 pub struct Workspace {
     /// Workspace name (`[a-z0-9][a-z0-9._-]{0,31}`).
     pub name: String,
-    /// Workspace root: the directory of the file joined with `workspace.root`.
+    /// Workspace root: `workspace.root` as written when absolute-like (`/x`, `~/x`, `C:\x`,
+    /// `\\server\x`), else the directory of the file joined with it.
     pub root: PathBuf,
     /// `defaults.shell`, if declared.
     pub default_shell: Option<String>,
@@ -281,6 +282,10 @@ impl Workspace {
         }
         let root = match raw.workspace.root.as_deref() {
             None | Some("" | ".") => dir.to_path_buf(),
+            // `Path::join` on Windows keeps the drive of `dir` for `/x`, so a Linux root of a file
+            // under `C:\` would become `C:\x` and a WSL session `/mnt/c/x`. `~/x` would be joined
+            // as a relative folder.
+            Some(r) if is_absolute_like(r) => PathBuf::from(r),
             Some(r) => dir.join(r),
         };
         let color = match raw.workspace.color.as_deref() {

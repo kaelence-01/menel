@@ -542,6 +542,161 @@ fn the_agent_select_offers_claude_codex_and_other() {
     assert_eq!(e.draft.sessions[0].run, Run::Agent("aider".into()));
 }
 
+#[test]
+fn a_click_on_a_select_opens_its_list_on_the_value_and_an_option_sets_it() {
+    let (_d, mut e) = editor();
+    e.set_distros(vec!["Ubuntu-24.04".into()]);
+    e.click(&EditorHit::Header);
+    e.click(&EditorHit::Field(EditorField::DefaultShell));
+    assert_eq!(default_shell(&e), Some("wsl"), "opening changes nothing");
+    let d = e.view(&[]).dropdown.unwrap();
+    assert_eq!(
+        d.options,
+        [
+            "Default",
+            "WSL (default distro)",
+            "wsl:Ubuntu-24.04",
+            "PowerShell 7 (pwsh)",
+            "PowerShell",
+            "Command Prompt",
+            "Other…"
+        ]
+    );
+    assert_eq!((d.current, d.highlighted), (1, 1));
+    e.click(&EditorHit::Option(2));
+    assert_eq!(default_shell(&e), Some("wsl:Ubuntu-24.04"));
+    assert!(e.view(&[]).dropdown.is_none(), "choosing closes the list");
+    assert_eq!(e.focus, EditorField::DefaultShell);
+}
+
+#[test]
+fn a_second_click_on_the_select_closes_its_list() {
+    let (_d, mut e) = editor();
+    e.click(&EditorHit::Header);
+    e.click(&EditorHit::Field(EditorField::DefaultShell));
+    assert!(e.dropdown_open());
+    e.click(&EditorHit::Field(EditorField::DefaultShell));
+    assert!(!e.dropdown_open());
+    assert_eq!(default_shell(&e), Some("wsl"));
+}
+
+#[test]
+fn the_keyboard_opens_walks_and_chooses_in_the_list() {
+    let (_d, mut e) = editor();
+    focus(&mut e, EditorField::DefaultShell);
+    press(&mut e, Key::Enter);
+    assert!(e.dropdown_open());
+    press(&mut e, Key::Down);
+    press(&mut e, Key::Down);
+    assert_eq!(default_shell(&e), Some("wsl"), "moving does not choose");
+    press(&mut e, Key::Enter);
+    assert_eq!(default_shell(&e), Some("powershell"));
+    press(&mut e, Key::Char(" ".into()));
+    press(&mut e, Key::Up);
+    press(&mut e, Key::Escape);
+    assert!(!e.dropdown_open());
+    assert_eq!(default_shell(&e), Some("powershell"), "Esc keeps the value");
+    press(&mut e, Key::Down);
+    press(&mut e, Key::Tab);
+    assert!(!e.dropdown_open(), "Tab closes the list");
+    assert_eq!(
+        e.focus,
+        EditorField::DefaultShell,
+        "and stays on the select"
+    );
+}
+
+#[test]
+fn an_open_list_takes_the_keys_the_form_would_use() {
+    let (_d, mut e) = editor();
+    focus(&mut e, EditorField::DefaultShell);
+    press(&mut e, Key::Enter);
+    press(&mut e, Key::Right);
+    assert_eq!(
+        default_shell(&e),
+        Some("wsl"),
+        "Right does not cycle under the list"
+    );
+    assert!(matches!(e.key(&Key::Char("s".into()), CTRL), Effect::None));
+    assert!(e.dropdown_open());
+}
+
+#[test]
+fn choosing_other_in_the_list_brings_back_its_text() {
+    let (_d, mut e) = editor_for(&FILE.replace("\"wsl\"", "\"nu\""));
+    focus(&mut e, EditorField::DefaultShell);
+    press(&mut e, Key::Enter);
+    press(&mut e, Key::Home);
+    press(&mut e, Key::Enter);
+    assert_eq!(default_shell(&e), None);
+    press(&mut e, Key::Enter);
+    press(&mut e, Key::End);
+    press(&mut e, Key::Enter);
+    assert_eq!(default_shell(&e), Some("nu"));
+}
+
+#[test]
+fn the_session_lists_offer_parent_shell_runs_and_agent() {
+    let (_d, mut e) = editor();
+    select_session(&mut e, 1);
+    e.click(&EditorHit::Field(EditorField::SessionParent));
+    let d = e.view(&[]).dropdown.unwrap();
+    assert_eq!(d.options, ["— (root)", "agent", "pwsh"]);
+    e.click(&EditorHit::Option(1));
+    assert_eq!(e.draft.sessions[1].parent.as_deref(), Some("agent"));
+
+    e.click(&EditorHit::Field(EditorField::SessionShell));
+    let d = e.view(&[]).dropdown.unwrap();
+    assert_eq!(d.options[0], "Inherit from agent");
+    assert_eq!(d.current, 0);
+
+    e.click(&EditorHit::Field(EditorField::SessionRuns));
+    let d = e.view(&[]).dropdown.unwrap();
+    assert_eq!(d.options, ["Shell", "Agent", "Command"]);
+    assert_eq!(d.current, 2);
+    e.click(&EditorHit::Option(2));
+    assert!(
+        matches!(&e.draft.sessions[1].run, Run::Command(c) if c.len() == 4),
+        "choosing the current option keeps the command"
+    );
+    e.click(&EditorHit::Field(EditorField::SessionRuns));
+    e.click(&EditorHit::Option(1));
+    assert_eq!(e.draft.sessions[1].run, Run::Agent("claude".into()));
+
+    e.click(&EditorHit::Field(EditorField::SessionAgent));
+    let d = e.view(&[]).dropdown.unwrap();
+    assert_eq!(d.options, ["claude", "codex", "Other…"]);
+    e.click(&EditorHit::Option(1));
+    assert_eq!(e.draft.sessions[1].run, Run::Agent("codex".into()));
+}
+
+#[test]
+fn the_list_closes_when_the_form_changes_under_it() {
+    let (_d, mut e) = editor();
+    e.click(&EditorHit::Header);
+    e.click(&EditorHit::Field(EditorField::DefaultShell));
+    e.set_distros(vec!["Debian".into()]);
+    assert!(!e.dropdown_open(), "new distros make its options stale");
+    e.click(&EditorHit::Field(EditorField::DefaultShell));
+    e.click(&EditorHit::Session(0));
+    assert!(!e.dropdown_open());
+    e.click(&EditorHit::Option(0));
+    assert_eq!(
+        default_shell(&e),
+        Some("wsl"),
+        "an option of a closed list does nothing"
+    );
+}
+
+#[test]
+fn the_colour_still_steps_on_click_without_a_list() {
+    let (_d, mut e) = editor();
+    e.click(&EditorHit::Header);
+    e.click(&EditorHit::Field(EditorField::Colour));
+    assert!(!e.dropdown_open());
+    assert_eq!(e.draft.color, Some(ProjectColor::Violet));
+}
+
 // ----- sessions -----------------------------------------------------------------------------
 
 fn origins(e: &Editor) -> Vec<Option<usize>> {
@@ -1223,9 +1378,14 @@ fn the_parent_select_cycles_through_root_and_the_choices() {
     e.click(&EditorHit::Field(EditorField::SessionParent));
     assert_eq!(
         parent_of(&e, 3),
-        None,
-        "a click advances like the other selects"
+        Some("grandkid"),
+        "a click opens the list and changes nothing"
     );
+    let d = e.view(&[]).dropdown.unwrap();
+    assert_eq!(d.options, ["— (root)", "root", "kid", "grandkid"]);
+    assert_eq!(d.current, 3);
+    e.click(&EditorHit::Option(0));
+    assert_eq!(parent_of(&e, 3), None);
 }
 
 #[test]

@@ -104,6 +104,8 @@ The section has three columns:
   shell runs `<editor> <file>`, with the path converted for WSL as `menel-workspace` already
   does. `<editor>` comes from a new `config.toml` key, `[editor] command`. Without it, MENEL
   uses `$EDITOR`, then `nano` in a WSL shell, and `notepad` in a native one.
+  *Amended 2026-12-15 (v0.3.1):* the native default is a terminal editor, `edit` (Microsoft Edit)
+  on Windows and `nano` elsewhere. `notepad` opened its own window and left the pane empty.
 - **Following the file.** While the Settings tab is open, the selected file is checked for
   changes every second: its modification time first, then its content hash. This needs no
   watcher dependency, so it behaves the same on every OS.

@@ -15,12 +15,12 @@ use crate::layout::{self, Node, Preset};
 use crate::palette::Palette;
 use crate::settings::session_block_lines;
 use crate::view::vm::{
-    AttentionRow, CPU_HISTORY, ChoiceView, Dot, EditorField, EditorView, GeneralField,
-    GeneralState, GeneralView, GitChip, HostStatus, PaletteItem, PaletteView, PaneView,
-    ProjectForm, ProjectView, ReleaseInfo, ResourceRow, RestartFields, SessionForm, SessionItem,
-    SessionRow, SettingsSection, SettingsView, StatusKind, StatusLine, TabBarView, TabView,
-    TomlPanel, TreeDrag, TreeZone, UpdateState, UpdateView, UpdatesFocus, UpdatesView, ViewConfig,
-    ViewModel, WorkspaceRow, WorkspacesView, monogram, session_label,
+    AttentionRow, CPU_HISTORY, ChoiceView, Dot, DropdownView, EditorField, EditorView,
+    GeneralField, GeneralState, GeneralView, GitChip, HostStatus, PaletteItem, PaletteView,
+    PaneView, ProjectForm, ProjectView, ReleaseInfo, ResourceRow, RestartFields, SessionForm,
+    SessionItem, SessionRow, SettingsSection, SettingsView, StatusKind, StatusLine, TabBarView,
+    TabView, TomlPanel, TreeDrag, TreeZone, UpdateState, UpdateView, UpdatesFocus, UpdatesView,
+    ViewConfig, ViewModel, WorkspaceRow, WorkspacesView, monogram, session_label,
 };
 use crate::view::{self, pane_rects};
 
@@ -53,6 +53,8 @@ enum SceneKind {
     SettingsDrag,
     SettingsGeneral,
     SettingsUpdates,
+    /// The Settings form with the session's Shell list open.
+    SettingsSelect,
 }
 
 /// The state of the update chip a scene shows.
@@ -117,6 +119,7 @@ fn render_all(dir: &Path) -> Result<(), String> {
         ("window-settings.png", 1.0, SceneKind::Settings),
         ("window-settings-narrow.png", 1.5, SceneKind::SettingsNarrow),
         ("window-settings-drag.png", 1.0, SceneKind::SettingsDrag),
+        ("window-settings-select.png", 1.0, SceneKind::SettingsSelect),
         (
             "window-settings-general.png",
             1.0,
@@ -154,6 +157,7 @@ fn render_all(dir: &Path) -> Result<(), String> {
             SceneKind::SettingsNarrow => {
                 Some(settings_workspaces_scene(&cfg, w, h, &theme, false, None))
             }
+            SceneKind::SettingsSelect => Some(settings_select_scene(&cfg, w, h, &theme)),
             SceneKind::SettingsDrag => {
                 let drag = TreeDrag {
                     session: 2,
@@ -905,6 +909,7 @@ fn workspace_scene(
         saving: false,
         toml: ACL_TOML.into(),
         toml_error_line: error.then_some(11),
+        dropdown: None,
     };
     let toml = TomlPanel {
         file: "menel.toml".into(),
@@ -944,6 +949,33 @@ fn settings_workspaces_scene(
     wide: bool,
     drag: Option<TreeDrag>,
 ) -> ViewModel {
+    let settings = settings_workspaces(drag, None);
+    settings_scene(cfg, width, height, theme, wide, settings)
+}
+
+/// The Workspaces section with the selected session's Shell list open on its value.
+fn settings_select_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
+    let options = [
+        "Inherit from tyt",
+        "WSL (default distro)",
+        "wsl:Ubuntu",
+        "wsl:Debian",
+        "PowerShell 7 (pwsh)",
+        "PowerShell",
+        "Command Prompt",
+        "Other…",
+    ];
+    let dropdown = DropdownView {
+        options: options.iter().map(|o| (*o).to_owned()).collect(),
+        highlighted: 2,
+        current: 0,
+    };
+    let settings = settings_workspaces(None, Some(dropdown));
+    settings_scene(cfg, width, height, theme, true, settings)
+}
+
+/// The Workspaces section on `echo`; `dropdown` opens the Shell list of the selected session.
+fn settings_workspaces(drag: Option<TreeDrag>, dropdown: Option<DropdownView>) -> SettingsView {
     let detail = SessionForm {
         name: "api-financiero".into(),
         name_error: false,
@@ -964,7 +996,11 @@ fn settings_workspaces_scene(
         name: "echo".into(),
         path: "C:\\Users\\claudia\\.menel\\workspaces\\echo.toml".into(),
         kept: String::new(),
-        focus: EditorField::SessionFolder,
+        focus: if dropdown.is_some() {
+            EditorField::SessionShell
+        } else {
+            EditorField::SessionFolder
+        },
         caret: 0,
         project: ProjectForm {
             name: "echo".into(),
@@ -992,6 +1028,7 @@ fn settings_workspaces_scene(
         saving: false,
         toml: ECHO_TOML.into(),
         toml_error_line: None,
+        dropdown,
     };
     let workspaces = WorkspacesView {
         rows: vec![
@@ -1012,7 +1049,7 @@ fn settings_workspaces_scene(
     };
     let mut settings = settings_of(SettingsSection::Workspaces, workspaces);
     settings.drag = drag;
-    settings_scene(cfg, width, height, theme, wide, settings)
+    settings
 }
 
 /// The General section with a font that waits for a restart and an unsaved change.
@@ -1030,7 +1067,7 @@ fn settings_general_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &The
         copy_on_select: false,
         check_updates: true,
         editor_command: String::new(),
-        editor_hint: "notepad".into(),
+        editor_hint: "edit".into(),
         restart: RestartFields {
             font_family: true,
             font_size: true,
@@ -1048,6 +1085,7 @@ fn settings_general_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &The
             mark: None,
             error_line: None,
         },
+        dropdown: None,
     };
     let mut settings = settings_of(
         SettingsSection::General,
