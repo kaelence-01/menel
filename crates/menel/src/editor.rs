@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use menel_ipc::msg::{ProjectColor, SessionId};
 use menel_workspace::{Document, Draft, DraftSession, Run, Saved, WorkspaceError};
 
+use crate::dropdown::{self, Dropdown, Step};
 use crate::input::{Key, Mods};
 use crate::view::vm::{
     ChoiceView, EditorField, EditorHit, EditorView, ProjectForm, SessionForm, SessionItem,
@@ -19,6 +20,13 @@ use crate::view::vm::{
 use crate::workspace::unique_name;
 
 const AGENTS: [&str; 2] = ["claude", "codex"];
+
+/// The labels of the Runs select, in the order of [`Run`]'s variants.
+const RUNS: [&str; 3] = ["Shell", "Agent", "Command"];
+/// The first slot of a select with a default: the value is absent from the file.
+pub(crate) const DEFAULT_LABEL: &str = "Default";
+/// The last slot of a select with free text: a value typed beside it.
+pub(crate) const OTHER_LABEL: &str = "Other…";
 
 /// Values and labels of the shell choices without the distros, in the order of the select.
 const WSL: (&str, &str) = ("wsl", "WSL (default distro)");
@@ -202,6 +210,8 @@ pub struct Editor {
     conflict: bool,
     conflict_start: bool,
     io_error: Option<String>,
+    /// The open list of the focused select.
+    dropdown: Option<Dropdown>,
 }
 
 fn empty_draft() -> Draft {
@@ -243,6 +253,7 @@ impl Editor {
             conflict: false,
             conflict_start: false,
             io_error: None,
+            dropdown: None,
         }
     }
 
@@ -331,6 +342,15 @@ impl Editor {
         self.phase == Phase::Ready
     }
 
+    /// A select's list is open: a click anywhere else only closes it.
+    pub fn dropdown_open(&self) -> bool {
+        self.dropdown.is_some()
+    }
+
+    pub fn close_dropdown(&mut self) {
+        self.dropdown = None;
+    }
+
     /// The session list has the keyboard focus.
     pub fn tree_focused(&self) -> bool {
         self.focus == EditorField::SessionList
@@ -381,6 +401,14 @@ impl Editor {
         if self.phase != Phase::Ready {
             return Effect::None;
         }
+        if let Some(d) = self.dropdown.as_mut() {
+            match d.key(key) {
+                Step::Stay => {}
+                Step::Pick(i) => self.pick(i),
+                Step::Close => self.dropdown = None,
+            }
+            return Effect::None;
+        }
         if mods.ctrl && !mods.alt {
             match key {
                 Key::Char(s) if s.eq_ignore_ascii_case("s") && !mods.shift => {
@@ -413,9 +441,15 @@ impl Editor {
         }
         match *hit {
             EditorHit::Field(f) => {
+                let was_open = self.dropdown.is_some() && self.focus == f;
                 self.set_focus(f);
-                if is_select(f) {
+                if f == EditorField::Colour {
                     self.cycle(f, 1);
+                    Effect::None
+                } else if is_select(f) {
+                    if !was_open {
+                        self.open_dropdown();
+                    }
                     Effect::None
                 } else if is_button(f) {
                     self.press(f)
@@ -437,6 +471,12 @@ impl Editor {
             EditorHit::Header => {
                 self.select_header();
                 self.set_focus(EditorField::SessionList);
+                Effect::None
+            }
+            EditorHit::Option(i) => {
+                if self.dropdown.is_some() {
+                    self.pick(i);
+                }
                 Effect::None
             }
             EditorHit::Save => self.save(false, false),
@@ -466,6 +506,7 @@ impl Editor {
             match key {
                 Key::Left => self.cycle(f, -1),
                 Key::Right => self.cycle(f, 1),
+                k if f != EditorField::Colour && dropdown::opens(k) => self.open_dropdown(),
                 _ => {}
             }
         } else if f == EditorField::SessionList {
@@ -565,6 +606,7 @@ impl Editor {
     fn set_focus(&mut self, f: EditorField) {
         self.focus = f;
         self.caret = self.text(f).map_or(0, |t| t.chars().count());
+        self.dropdown = None;
     }
 
     /// Moves the focus to a field that still exists after an edit removed the one it was on.
@@ -755,8 +797,10 @@ impl Editor {
         }
     }
 
-    /// After any change to the draft: keep the selection and focus valid and check it again.
+    /// After any change to the draft: keep the selection and focus valid and check it again. An
+    /// open list closes: its options may be stale.
     fn changed(&mut self) {
+        self.dropdown = None;
         self.selected = self
             .selected
             .min(self.draft.sessions.len().saturating_sub(1));
@@ -862,6 +906,90 @@ impl Editor {
             self.memo = text.to_owned();
         }
         value_at(step(at, n, dir), items, has_default, &self.memo)
+    }
+
+    /// The labels of select `f`'s options in the order `cycle` steps through them, and the
+    /// position of its value. `None` for a field that is not a select with a list.
+    fn options(&self, f: EditorField) -> Option<(Vec<String>, usize)> {
+        use EditorField::*;
+        let with_slots = |first: Option<String>, items: &Items, value: Option<&str>| {
+            let labels: Vec<String> = first
+                .into_iter()
+                .chain(items.iter().map(|(_, l)| l.clone()))
+                .chain(std::iter::once(OTHER_LABEL.to_owned()))
+                .collect();
+            (labels, slot_of(value, items, true))
+        };
+        match f {
+            DefaultShell => Some(with_slots(
+                Some(DEFAULT_LABEL.to_owned()),
+                &self.shell_items(),
+                self.draft.default_shell.as_deref(),
+            )),
+            SessionShell => {
+                let s = self.session()?;
+                let first = match &s.parent {
+                    Some(p) => format!("Inherit from {p}"),
+                    None => DEFAULT_LABEL.to_owned(),
+                };
+                Some(with_slots(
+                    Some(first),
+                    &self.shell_items(),
+                    s.shell.as_deref(),
+                ))
+            }
+            SessionParent => {
+                let choices = self.parent_choices();
+                let current = self
+                    .session()?
+                    .parent
+                    .as_ref()
+                    .and_then(|p| choices.iter().position(|c| c == p))
+                    .map_or(0, |i| i + 1);
+                let labels = std::iter::once(ROOT_LABEL.to_owned())
+                    .chain(choices)
+                    .collect();
+                Some((labels, current))
+            }
+            SessionRuns => {
+                let at = match self.session()?.run {
+                    Run::Shell => 0,
+                    Run::Agent(_) => 1,
+                    Run::Command(_) => 2,
+                };
+                Some((RUNS.iter().map(|r| (*r).to_owned()).collect(), at))
+            }
+            SessionAgent => {
+                let Run::Agent(a) = &self.session()?.run else {
+                    return None;
+                };
+                let items = agent_items();
+                let labels = items
+                    .iter()
+                    .map(|(_, l)| l.clone())
+                    .chain(std::iter::once(OTHER_LABEL.to_owned()))
+                    .collect();
+                Some((labels, slot_of(Some(a), &items, false)))
+            }
+            _ => None,
+        }
+    }
+
+    fn open_dropdown(&mut self) {
+        if let Some((options, current)) = self.options(self.focus) {
+            self.dropdown = Some(Dropdown::new(options, current));
+        }
+    }
+
+    /// Chooses option `i` of the open list and closes it. Steps there with `cycle`, so "Other…"
+    /// keeps its remembered text; choosing the current option changes nothing.
+    fn pick(&mut self, i: usize) {
+        let Some(d) = self.dropdown.take() else {
+            return;
+        };
+        if i < d.options.len() && i != d.current {
+            self.cycle(self.focus, i as i32 - d.current as i32);
+        }
     }
 
     fn press(&mut self, f: EditorField) -> Effect {
@@ -1347,9 +1475,9 @@ impl Editor {
                 folder_hint,
                 folder: s.cwd.clone().unwrap_or_default(),
                 runs: match s.run {
-                    Run::Shell => "Shell",
-                    Run::Agent(_) => "Agent",
-                    Run::Command(_) => "Command",
+                    Run::Shell => RUNS[0],
+                    Run::Agent(_) => RUNS[1],
+                    Run::Command(_) => RUNS[2],
                 }
                 .to_owned(),
                 agent,
@@ -1402,6 +1530,11 @@ impl Editor {
             saving: self.phase == Phase::Saving,
             toml: self.toml.clone(),
             toml_error_line: self.toml_error_line,
+            dropdown: self
+                .dropdown
+                .as_ref()
+                .filter(|_| self.phase == Phase::Ready)
+                .map(Dropdown::view),
         }
     }
 }
@@ -1457,11 +1590,11 @@ pub(crate) fn choice_of(
     error: bool,
 ) -> ChoiceView {
     let (label, other) = match value {
-        None if has_default => ("Default".to_owned(), None),
+        None if has_default => (DEFAULT_LABEL.to_owned(), None),
         None => (String::new(), None),
         Some(v) => match items.iter().find(|(x, _)| x == v) {
             Some((_, label)) => (label.clone(), None),
-            None => ("Other…".to_owned(), Some(v.to_owned())),
+            None => (OTHER_LABEL.to_owned(), Some(v.to_owned())),
         },
     };
     ChoiceView {

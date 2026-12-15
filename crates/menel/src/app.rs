@@ -1655,6 +1655,11 @@ impl App {
                     self.general_outcome(o);
                 }
             }
+            SettingsHit::GeneralOption(i) => {
+                if let Some(g) = self.settings.as_mut().and_then(Settings::general_mut) {
+                    g.click_option(i);
+                }
+            }
             SettingsHit::GeneralSave => {
                 let outcome = self
                     .settings
@@ -2203,6 +2208,7 @@ impl App {
             self.config.editor_command.as_deref(),
             env_editor.as_deref(),
             open_pane::is_wsl_shell(&shell),
+            os,
         );
         let Some(cmd) = open_pane::edit_command(&editor, &file, &kind) else {
             return self.banner("The editor command is empty".to_owned());
@@ -2465,9 +2471,28 @@ impl App {
             .map(|h| h.hit.clone())
     }
 
+    /// A select list is open and shown. A list left open in a hidden Settings tab does not
+    /// count: it must not take clicks meant for the terminals.
+    fn dropdown_open(&self) -> bool {
+        self.in_settings()
+            && self.settings.as_ref().is_some_and(|s| {
+                s.editor().is_some_and(Editor::dropdown_open)
+                    || s.general().is_some_and(GeneralForm::dropdown_open)
+            })
+    }
+
     fn click(&mut self) {
         let (x, y) = self.cursor;
-        let Some(hit) = self.hit_at(x, y) else {
+        let hit = self.hit_at(x, y);
+        let on_option = matches!(
+            hit,
+            Some(Hit::Editor(EditorHit::Option(_)) | Hit::Settings(SettingsHit::GeneralOption(_)))
+        );
+        // An open select list is modal: a click outside it only closes it.
+        if !on_option && self.settings.as_mut().is_some_and(Settings::close_dropdown) {
+            return self.redraw();
+        }
+        let Some(hit) = hit else {
             return;
         };
         match hit {
@@ -2928,6 +2953,16 @@ impl App {
     fn mouse_press(&mut self, btn: MouseBtn) {
         self.last_motion = None;
         let (cx, cy) = self.cursor;
+        // An open select list takes the press before drags, panes and the tree start anything.
+        if self.dropdown_open() {
+            if btn == MouseBtn::Left {
+                self.click();
+            } else if let Some(s) = self.settings.as_mut() {
+                s.close_dropdown();
+                self.redraw();
+            }
+            return;
+        }
         if btn == MouseBtn::Left
             && self.in_settings()
             && self.settings.as_ref().and_then(Settings::asking).is_none()

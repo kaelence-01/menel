@@ -28,7 +28,7 @@
 //! check = true               # look for new MENEL releases (ADR-0010)
 //!
 //! [editor]
-//! command = "code --wait"    # program and args that open a file; default $EDITOR, else nano/notepad
+//! command = "code --wait"    # program and args that open a file; default $EDITOR, else nano/edit
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -161,16 +161,30 @@ fn save_last_version_at(path: &Path, version: &str) -> std::io::Result<()> {
 }
 
 /// The command that opens a file for editing: the configured one, else `$EDITOR` when not empty,
-/// else `nano` for a WSL shell and `notepad` for a native one.
-pub fn editor_command_for(config: Option<&str>, env_editor: Option<&str>, wsl: bool) -> String {
+/// else a terminal editor that runs inside the pane: `edit` (Microsoft Edit) for a native shell on
+/// Windows, `nano` otherwise. `os` is a `std::env::consts::OS` value.
+///
+/// The fallback is never a windowed program such as `notepad`: it would open its own window and
+/// leave the pane empty.
+pub fn editor_command_for(
+    config: Option<&str>,
+    env_editor: Option<&str>,
+    wsl: bool,
+    os: &str,
+) -> String {
     let pick = |v: Option<&str>| {
         v.map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_owned)
     };
+    let fallback = if !wsl && os == "windows" {
+        "edit"
+    } else {
+        "nano"
+    };
     pick(config)
         .or_else(|| pick(env_editor))
-        .unwrap_or_else(|| (if wsl { "nano" } else { "notepad" }).to_owned())
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
 /// Most workspace files `ui-state.toml` remembers.
@@ -999,14 +1013,22 @@ cwd = "~/kaelence/menel"
     #[test]
     fn editor_command_for_picks_config_then_env_then_platform() {
         assert_eq!(
-            editor_command_for(Some("code -w"), Some("vim"), true),
+            editor_command_for(Some("code -w"), Some("vim"), true, "windows"),
             "code -w"
         );
-        assert_eq!(editor_command_for(Some("  "), Some("vim"), true), "vim");
-        assert_eq!(editor_command_for(None, Some("vim"), false), "vim");
-        assert_eq!(editor_command_for(None, Some(""), true), "nano");
-        assert_eq!(editor_command_for(None, None, true), "nano");
-        assert_eq!(editor_command_for(None, None, false), "notepad");
+        assert_eq!(
+            editor_command_for(Some("  "), Some("vim"), true, "windows"),
+            "vim"
+        );
+        assert_eq!(
+            editor_command_for(None, Some("vim"), false, "windows"),
+            "vim"
+        );
+        assert_eq!(editor_command_for(None, Some(""), true, "windows"), "nano");
+        assert_eq!(editor_command_for(None, None, true, "windows"), "nano");
+        assert_eq!(editor_command_for(None, None, false, "windows"), "edit");
+        assert_eq!(editor_command_for(None, None, false, "linux"), "nano");
+        assert_eq!(editor_command_for(None, None, false, "macos"), "nano");
     }
 
     #[test]

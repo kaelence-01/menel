@@ -2,6 +2,8 @@
 //! workspace's own fields or the selected session's, with the status line and the Save buttons
 //! under them. It draws what `editor::Editor::view` describes and registers one hit per control.
 
+use std::cell::Cell;
+
 use menel_render::Rect;
 
 use super::canvas::{Canvas, rect};
@@ -50,6 +52,8 @@ const RESTART_NOW: &str = "Restart now";
 struct Form<'a> {
     e: &'a EditorView,
     m: Metrics,
+    /// Where the select with the open list was drawn.
+    anchor: Cell<Option<Rect>>,
 }
 
 impl Form<'_> {
@@ -81,6 +85,9 @@ impl Form<'_> {
     fn select(&self, c: &mut Canvas<'_>, r: Rect, field: EditorField, value: &str, error: bool) {
         ui::select(c, r, value, self.focused(field), error);
         hit(c, r, EditorHit::Field(field));
+        if self.e.dropdown.is_some() && self.focused(field) {
+            self.anchor.set(Some(r));
+        }
     }
 
     /// A select, with the text field of "Other…" beside it when that is chosen.
@@ -148,7 +155,9 @@ impl Grid {
 }
 
 /// Draws the form card over `area`.
-pub(super) fn draw(c: &mut Canvas<'_>, e: &EditorView, area: Rect) {
+/// Draws the form over `area`. Returns where the select with the open list is, for
+/// [`dropdown`], which goes on top of everything drawn after the form.
+pub(super) fn draw(c: &mut Canvas<'_>, e: &EditorView, area: Rect) -> Option<Rect> {
     ui::card(c, area);
     let pad = c.px(space::XL);
     let inner = rect(
@@ -158,14 +167,18 @@ pub(super) fn draw(c: &mut Canvas<'_>, e: &EditorView, area: Rect) {
         (area.h - 2.0 * pad).max(0.0),
     );
     let m = Metrics::new(c);
-    let form = Form { e, m };
+    let form = Form {
+        e,
+        m,
+        anchor: Cell::new(None),
+    };
 
     let top = header(c, e, inner);
     let footer_top = footer(c, &form, inner);
     if let Some(text) = &e.loading {
         let cy = top + (footer_top - top) / 2.0;
         c.text_centred(inner.x, inner.w, cy, text, text::META);
-        return;
+        return None;
     }
     let bottom = footer_top - m.group;
     if e.header {
@@ -181,6 +194,17 @@ pub(super) fn draw(c: &mut Canvas<'_>, e: &EditorView, area: Rect) {
             text::META,
             Some(inner.w),
         );
+    }
+    form.anchor.get()
+}
+
+/// The open list of the focused select, under `anchor` and inside `bounds`.
+pub(super) fn dropdown(c: &mut Canvas<'_>, e: &EditorView, anchor: Rect, bounds: Rect) {
+    let Some(d) = &e.dropdown else {
+        return;
+    };
+    for (i, r) in ui::dropdown(c, anchor, d, bounds) {
+        hit(c, r, EditorHit::Option(i));
     }
 }
 
@@ -562,6 +586,7 @@ mod tests {
             saving: false,
             toml: String::new(),
             toml_error_line: None,
+            dropdown: None,
         }
     }
 

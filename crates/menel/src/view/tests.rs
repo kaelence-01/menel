@@ -1801,6 +1801,7 @@ fn settings_form() -> EditorView {
         saving: false,
         toml: "[workspace]\nname = \"echo\"\n".into(),
         toml_error_line: None,
+        dropdown: None,
     }
 }
 
@@ -2029,6 +2030,7 @@ fn the_general_form_and_its_toml_draw_side_by_side() {
             mark: None,
             error_line: None,
         },
+        dropdown: None,
     };
     general.toml.text = "[font]\nsize = 14\n".into();
     view.general = GeneralState::Ready(Box::new(general));
@@ -2269,4 +2271,57 @@ fn the_updates_switch_follows_the_setting_and_the_focus_draws_a_ring() {
     assert!(knob_x(true, None).0);
     assert!(!knob_x(false, None).0);
     assert!(knob_x(true, Some(UpdatesFocus::Switch)).1 > knob_x(true, None).1);
+}
+
+#[test]
+fn an_open_select_list_is_on_top_and_its_rows_take_the_click() {
+    let mut s = settings_view(SettingsSection::Workspaces, true);
+    if let Some(e) = s.workspaces.editor.as_mut() {
+        e.focus = EditorField::SessionShell;
+        e.dropdown = Some(DropdownView {
+            options: (0..8).map(|i| format!("shell-{i}")).collect(),
+            highlighted: 1,
+            current: 0,
+        });
+    }
+    let (frame, hits) = build(&with_settings(s), W, H, &cfg(1.0), &mut measure);
+    assert!(frame.popup.texts.iter().any(|t| t.text == "shell-7"));
+    let option = |i: usize| Hit::Editor(EditorHit::Option(i));
+    for i in 0..8 {
+        assert!(has_hit(&hits, option(i)), "row {i}");
+    }
+    // The last region that contains a point wins, as `App::hit_at` reads them.
+    let top_at = |x: f32, y: f32| {
+        hits.iter()
+            .rev()
+            .find(|h| h.rect.contains(x, y))
+            .map(|h| h.hit.clone())
+    };
+    for i in 0..8 {
+        let r = hits.iter().find(|h| h.hit == option(i)).unwrap().rect;
+        assert_eq!(top_at(r.x + r.w / 2.0, r.y + r.h / 2.0), Some(option(i)));
+    }
+}
+
+#[test]
+fn a_closed_select_has_no_list() {
+    let (frame, hits) = build(
+        &with_settings(settings_view(SettingsSection::Workspaces, true)),
+        W,
+        H,
+        &cfg(1.0),
+        &mut measure,
+    );
+    assert!(
+        !hits
+            .iter()
+            .any(|h| matches!(h.hit, Hit::Editor(EditorHit::Option(_))))
+    );
+    assert!(
+        !frame
+            .popup
+            .texts
+            .iter()
+            .any(|t| t.text.starts_with("shell-"))
+    );
 }

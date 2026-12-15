@@ -62,6 +62,48 @@ fn hello_spawn_output_exit_then_shutdown() {
 }
 
 #[test]
+fn a_missing_folder_is_named_in_the_spawn_error() {
+    let mut child = start();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let _: GuestEvent = read_frame(&mut stdout).unwrap().unwrap();
+    write_frame(
+        &mut stdin,
+        &GuestRequest::Hello {
+            version: PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    write_frame(
+        &mut stdin,
+        &GuestRequest::Spawn {
+            id: 3,
+            argv: vec!["sh".into()],
+            cwd: Some("/menel-test/no/such/folder".into()),
+            env: vec![],
+            size: Size { cols: 80, rows: 24 },
+        },
+    )
+    .unwrap();
+    let mut message = None;
+    loop {
+        match read_frame::<_, GuestEvent>(&mut stdout).unwrap().unwrap() {
+            GuestEvent::Error { message: m } => message = Some(m),
+            GuestEvent::Exited { id: 3, code } => {
+                assert_eq!(code, None);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let message = message.unwrap();
+    assert!(message.contains("/menel-test/no/such/folder"), "{message}");
+    assert!(!message.contains("cannot spawn"), "{message}");
+    write_frame(&mut stdin, &GuestRequest::Shutdown).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn version_mismatch_is_rejected() {
     let mut child = start();
     let mut stdin = child.stdin.take().unwrap();

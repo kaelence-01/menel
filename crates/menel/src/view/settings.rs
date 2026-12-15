@@ -84,26 +84,33 @@ pub(super) fn draw(c: &mut Canvas<'_>, s: &SettingsView, area: Rect) {
         return finish(c, s, area);
     }
     let (form, toml) = centre(c, s, &cols);
+    // A select's open list is drawn last, so its rows are over the TOML panel and their hit
+    // regions are found before the controls under them.
     match s.section {
         SettingsSection::Workspaces => {
             let w = &s.workspaces;
+            let mut open = None;
             if let Some(r) = form {
                 match &w.editor {
-                    Some(e) => editor::draw(c, e, r),
+                    Some(e) => open = editor::draw(c, e, r).map(|a| (e, a)),
                     None => empty_form(c, w, r),
                 }
             }
             if let Some(t) = toml {
                 toml_column(c, &w.toml, t);
             }
+            if let Some((e, anchor)) = open {
+                editor::dropdown(c, e, anchor, area);
+            }
         }
         _ => match &s.general {
             GeneralState::Ready(g) => {
-                if let Some(r) = form {
-                    general::draw(c, g, r);
-                }
+                let open = form.and_then(|r| general::draw(c, g, r));
                 if let Some(t) = toml {
                     toml_column(c, &g.toml, t);
+                }
+                if let Some(anchor) = open {
+                    general::dropdown(c, g, anchor, area);
                 }
             }
             GeneralState::Failed(message) => {
