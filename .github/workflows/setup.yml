@@ -38,6 +38,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -51,6 +52,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install MinGW and NSIS
+        # apt mirrors have hung this step for over an hour; fail fast and rerun instead.
+        timeout-minutes: 10
         run: sudo apt-get update && sudo apt-get install -y mingw-w64 nsis
 
       - name: Build menel-cli for Windows
@@ -73,6 +76,7 @@ jobs:
   smoke:
     needs: build
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
