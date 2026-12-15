@@ -73,8 +73,9 @@ de diseño*.
 
 ## Window layout
 
-There is no header band: the cards start right under the window's title bar, so the terminals
-get the height.
+There is no header band: the sidebar, the tab bar and the right column start right under the
+window's title bar, so the terminals get the height. The title bar itself is planned to become
+MENEL's top row (see *The title bar* below, ADR-0020).
 
 - The sidebar opens with the **brand band** (`size::BRAND_H`): lockup, version mark (the
   installed version only, in DIM) and workspace name. The name is dropped when the version mark
@@ -159,6 +160,31 @@ get the height.
   `"git"` feature. The status refreshes when a pane appears, when its folder changes and every 5 s
   while MENEL has the focus; an unfocused window asks for nothing. A click on the chip, in a pane
   header or on a project's summary line, opens the branch switcher of that session.
+
+### The title bar (planned: ADR-0020)
+
+Not built yet; this is the target the code follows.
+
+- **Native** (`[window] title_bar = "native"`, and every window on Linux until M6): the system's
+  title bar, always dark (`Theme::Dark`), with today's layout under it.
+- **Integrated** (the default on Windows and macOS): no system title bar. The top row spans the
+  window at `size::TITLE_BAR_H` and the sidebar and right column start under it. From the left:
+  the leading inset (`size::TRAFFIC_LIGHTS_W` for the macOS traffic lights, 0 on Windows), the
+  brand band, the project pill and tabs, the layout presets, the free space and, on Windows, the
+  caption buttons.
+- **Dragging.** The brand band and the free space move the window; at least
+  `size::TITLE_DRAG_MIN` of free space always stays. On Windows they behave as a native caption
+  (double-click maximises, right-click opens the system menu); on macOS double-click follows the
+  system setting. Tabs, presets and buttons keep their own clicks.
+- **Caption buttons** (`caption_button`, Windows only): minimise, maximise or restore, close.
+  `size::CAPTION_BUTTON_W` wide, the row's height, glyphs in SILVER, no border. Hover is a NEBULA
+  fill; close turns `CAPTION_CLOSE` (Windows' close red, the only colour outside the palette)
+  with a STAR glyph. Hovering maximise opens the Windows 11 snap layouts.
+- **Edges.** A `size::RESIZE_BAND` band around the window resizes it, except when maximised.
+- **Narrow windows.** The tabs collapse to `+N` first; the buttons and the drag space stay.
+- **Full screen** hides the buttons and the drag space.
+- The window title names the focused session (`MENEL — acl-financiero › main`) for the taskbar
+  and `Alt+Tab`.
 
 ### The branch and worktree switcher
 

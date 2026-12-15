@@ -27,6 +27,25 @@ The patch applies the suggested rect, as Microsoft documents for per-monitor DPI
 Chromium does. Upstream's computation still runs when the window is maximised or fullscreen, or
 when the app writes another size in `ScaleFactorChanged` (MENEL does not).
 
+## 3. Caption hit-testing — planned, not applied yet ([ADR-0020](../../docs/adr/0020-integrated-title-bar.md))
+
+MENEL's integrated title bar draws its own caption on an undecorated window. Upstream answers
+`WM_NCHITTEST` with the default, so the whole window is client area: no edge resize, no native
+caption drag, and no Windows 11 snap layouts flyout, which appears only when the hit test
+returns `HTMAXBUTTON`.
+
+The patch will add `WindowExtWindows::set_caption_regions` (drag rects and the minimise, maximise
+and close rects, in physical pixels of the client area), stored in the window state. With
+regions set, `WM_NCHITTEST` answers the resize band (`HTTOP`, `HTLEFT`, … unless maximised), the
+maximise rect (`HTMAXBUTTON`), the drag rects (`HTCAPTION`) and `HTCLIENT` elsewhere. Over the
+maximise rect the non-client mouse messages become the usual `CursorMoved`, `MouseInput` and
+`CursorLeft` events, and the press is not passed to `DefWindowProc` (it would paint a classic
+button). Without regions, nothing changes.
+
+Files: `src/platform/windows.rs`, `src/platform_impl/windows/window_state.rs`,
+`src/platform_impl/windows/event_loop.rs`. When applied, this section loses *planned* and the
+patch count at the top becomes three.
+
 ## Dropping it
 
 Remove `vendor/winit`, the `[patch.crates-io]` entry and the `vendor/*` exclude once winit
