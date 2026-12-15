@@ -3,6 +3,7 @@
 //! Holds the id allocator and the metadata of known sessions so ids are never reused and a
 //! restarted host can still list sessions it lost. Writes are atomic (temp file + rename).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,21 @@ pub struct StateFile {
     pub next_attention_id: u64,
     /// Known sessions, oldest first.
     pub sessions: Vec<SessionInfo>,
+    /// How each session was started, by session id, for `Restart` (ADR-0018). Absent in files
+    /// written before it; a session may have none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub launches: BTreeMap<u64, Launch>,
+}
+
+/// What a session ran, without its environment: `state.json` never holds the environment, which
+/// may carry secrets from `menel.toml` (ADR-0018 §1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Launch {
+    pub program: String,
+    pub args: Vec<String>,
+    /// The spawn's working directory, as the client asked for it.
+    #[serde(default)]
+    pub cwd: Option<String>,
 }
 
 impl StateFile {
@@ -60,6 +76,7 @@ impl Default for StateFile {
             next_agent_id: 1,
             next_attention_id: 1,
             sessions: Vec::new(),
+            launches: BTreeMap::new(),
         }
     }
 }
@@ -99,6 +116,8 @@ impl StateFile {
                 true
             }
         });
+        let kept: Vec<u64> = self.sessions.iter().map(|s| s.id.0).collect();
+        self.launches.retain(|id, _| kept.contains(id));
     }
 }
 
@@ -228,6 +247,35 @@ mod tests {
         };
         save(&dir, &state).unwrap();
         assert_eq!(load(&dir).unwrap(), state);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launches_round_trip_and_older_files_have_none() {
+        let dir = temp_dir("launch");
+        let mut state = StateFile {
+            sessions: vec![info(None)],
+            ..StateFile::default()
+        };
+        let launch = Launch {
+            program: "pwsh.exe".into(),
+            args: vec!["-NoLogo".into()],
+            cwd: Some("C:\\work".into()),
+        };
+        state.launches.insert(1, launch.clone());
+        state.launches.insert(42, launch);
+        save(&dir, &state).unwrap();
+        let loaded = load(&dir).unwrap();
+        assert_eq!(
+            loaded.launches.len(),
+            1,
+            "the launch of a gone session is trimmed"
+        );
+        assert_eq!(loaded.launches[&1].program, "pwsh.exe");
+        let mut value = serde_json::to_value(&loaded).unwrap();
+        value.as_object_mut().unwrap().remove("launches");
+        fs::write(path(&dir), value.to_string()).unwrap();
+        assert!(load(&dir).unwrap().launches.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

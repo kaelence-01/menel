@@ -23,6 +23,7 @@ it. Accepted ADRs are not rewritten; a later ADR supersedes them.
 | [0015](0015-workspace-editor.md) | Workspace editor: edit and create `menel.toml` from the UI | Proposed; the sheet (§4) superseded by ADR-0017 | Projects from the UI |
 | [0016](0016-workspace-trees-and-home.md) | Workspace trees (`parent`), a home folder for workspaces, saving open sessions as a workspace (`Adopt`) | Proposed | Projects from the UI |
 | [0017](0017-settings-tab.md) | A Settings tab (workspaces tree + form + live TOML, General) and an update chip in the command line | Proposed | Projects from the UI |
+| [0018](0018-restart-finished-sessions.md) | Restarting a finished or lost session in place (`Restart`, `SessionReplaced`, launches in `state.json`) | Proposed | Session lifecycle |
 
 ## Template
 

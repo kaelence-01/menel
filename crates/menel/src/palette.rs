@@ -68,6 +68,8 @@ pub enum Action {
     AddToWorkspaceFile {
         path: PathBuf,
     },
+    /// `Restart` of every lost session (ADR-0018).
+    RestartLost,
 }
 
 /// Result of a key press or click while the palette is open.
@@ -257,6 +259,20 @@ pub fn entries(
         entry("Update MENEL", "", EntryKind::Run(Action::InstallUpdate)),
     ]);
     list
+}
+
+/// "Restart lost sessions", first in the list, for `lost` sessions; the app adds it while there
+/// are any and the host can restart them.
+pub fn restart_lost_entry(lost: usize) -> Entry {
+    let hint = match lost {
+        1 => "1 session".to_owned(),
+        n => format!("{n} sessions"),
+    };
+    entry(
+        "Restart lost sessions",
+        &hint,
+        EntryKind::Run(Action::RestartLost),
+    )
 }
 
 /// What a folder prompt is for.

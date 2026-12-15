@@ -27,9 +27,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
 use menel_ipc::msg::git::{GitError, GitErrorKind};
 use menel_ipc::msg::{
-    BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, HostMsg, MetricsScope,
-    PROTOCOL_VERSION, ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState,
-    Size, check_group_name, check_session_name,
+    BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART,
+    HostMsg, MetricsScope, PROTOCOL_VERSION, ProjectColor, SessionId, SessionInfo, SessionKind,
+    SessionSpec, SessionState, Size, WSL_LOGIN_SHELL, check_group_name, check_session_name,
 };
 use menel_ipc::transport::Connection;
 
@@ -38,7 +38,7 @@ use crate::agents::Agents;
 use crate::backend::{Backend, BackendEvent, SessionHandle};
 use crate::git::jobs::{self, Job, Outcome, Queue};
 use crate::hostlog;
-use crate::state::{self, StateFile};
+use crate::state::{self, Launch, StateFile};
 use menel_agent::{AgentTemplate, SESSION_ENV};
 
 /// Identifier of a connected client (host-local).
@@ -230,6 +230,8 @@ struct Boot {
     requester: ClientId,
     /// The session ended before the spawn worker reported back; applied at `SpawnDone`.
     early_end: Option<End>,
+    /// The finished session this one restarts; it is replaced once the spawn succeeds.
+    replaces: Option<SessionId>,
 }
 
 /// How a session's process tree ended, as reported by its backend.
@@ -254,6 +256,12 @@ struct Session {
     /// Wall-clock time (ms) of the last `Bell` broadcast; see [`bell_due`].
     last_bell_ms: Option<u64>,
     git: Queue,
+    /// How it was started, for `Restart`; `None` for a session loaded from a `state.json` written
+    /// before launches were kept.
+    launch: Option<Launch>,
+    /// The spawn's extra environment, without `SESSION_ENV`. Kept in memory only (ADR-0018 §1):
+    /// empty for a session loaded from `state.json`.
+    env: Vec<(String, String)>,
 }
 
 /// Whether a bell at `now_ms` may be broadcast, given the time of the last one sent.
@@ -369,7 +377,9 @@ impl Core {
                 }
             })?;
         let mut sessions = BTreeMap::new();
+        let mut launches = parts.state.launches;
         for info in parts.state.sessions {
+            let launch = launches.remove(&info.id.0);
             sessions.insert(
                 info.id,
                 Session {
@@ -383,6 +393,8 @@ impl Core {
                     finished_at: Some(Instant::now()),
                     last_bell_ms: None,
                     git: Queue::default(),
+                    launch,
+                    env: Vec::new(),
                 },
             );
         }
@@ -490,6 +502,11 @@ impl Core {
             next_agent_id,
             next_attention_id,
             sessions: self.sessions.values().map(|s| s.info.clone()).collect(),
+            launches: self
+                .sessions
+                .values()
+                .filter_map(|s| Some((s.info.id.0, s.launch.clone()?)))
+                .collect(),
         };
         if let Err(e) = state::save(&self.state_dir, &file) {
             hlog!("cannot write state: {e}");
@@ -556,7 +573,11 @@ impl Core {
                     HostMsg::Hello {
                         version: PROTOCOL_VERSION,
                         host_pid: std::process::id(),
-                        features: vec![FEATURE_GIT.into(), FEATURE_ADOPT.into()],
+                        features: vec![
+                            FEATURE_GIT.into(),
+                            FEATURE_ADOPT.into(),
+                            FEATURE_RESTART.into(),
+                        ],
                     },
                 );
                 self.send_state(id);
@@ -632,6 +653,7 @@ impl Core {
             ClientMsg::GitWorktree { session, branch } => {
                 self.git_change(id, session, |client| Job::Worktree { client, branch })
             }
+            ClientMsg::Restart { session } => self.restart(id, session),
         }
     }
 
@@ -644,6 +666,31 @@ impl Core {
         for item in self.agents.attention() {
             self.deliver(id, HostMsg::Attention(item));
         }
+    }
+
+    /// `new` restarted `old`: clients put it in `old`'s place, `old`'s children move under it,
+    /// and `old` is removed as `Forget` removes it. Nothing happens when `old` is gone or running
+    /// again (forgotten or restarted by another client meanwhile).
+    fn replace(&mut self, old: SessionId, new: SessionId) {
+        let Some(s) = self.sessions.get(&old).filter(|s| !s.is_active()) else {
+            return;
+        };
+        hlog!("{} restarted as session {}", session_label(&s.info), new.0);
+        self.broadcast(HostMsg::SessionReplaced { old, new });
+        let children: Vec<SessionId> = self
+            .sessions
+            .values()
+            .filter(|c| c.info.parent == Some(old))
+            .map(|c| c.info.id)
+            .collect();
+        for c in children {
+            if let Some(child) = self.sessions.get_mut(&c) {
+                child.info.parent = Some(new);
+                let info = child.info.clone();
+                self.broadcast(HostMsg::SessionUpdated(info));
+            }
+        }
+        self.remove(old);
     }
 
     /// Removes a finished session entirely: metadata, ring, engine and its attention items.
@@ -670,6 +717,10 @@ impl Core {
                 self.client_name(client)
             ),
         }
+        self.remove(id);
+    }
+
+    fn remove(&mut self, id: SessionId) {
         self.sessions.remove(&id);
         for s in self.sessions.values_mut() {
             if s.info.parent == Some(id) {
@@ -816,7 +867,80 @@ impl Core {
 
     // ----- requests ---------------------------------------------------------------------
 
-    fn spawn(&mut self, client: ClientId, mut spec: SessionSpec) {
+    fn spawn(&mut self, client: ClientId, spec: SessionSpec) {
+        self.spawn_session(client, spec, None);
+    }
+
+    /// Starts finished session `old` again as a new session; see `ClientMsg::Restart`.
+    fn restart(&mut self, client: ClientId, old: SessionId) {
+        let Some(s) = self.sessions.get(&old) else {
+            return self.deliver(
+                client,
+                err(ErrorCode::UnknownSession, format!("no session {}", old.0)),
+            );
+        };
+        if s.is_active() {
+            return self.deliver(
+                client,
+                err(ErrorCode::BadRequest, "session is still running"),
+            );
+        }
+        let restarting = self
+            .sessions
+            .values()
+            .any(|o| o.boot.as_ref().is_some_and(|b| b.replaces == Some(old)));
+        if restarting {
+            return self.deliver(
+                client,
+                err(ErrorCode::BadRequest, "session is already restarting"),
+            );
+        }
+        let launch = match (&s.launch, &s.info.kind) {
+            (Some(l), _) => l.clone(),
+            // Started before launches were kept: a WSL session can only have been a shell.
+            (None, SessionKind::Wsl { .. }) => Launch {
+                program: WSL_LOGIN_SHELL.0.to_owned(),
+                args: WSL_LOGIN_SHELL.1.map(str::to_owned).to_vec(),
+                cwd: None,
+            },
+            (None, SessionKind::Native) => {
+                return self.deliver(
+                    client,
+                    err(
+                        ErrorCode::BadRequest,
+                        "this session was started by an older MENEL; its program is unknown",
+                    ),
+                );
+            }
+        };
+        let parent = s.info.parent.filter(|p| self.sessions.contains_key(p));
+        let spec = SessionSpec {
+            name: s.info.name.clone(),
+            kind: s.info.kind.clone(),
+            program: launch.program,
+            args: launch.args,
+            cwd: s.info.cwd.clone().or(launch.cwd),
+            env: s.env.clone(),
+            size: s.info.size,
+            group: s.info.group.clone(),
+            parent,
+            declared: s.info.declared,
+            color: s.info.color,
+        };
+        hlog!(
+            "{} restart requested by client {client} ({})",
+            session_label(&s.info),
+            self.client_name(client)
+        );
+        self.spawn_session(client, spec, Some(old));
+    }
+
+    fn spawn_session(
+        &mut self,
+        client: ClientId,
+        mut spec: SessionSpec,
+        replaces: Option<SessionId>,
+    ) {
         if self.shutdown_deadline.is_some() {
             return self.deliver(client, err(ErrorCode::Internal, "host is shutting down"));
         }
@@ -870,6 +994,17 @@ impl Core {
         }
         let id = SessionId(self.next_session);
         self.next_session += 1;
+        let launch = Launch {
+            program: spec.program.clone(),
+            args: spec.args.clone(),
+            cwd: spec.cwd.clone(),
+        };
+        let env: Vec<(String, String)> = spec
+            .env
+            .iter()
+            .filter(|(k, _)| k != SESSION_ENV)
+            .cloned()
+            .collect();
         // Lets agent hooks run `menel-cli notify` without `--session`.
         if !spec.env.iter().any(|(k, _)| k == SESSION_ENV) {
             spec.env.push((SESSION_ENV.to_owned(), id.0.to_string()));
@@ -901,10 +1036,13 @@ impl Core {
                 boot: Some(Boot {
                     requester: client,
                     early_end: None,
+                    replaces,
                 }),
                 finished_at: None,
                 last_bell_ms: None,
                 git: Queue::new(spec.cwd.clone()),
+                launch: Some(launch),
+                env,
             },
         );
         hlog!(
@@ -983,6 +1121,9 @@ impl Core {
                 s.io = Some(Io { tx, handle });
                 let info = s.info.clone();
                 self.broadcast(HostMsg::SessionCreated(info));
+                if let Some(old) = boot.replaces {
+                    self.replace(old, id);
+                }
                 self.persist();
                 if let Some(end) = boot.early_end {
                     self.finish(id, end);

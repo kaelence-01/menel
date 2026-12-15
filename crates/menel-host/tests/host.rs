@@ -18,8 +18,8 @@ use menel_ipc::SeqTracker;
 use menel_ipc::codec::{read_frame, write_frame};
 use menel_ipc::msg::git::{GitErrorKind, GitInfo};
 use menel_ipc::msg::{
-    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, HostMsg, PROTOCOL_VERSION, ProjectColor,
-    SeqCheck, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART, HostMsg, PROTOCOL_VERSION,
+    ProjectColor, SeqCheck, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
 };
 use menel_ipc::transport::Connection;
 
@@ -305,7 +305,7 @@ fn hello_and_version_mismatch() {
             features,
         } => {
             assert_eq!(version, PROTOCOL_VERSION);
-            assert_eq!(features, [FEATURE_GIT, FEATURE_ADOPT]);
+            assert_eq!(features, [FEATURE_GIT, FEATURE_ADOPT, FEATURE_RESTART]);
             assert_eq!(host_pid, std::process::id());
         }
         m => panic!("unexpected {m:?}"),
@@ -1550,6 +1550,7 @@ fn restart_marks_running_sessions_lost() {
             mk(6, SessionState::Booting),
             mk(7, SessionState::Exited(Some(0))),
         ],
+        launches: Default::default(),
     };
     state::save(&dir, &file).unwrap();
 
@@ -1724,4 +1725,135 @@ fn wsl_spawn_without_backend_fails_cleanly() {
         c.list().is_empty(),
         "failed spawns must not leave sessions behind"
     );
+}
+
+/// Collects the messages about a restart of `old` until it is removed, in arrival order.
+fn restart_events(c: &Client, old: SessionId) -> Vec<HostMsg> {
+    let mut seen = Vec::new();
+    loop {
+        let m = c.recv();
+        if let HostMsg::Error { message, .. } = &m {
+            panic!("restart failed: {message}");
+        }
+        let done = matches!(&m, HostMsg::SessionRemoved { session } if *session == old);
+        if matches!(
+            m,
+            HostMsg::SessionCreated(_)
+                | HostMsg::SessionReplaced { .. }
+                | HostMsg::SessionUpdated(_)
+                | HostMsg::SessionRemoved { .. }
+        ) {
+            seen.push(m);
+        }
+        if done {
+            return seen;
+        }
+    }
+}
+
+#[test]
+fn restart_replaces_a_finished_session_and_moves_its_children() {
+    let host = Host::start("restart");
+    let mut a = host.client("a");
+    let main = a
+        .try_spawn(SessionSpec {
+            group: Some("web".into()),
+            ..shell_spec("main")
+        })
+        .unwrap();
+    let child = a
+        .try_spawn(SessionSpec {
+            parent: Some(main.id),
+            ..shell_spec("child")
+        })
+        .unwrap();
+    kill_and_forget_keep(&mut a, main.id);
+    // Connected now, so its queue holds nothing from before the restart.
+    let b = host.client("b");
+    a.send(ClientMsg::Restart { session: main.id });
+    for c in [&a, &b] {
+        let seen = restart_events(c, main.id);
+        let HostMsg::SessionCreated(new) = &seen[0] else {
+            panic!("the new session comes first: {seen:?}");
+        };
+        assert_ne!(new.id, main.id, "ids are never reused");
+        assert_eq!(
+            (new.name.as_str(), new.group.as_deref()),
+            ("main", Some("web"))
+        );
+        assert_eq!(
+            seen[1],
+            HostMsg::SessionReplaced {
+                old: main.id,
+                new: new.id
+            }
+        );
+        assert!(seen.iter().any(|m| matches!(m,
+            HostMsg::SessionUpdated(i) if i.id == child.id && i.parent == Some(new.id))));
+        assert_eq!(
+            seen.last(),
+            Some(&HostMsg::SessionRemoved { session: main.id })
+        );
+    }
+    let listed = a.list();
+    assert!(listed.iter().all(|s| s.id != main.id));
+    let new = listed.iter().find(|s| s.name == "main").unwrap().id;
+    a.send(ClientMsg::Attach {
+        session: new,
+        from_seq: None,
+    });
+    a.input(new, &echo_cmd("restarted-ok"));
+    a.output_until(new, "restarted-ok");
+}
+
+#[test]
+fn restart_refuses_a_running_or_unknown_session() {
+    let host = Host::start("restart-refused");
+    let mut a = host.client("a");
+    let running = a.spawn_shell("busy");
+    a.send(ClientMsg::Restart {
+        session: running.id,
+    });
+    assert_eq!(expect_error(&mut a), ErrorCode::BadRequest);
+    a.send(ClientMsg::Restart {
+        session: SessionId(999),
+    });
+    assert_eq!(expect_error(&mut a), ErrorCode::UnknownSession);
+}
+
+#[test]
+fn a_lost_session_restarts_with_the_launch_kept_in_state() {
+    let dir = std::env::temp_dir().join(unique("restart-lost"));
+    let mut host = Host::start_with(unique("restart-lost"), dir.clone(), Limits::default());
+    let mut a = host.client("a");
+    let mut spec = shell_spec("kept");
+    spec.env = vec![("MENEL_TEST_SECRET".into(), "s3cret".into())];
+    let kept = a.try_spawn(spec).unwrap();
+    drop(a);
+    host.shutdown();
+
+    let text = std::fs::read_to_string(dir.join(state::STATE_FILE)).unwrap();
+    assert!(text.contains("launches"), "{text}");
+    assert!(!text.contains("s3cret"), "the environment is never written");
+    let mut file = state::load(&dir).unwrap();
+    assert_eq!(file.launches[&kept.id.0].program, shell_spec("x").program);
+    // As if the host had died with the session running, plus a native session from a host
+    // that kept no launches.
+    for s in &mut file.sessions {
+        s.state = SessionState::Running;
+    }
+    let mut old = file.sessions[0].clone();
+    old.id = SessionId(file.next_session_id);
+    old.name = "older".into();
+    file.next_session_id += 1;
+    file.sessions.push(old.clone());
+    state::save(&dir, &file).unwrap();
+
+    let host2 = Host::start_with(unique("restart-lost2"), dir.clone(), Limits::default());
+    let mut c = host2.client("c");
+    c.send(ClientMsg::Restart { session: kept.id });
+    let seen = restart_events(&c, kept.id);
+    assert!(matches!(&seen[0], HostMsg::SessionCreated(i) if i.name == "kept"));
+    c.send(ClientMsg::Restart { session: old.id });
+    assert_eq!(expect_error(&mut c), ErrorCode::BadRequest);
 }
