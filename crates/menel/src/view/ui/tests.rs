@@ -37,12 +37,12 @@ fn card_is_an_obsidian_surface_without_a_border() {
 }
 
 #[test]
-fn section_heading_is_uppercase_without_a_divider() {
+fn section_heading_is_in_sentence_case_without_a_divider() {
     let mut m = measure;
     let mut c = Canvas::new(1.0, VOID, &mut m);
     let band = section_heading(&mut c, area(300.0, 200.0), "Sessions");
     assert_eq!(band.h, size::SECTION_H);
-    assert_eq!(c.frame.texts[0].text, "SESSIONS");
+    assert_eq!(c.frame.texts[0].text, "Sessions");
     assert!(c.frame.rects.is_empty());
 }
 
@@ -269,7 +269,7 @@ fn catalogue_shows_every_status_and_role() {
         );
     }
     for label in [
-        "Working", "Waiting", "Failed", "Ended", "MENEL", "STATUS", "AF",
+        "Working", "Waiting", "Failed", "Ended", "MENEL", "Status", "AF",
     ] {
         assert!(c.frame.texts.iter().any(|t| t.text == label), "{label}");
     }
@@ -816,7 +816,7 @@ fn catalogue_has_a_form_card() {
     let mut m = measure;
     let mut c = Canvas::new(1.0, VOID, &mut m);
     catalogue(&mut c, area(1440.0, 1420.0));
-    for label in ["FORM", "Name", "my-project", "Auto", "▾", "×"] {
+    for label in ["Form", "Name", "my-project", "Auto", "▾", "×"] {
         assert!(c.frame.texts.iter().any(|t| t.text == label), "{label}");
     }
     assert!(

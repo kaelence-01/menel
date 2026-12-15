@@ -168,8 +168,10 @@ pub mod text {
     pub const LABEL: Style = Style::new(12.0, FontRole::Ui, FontWeight::Medium, STAR);
     /// Secondary lines: kinds, ages, hints.
     pub const META: Style = Style::new(11.0, FontRole::Ui, FontWeight::Regular, SILVER);
-    /// Card section titles; components write them in capitals.
-    pub const SECTION: Style =
+    /// Section titles of panels and forms, written as given, in sentence case (ADR-0019 §7).
+    pub const SECTION: Style = Style::new(12.0, FontRole::Ui, FontWeight::Medium, SILVER);
+    /// A short navigation label in capitals, tracked out: the palette's prompt.
+    pub const PROMPT: Style =
         Style::new(11.0, FontRole::Ui, FontWeight::Semibold, SILVER).tracked(0.06);
     /// Numbers and identifiers: CPU, memory, counts, shells, paths, shortcuts.
     pub const DATA: Style = Style::new(11.0, FontRole::Mono, FontWeight::Regular, STAR);

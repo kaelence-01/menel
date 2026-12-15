@@ -551,6 +551,7 @@ impl GeneralForm {
                 scroll,
                 mark: None,
                 error_line: None,
+                stale: false,
             },
             dropdown: self.dropdown.as_ref().map(Dropdown::view),
         }

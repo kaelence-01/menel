@@ -397,7 +397,7 @@ fn focused_pane_has_the_soft_focus_line_and_labels() {
             .any(|r| r.border.map(|b| b.color) == Some(c))
     };
     assert!(ring(theme::FOCUS_SOFT));
-    assert!(frame.texts.iter().any(|t| t.text == "PROJECTS"));
+    assert!(frame.texts.iter().any(|t| t.text == "Projects"));
     assert!(frame.texts.iter().any(|t| t.text == "Attaching…"));
     assert!(frame.texts.iter().any(|t| t.text == "claude"));
 }
@@ -638,7 +638,7 @@ fn sidebar_scrolled_shows_both_markers_and_starts_at_offset() {
         text_with(&frame, "▼"),
         Some(format!("▼ {} more", 40 - 10 - shown.len()))
     );
-    assert!(frame.texts.iter().any(|t| t.text == "PROJECTS"));
+    assert!(frame.texts.iter().any(|t| t.text == "Projects"));
 }
 
 #[test]
@@ -1590,7 +1590,7 @@ fn switcher_rows_are_hits_and_only_the_selected_row_has_the_tab_button() {
         1
     );
     let texts: Vec<&str> = frame.popup.texts.iter().map(|t| t.text.as_str()).collect();
-    assert!(texts.contains(&"LOCAL") && texts.contains(&"REMOTE"));
+    assert!(texts.contains(&"Local") && texts.contains(&"Remote"));
     assert!(texts.contains(&"Open as tab"));
     assert_eq!(
         hits.iter().filter(|h| h.hit == Hit::PaletteDismiss).count(),
@@ -1803,6 +1803,8 @@ fn settings_form() -> EditorView {
         saving: false,
         toml: "[workspace]\nname = \"echo\"\n".into(),
         toml_error_line: None,
+        toml_stale: false,
+        problem: None,
         dropdown: None,
     }
 }
@@ -1834,6 +1836,7 @@ fn settings_view(section: SettingsSection, focused: bool) -> SettingsView {
                 scroll: 0,
                 mark: None,
                 error_line: None,
+                stale: false,
             },
         },
         updates: UpdatesView::default(),
@@ -2031,6 +2034,7 @@ fn the_general_form_and_its_toml_draw_side_by_side() {
             scroll: 0,
             mark: None,
             error_line: None,
+            stale: false,
         },
         dropdown: None,
     };
@@ -2098,6 +2102,17 @@ fn the_tree_rows_have_a_handle_and_the_drop_target_is_drawn() {
         has_preview(&dragging),
         "the Into target shows the drop preview"
     );
+}
+
+#[test]
+fn a_stale_toml_column_says_it_shows_the_last_valid_version() {
+    let cfg = cfg(1.0);
+    let mut view = settings_view(SettingsSection::Workspaces, true);
+    view.workspaces.toml.stale = true;
+    let (frame, _) = build(&with_settings(view), 1800.0, H, &cfg, &mut measure);
+    let texts = texts_of(&frame);
+    assert!(texts.contains(&"last valid version"));
+    assert!(!texts.contains(&"live"));
 }
 
 #[test]

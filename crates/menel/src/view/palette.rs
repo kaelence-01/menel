@@ -129,7 +129,7 @@ pub(super) fn input_line(
     let inner = (w - 2.0 * pad).max(0.0);
     let mut tx = x + pad;
     let prompt = prompt.to_uppercase();
-    tx += c.text(tx, cy, &prompt, text::SECTION.color(CYAN), Some(inner)) + c.px(space::L);
+    tx += c.text(tx, cy, &prompt, text::PROMPT.color(CYAN), Some(inner)) + c.px(space::L);
     let room = (x + w - pad - tx).max(0.0);
     let caret_x = if query.is_empty() {
         c.text(tx, cy, placeholder, text::META, Some(room));

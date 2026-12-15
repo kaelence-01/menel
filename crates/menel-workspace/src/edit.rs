@@ -282,14 +282,18 @@ fn read_validated(
     Ok((doc, warnings, stamp))
 }
 
-/// A name for a workspace in `dir`: the folder name lowercased, with every run of characters
-/// outside `[a-z0-9._-]` turned into `-`, leading symbols dropped and at most 32 characters.
-/// `workspace` when nothing is left.
+/// A name for a workspace in `dir`: the [`slug`] of the folder name, or `workspace` when it has
+/// none.
 pub fn suggest_name(dir: &Path) -> String {
-    let raw = dir
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    dir.file_name()
+        .and_then(|n| slug(&n.to_string_lossy()))
+        .unwrap_or_else(|| "workspace".to_string())
+}
+
+/// `raw` as a valid name: lowercased, every run of characters outside `[a-z0-9._-]` turned into
+/// `-`, leading symbols dropped and at most 32 characters. `None` when nothing is left.
+pub fn slug(raw: &str) -> Option<String> {
+    let raw = raw.to_lowercase();
     let mut out = String::new();
     for c in raw.chars() {
         let ok = c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-');
@@ -302,11 +306,7 @@ pub fn suggest_name(dir: &Path) -> String {
     let trimmed = out.trim_start_matches(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()));
     let name: String = trimmed.chars().take(32).collect();
     let name = name.trim_end_matches(['-', '.', '_']);
-    if valid_name(name) {
-        name.to_string()
-    } else {
-        "workspace".to_string()
-    }
+    valid_name(name).then(|| name.to_string())
 }
 
 // ----- reading -------------------------------------------------------------------------------

@@ -16,11 +16,11 @@ use crate::palette::Palette;
 use crate::settings::session_block_lines;
 use crate::view::vm::{
     AttentionRow, CPU_HISTORY, ChoiceView, Dot, DropdownView, EditorField, EditorView,
-    GeneralField, GeneralState, GeneralView, GitChip, HostStatus, PaletteItem, PaletteView,
-    PaneView, ProjectForm, ProjectView, ReleaseInfo, ResourceRow, RestartFields, SessionForm,
-    SessionItem, SessionRow, SettingsSection, SettingsView, StatusKind, StatusLine, TabBarView,
-    TabView, TomlPanel, TreeDrag, TreeZone, UpdateState, UpdateView, UpdatesFocus, UpdatesView,
-    ViewConfig, ViewModel, WorkspaceRow, WorkspacesView, monogram, session_label,
+    FieldProblem, GeneralField, GeneralState, GeneralView, GitChip, HostStatus, PaletteItem,
+    PaletteView, PaneView, ProjectForm, ProjectView, ReleaseInfo, ResourceRow, RestartFields,
+    SessionForm, SessionItem, SessionRow, SettingsSection, SettingsView, StatusKind, StatusLine,
+    TabBarView, TabView, TomlPanel, TreeDrag, TreeZone, UpdateState, UpdateView, UpdatesFocus,
+    UpdatesView, ViewConfig, ViewModel, WorkspaceRow, WorkspacesView, monogram, session_label,
 };
 use crate::view::{self, pane_rects};
 
@@ -709,6 +709,7 @@ fn settings_updates_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &The
                 scroll: 0,
                 mark: None,
                 error_line: None,
+                stale: false,
             },
         },
     );
@@ -871,7 +872,7 @@ fn workspace_scene(
         sessions[1].error = true;
         sessions[1].name = "agent".into();
         let status = StatusLine {
-            text: "duplicate session name `agent`".into(),
+            text: "Fix the field in red to save.".into(),
             kind: StatusKind::Error,
         };
         (EditorField::SessionName, 5, status, String::new())
@@ -909,6 +910,11 @@ fn workspace_scene(
         saving: false,
         toml: ACL_TOML.into(),
         toml_error_line: error.then_some(11),
+        toml_stale: error,
+        problem: error.then(|| FieldProblem {
+            field: EditorField::SessionName,
+            text: "Another session already has this name.".into(),
+        }),
         dropdown: None,
     };
     let toml = TomlPanel {
@@ -917,6 +923,7 @@ fn workspace_scene(
         scroll: 0,
         mark: session_block_lines(ACL_TOML, "api"),
         error_line: editor.toml_error_line,
+        stale: editor.toml_stale,
     };
     let rows = vec![
         ws_row("acl-financiero", ProjectColor::Violet, 2),
@@ -1028,6 +1035,8 @@ fn settings_workspaces(drag: Option<TreeDrag>, dropdown: Option<DropdownView>) -
         saving: false,
         toml: ECHO_TOML.into(),
         toml_error_line: None,
+        toml_stale: false,
+        problem: None,
         dropdown,
     };
     let workspaces = WorkspacesView {
@@ -1044,6 +1053,7 @@ fn settings_workspaces(drag: Option<TreeDrag>, dropdown: Option<DropdownView>) -
             scroll: 0,
             mark: session_block_lines(ECHO_TOML, "api-financiero"),
             error_line: None,
+            stale: false,
         },
         editor: Some(editor),
     };
@@ -1084,6 +1094,7 @@ fn settings_general_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &The
             scroll: 0,
             mark: None,
             error_line: None,
+            stale: false,
         },
         dropdown: None,
     };
@@ -1099,6 +1110,7 @@ fn settings_general_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &The
                 scroll: 0,
                 mark: None,
                 error_line: None,
+                stale: false,
             },
         },
     );
