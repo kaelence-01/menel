@@ -5,7 +5,7 @@ type: docs
 author: Marcos Ramos
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.4.0
 ---
 
 # Visual roadmap

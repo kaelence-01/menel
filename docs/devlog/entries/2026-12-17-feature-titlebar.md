@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude:orchestrator, claude-sonnet:T2-menel-window, claude-sonnet:T3-winit-patch
 pr: pending
-version: unreleased
+version: v0.4.0
 ---
 
 # Integrated title bar (ADR-0020)
