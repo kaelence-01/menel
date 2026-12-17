@@ -77,6 +77,31 @@ impl Default for Color {
 
 /// Describes how the corners of a window should look like.
 ///
+/// MENEL patch: a rectangle of the client area, in physical pixels, for [`CaptionRegions`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CaptionRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// MENEL patch: the parts of an app-drawn title bar that Windows must treat as a native caption,
+/// for [`WindowExtWindows::set_caption_regions`]. Coordinates are physical pixels of the client
+/// area.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+pub struct CaptionRegions {
+    /// Areas that move the window as a caption does (`HTCAPTION`): drag, double-click to
+    /// maximise, right-click for the system menu.
+    pub drag: Vec<CaptionRect>,
+    /// The app's maximise button (`HTMAXBUTTON`), so Windows 11 shows the snap layouts flyout.
+    /// The app still draws it and handles its click.
+    pub maximize: Option<CaptionRect>,
+    /// Thickness in physical pixels of the band along the window edges that resizes it; 0 for
+    /// none. Not used while the window is maximised or full screen.
+    pub resize_band: u32,
+}
+
 /// For a detailed explanation, see [`DWM_WINDOW_CORNER_PREFERENCE docs`].
 ///
 /// [`DWM_WINDOW_CORNER_PREFERENCE docs`]: https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_window_corner_preference
@@ -303,6 +328,11 @@ pub trait WindowExtWindows {
     /// Supported starting with Windows 11 Build 22000.
     fn set_corner_preference(&self, preference: CornerPreference);
 
+    /// MENEL patch: the regions of an app-drawn title bar on an undecorated window, answered from
+    /// `WM_NCHITTEST`. `None` (the default) keeps upstream's hit testing. Send them again
+    /// whenever the layout or the scale factor changes.
+    fn set_caption_regions(&self, regions: Option<CaptionRegions>);
+
     /// Get the raw window handle for this [`Window`] without checking for thread affinity.
     ///
     /// Window handles in Win32 have a property called "thread affinity" that ties them to their
@@ -405,6 +435,11 @@ impl WindowExtWindows for Window {
     #[inline]
     fn set_corner_preference(&self, preference: CornerPreference) {
         self.window.set_corner_preference(preference)
+    }
+
+    #[inline]
+    fn set_caption_regions(&self, regions: Option<CaptionRegions>) {
+        self.window.set_caption_regions(regions)
     }
 
     #[cfg(feature = "rwh_06")]

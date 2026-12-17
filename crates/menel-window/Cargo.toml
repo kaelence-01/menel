@@ -1,0 +1,18 @@
+[package]
+name = "menel-window"
+description = "Window frame and title bar integration for MENEL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+winit = "0.30"
+
+[dev-dependencies]
+# The caption spike example draws its bar with the app's renderer.
+menel-render = { path = "../menel-render" }
