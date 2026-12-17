@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude
 pr: pending
-version: unreleased
+version: v0.4.0
 ---
 
 # Faster uninstall

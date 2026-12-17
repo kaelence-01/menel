@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude:orchestrator, claude-sonnet:T4-config, claude-sonnet:T5-view, claude-sonnet:T6-app
 pr: pending
-version: unreleased
+version: v0.4.0
 ---
 
 # Integrated title bar: step 2 (ADR-0020)

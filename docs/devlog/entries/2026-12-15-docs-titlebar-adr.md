@@ -5,7 +5,7 @@ type: docs
 author: Marcos Ramos
 agents: claude
 pr: pending
-version: unreleased
+version: v0.4.0
 ---
 
 # ADR-0020: integrated title bar
