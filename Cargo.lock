@@ -1389,6 +1389,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "menel-window"
+version = "0.3.1"
+dependencies = [
+ "menel-render",
+ "winit",
+]
+
+[[package]]
 name = "menel-workspace"
 version = "0.3.1"
 dependencies = [

@@ -5,7 +5,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-ALLOWED=(menel-pty menel-proc menel-ipc menel-bench menel-guest)
+ALLOWED=(menel-pty menel-proc menel-ipc menel-bench menel-guest menel-window)
 # Matches cfg(...), cfg!(...) and cfg_attr(...) mentioning an OS predicate anywhere inside,
 # including nested forms such as cfg(any(windows, unix)) or cfg(not(target_os = "linux")),
 # plus target-specific dependency tables in Cargo.toml.

@@ -3511,6 +3511,8 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let mut attrs = Window::default_attributes()
             .with_title("MENEL")
+            // MENEL has no light theme: without this, Windows in light mode draws a white caption.
+            .with_theme(Some(winit::window::Theme::Dark))
             .with_inner_size(LogicalSize::new(1440.0, 900.0))
             .with_min_inner_size(LogicalSize::new(900.0, 560.0));
         match winit::window::Icon::from_rgba(menel_render::icons::app_icon(64), 64, 64) {

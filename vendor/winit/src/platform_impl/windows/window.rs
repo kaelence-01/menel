@@ -50,7 +50,7 @@ use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
 use crate::icon::Icon;
-use crate::platform::windows::{BackdropType, Color, CornerPreference};
+use crate::platform::windows::{BackdropType, CaptionRegions, Color, CornerPreference};
 use crate::platform_impl::platform::dark_mode::try_theme;
 use crate::platform_impl::platform::definitions::{
     CLSID_TaskbarList, IID_ITaskbarList, IID_ITaskbarList2, ITaskbarList, ITaskbarList2,
@@ -979,6 +979,12 @@ impl Window {
         let mut buf = vec![0; len as usize];
         unsafe { GetWindowTextW(self.window, buf.as_mut_ptr(), len) };
         util::decode_wide(&buf).to_string_lossy().to_string()
+    }
+
+    /// MENEL patch: see `WindowExtWindows::set_caption_regions`.
+    #[inline]
+    pub fn set_caption_regions(&self, regions: Option<CaptionRegions>) {
+        self.window_state_lock().caption_regions = regions;
     }
 
     #[inline]
