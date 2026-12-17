@@ -31,6 +31,12 @@ and input latency per session. Running them is **optional** and never blocks a m
 - Already measured: the latency probe floor (~11 ms p50 at 144 Hz) and Suite C. `/mnt/c` is
   ~200–1000× slower than the Linux filesystem for git, search and file enumeration.
 
+## Track — visual polish
+
+The rest of the visual redesign (ADR-0019, ADR-0020) is planned in phases V0–V8 in the
+[visual roadmap](product/visual-roadmap.md). V0–V6 run alongside M4 and never block its gate;
+V7 (keyboard and accessibility) and V8 (refinement) finish before M6.
+
 ## M0 checklist
 
 - [x] Cargo workspace with the planned crates
