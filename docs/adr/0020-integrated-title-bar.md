@@ -169,13 +169,14 @@ devlog entry of the branch grows with each one.
 
 - New `crates/menel-window` (workspace member, no dependency but `winit`):
   - `pub enum TitleBar { Integrated, Native }`;
-  - `pub struct CaptionRegions { drag: Vec<Rect>, minimize: Rect, maximize: Rect, close: Rect }`
-    in physical pixels of the client area;
+  - `pub struct CaptionRegions { drag: Vec<Rect>, maximize: Option<Rect>, resize_band: f32 }` in
+    physical pixels of the client area. As built: Windows needs only the drag areas, the maximise
+    button (for the snap flyout) and the resize band; minimise and close are plain client clicks;
   - `pub fn attributes(attrs: WindowAttributes, bar: TitleBar) -> WindowAttributes`: dark theme
     always; for `Integrated`, no decorations, undecorated shadow and NEBULA border on Windows,
     transparent title bar / hidden title / full-size content view on macOS; unchanged elsewhere;
-  - `pub fn set_caption_regions(window: &Window, regions: &CaptionRegions)`: the patch's call on
-    Windows, nothing elsewhere;
+  - `pub fn set_caption_regions(window: &Window, bar: TitleBar, regions: Option<&CaptionRegions>)`:
+    the patch's call on Windows with an integrated bar, nothing elsewhere; `None` clears them;
   - `pub fn draws_caption_buttons(bar: TitleBar) -> bool` and
     `pub fn leading_inset(bar: TitleBar) -> f32` (logical px: `TRAFFIC_LIGHTS_W` on macOS
     integrated, 0 elsewhere), so the view never asks which OS it runs on.
@@ -193,6 +194,8 @@ devlog entry of the branch grows with each one.
 - `crates/menel-window/examples/caption_spike.rs`: a bare window with a drawn bar, for the four
   gate checks above on Windows 11. Record the result in the devlog entry. If the gate fails,
   stop and amend this ADR.
+- Result (2026-12-17): the owner ran the spike on Windows 11 and all four checks passed (snap
+  flyout, native drag and resize, two monitors of different scale, maximised work area).
 
 ### T4 — Configuration
 
@@ -205,10 +208,11 @@ devlog entry of the branch grows with each one.
 ### T5 — View
 
 - `view/theme.rs`: the tokens listed in *Consequences*.
-- `view/ui/mod.rs`: `caption_button(c, r, kind, hovered, pressed)` with `CaptionKind
-  { Minimize, Maximize, Restore, Close }`; glyphs in `menel-render` icons.
+- `view/ui/mod.rs`: `caption_button(c, r, kind, maximized, hovered)` with `CaptionKind
+  { Minimize, Maximize, Close }`. As built: restore is the maximise button drawn with two
+  outlines when `maximized`, and the glyphs are drawn from rects and the "×" text, not icons.
 - `view/vm.rs`: `ViewConfig` gets `title_bar: TitleBarView { integrated, buttons, leading_inset,
-  maximized }`; new hits `Hit::Caption(CaptionKind)` and `Hit::TitleDrag`.
+  maximized, fullscreen, hover }`; new hits `Hit::Caption(CaptionKind)` and `Hit::TitleDrag`.
 - `view/mod.rs`: with an integrated bar, `tab_bar_rect` spans the window at `TITLE_BAR_H`, the
   sidebar and the right column start under it, `layout_area` follows. Native keeps today's
   layout.
