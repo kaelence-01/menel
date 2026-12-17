@@ -14,11 +14,15 @@ pub(crate) fn px(v: f32, scale: f32) -> f32 {
 /// Regions of the window.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Regions {
+    /// The integrated title bar, across the window.
+    pub title: Option<Rect>,
+    /// Where the brand goes in the integrated title bar: over the sidebar, after the inset.
+    pub brand: Option<Rect>,
     pub sidebar: Rect,
     pub right: Option<Rect>,
-    /// The project tab bar: the top of the centre column.
+    /// The project tab bar: the top of the centre column, or its part of the title bar.
     pub tabs: Rect,
-    /// Where the panes go, below the tab bar and a gap.
+    /// Where the panes go, below the tab bar and a gap (below the title bar when integrated).
     pub centre: Rect,
     pub status: Rect,
 }
@@ -32,12 +36,24 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     }
 }
 
+/// The caption buttons, flush in the top-right corner: minimise, maximise, close.
+pub(crate) fn caption_rects(width: f32, cfg: &ViewConfig) -> [Rect; 3] {
+    let (w, h) = (
+        px(size::CAPTION_BUTTON_W, cfg.scale),
+        px(size::TITLE_BAR_H, cfg.scale),
+    );
+    [2.0, 1.0, 0.0].map(|n| rect(width - (n + 1.0) * w, 0.0, w, h))
+}
+
 /// Splits the window into the full-width command line at the bottom and above it the body:
 /// sidebar card, centre and optional right card, `size::GAP` apart and from the window edge.
+/// With an integrated title bar the body starts under the bar and the tab bar sits in it.
 pub(crate) fn regions(width: f32, height: f32, show_right: bool, cfg: &ViewConfig) -> Regions {
     let s = cfg.scale;
+    let tb = cfg.title_bar;
     let gap = px(size::GAP, s);
     let st = px(size::STATUS_H, s);
+    let bar_h = px(size::TITLE_BAR_H, s);
     let (sw, rw) = (
         px(size::SIDEBAR_W, s),
         if show_right {
@@ -46,22 +62,50 @@ pub(crate) fn regions(width: f32, height: f32, show_right: bool, cfg: &ViewConfi
             0.0
         },
     );
-    let (top, body_h) = (gap, height - st - 2.0 * gap);
+    let top = if tb.integrated { bar_h + gap } else { gap };
+    let body_h = height - st - top - gap;
     let right = show_right.then(|| rect(width - gap - rw, top, rw, body_h));
     let centre_x = gap + sw + gap;
     let centre_right = right.map_or(width - gap, |r| r.x - gap);
-    let centre_w = centre_right - centre_x;
     let tabs_h = px(size::TAB_BAR_H, s);
-    Regions {
-        sidebar: rect(gap, top, sw, body_h),
-        right,
-        tabs: rect(centre_x, top, centre_w, tabs_h),
-        centre: rect(
+    let (title, brand, tabs, centre);
+    if tb.integrated {
+        // The tabs give way before the free drag space and the caption buttons do.
+        let buttons = if tb.buttons && !tb.fullscreen {
+            3.0 * px(size::CAPTION_BUTTON_W, s)
+        } else {
+            0.0
+        };
+        let drag = if tb.fullscreen {
+            0.0
+        } else {
+            px(size::TITLE_DRAG_MIN, s)
+        };
+        let tabs_right = centre_right.min(width - buttons - drag);
+        let brand_x = gap.max(px(tb.leading_inset, s));
+        title = Some(rect(0.0, 0.0, width, bar_h));
+        brand = Some(rect(brand_x, 0.0, gap + sw - brand_x, bar_h));
+        tabs = rect(centre_x, 0.0, tabs_right - centre_x, bar_h);
+        centre = rect(centre_x, top, centre_right - centre_x, body_h);
+    } else {
+        let centre_w = centre_right - centre_x;
+        title = None;
+        brand = None;
+        tabs = rect(centre_x, top, centre_w, tabs_h);
+        centre = rect(
             centre_x,
             top + tabs_h + gap,
             centre_w,
             body_h - tabs_h - gap,
-        ),
+        );
+    }
+    Regions {
+        title,
+        brand,
+        sidebar: rect(gap, top, sw, body_h),
+        right,
+        tabs,
+        centre,
         status: rect(0.0, height - st, width, st),
     }
 }

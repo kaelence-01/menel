@@ -30,6 +30,9 @@ pub const WORKING: Rgba = Rgba::hex(0x5DB5A8);
 pub const WAITING: Rgba = Rgba::hex(0xE3B55B);
 pub const DONE: Rgba = Rgba::hex(0x6CC28E);
 pub const FAILED: Rgba = Rgba::hex(0xE0767A);
+/// Hover fill of the title bar's close button: Windows' own close red, the one colour outside the
+/// palette (ADR-0020).
+pub const CAPTION_CLOSE: Rgba = Rgba::hex(0xC42B1C);
 /// Idle reads as secondary text, so it follows SILVER.
 pub const IDLE: Rgba = SILVER;
 /// Project palette (ADR-0012 §5): identifies a project's monogram and pane edge. Each entry keeps
@@ -74,6 +77,18 @@ pub mod radius {
 pub mod size {
     /// The band at the top of the sidebar with the lockup, the version mark and the workspace.
     pub const BRAND_H: f32 = 44.0;
+    /// The integrated title bar: a full-width row at the top of the window (ADR-0020).
+    pub const TITLE_BAR_H: f32 = 36.0;
+    /// Free space of the title bar that always stays, so the window can be moved.
+    pub const TITLE_DRAG_MIN: f32 = 48.0;
+    /// A caption button (minimise, maximise, close); the height is the bar's.
+    pub const CAPTION_BUTTON_W: f32 = 46.0;
+    /// The glyph of a caption button.
+    pub const CAPTION_GLYPH: f32 = 10.0;
+    /// How far the back square of the restore glyph sticks out.
+    pub const CAPTION_RESTORE_OFFSET: f32 = 2.0;
+    /// The band along the window edge that resizes it; the app sends it to Windows.
+    pub const RESIZE_BAND: f32 = 6.0;
     /// The command line at the bottom of the window.
     pub const STATUS_H: f32 = 30.0;
     pub const SIDEBAR_W: f32 = 240.0;

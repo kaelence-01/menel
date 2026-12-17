@@ -1258,6 +1258,7 @@ dependencies = [
  "menel-proc",
  "menel-render",
  "menel-update",
+ "menel-window",
  "menel-workspace",
  "serde",
  "serde_json",

@@ -10,12 +10,13 @@ use super::ui::{self, ButtonKind};
 use super::vm::{Dot, GeneralField, GeneralView, Hit, SettingsHit, StatusKind};
 
 const RESTART: &str = "Applies after restart";
+const TITLE_BAR_HINT: &str = "Applies the next time MENEL starts.";
 
 fn hit(c: &mut Canvas<'_>, r: Rect, f: GeneralField) {
     c.hit(r, Hit::Settings(SettingsHit::General(f)));
 }
 
-/// Draws the form card over `area`. Returns where the shell select is while its list is open,
+/// Draws the form card over `area`. Returns where the select is while its list is open,
 /// for [`dropdown`].
 pub(super) fn draw(c: &mut Canvas<'_>, g: &GeneralView, area: Rect) -> Option<Rect> {
     ui::card(c, area);
@@ -31,7 +32,7 @@ pub(super) fn draw(c: &mut Canvas<'_>, g: &GeneralView, area: Rect) -> Option<Re
     fields(c, g, inner.x, top, inner.w, footer_top - c.px(space::L))
 }
 
-/// The open list of the shell select, under `anchor` and inside `bounds`.
+/// The open list of a select, under `anchor` and inside `bounds`.
 pub(super) fn dropdown(c: &mut Canvas<'_>, g: &GeneralView, anchor: Rect, bounds: Rect) {
     let Some(d) = &g.dropdown else {
         return;
@@ -82,7 +83,8 @@ fn text_field(c: &mut Canvas<'_>, g: &GeneralView, r: Rect, f: GeneralField, v: 
     hit(c, r, f);
 }
 
-/// The fields down to `bottom`. Returns the shell select while its list is open.
+/// The fields down to `bottom`. Returns the focused select (shell or title bar) while its list is
+/// open.
 fn fields(
     c: &mut Canvas<'_>,
     g: &GeneralView,
@@ -140,6 +142,26 @@ fn fields(
         }
     };
     let (cx, cy) = at(3);
+    let r = labelled(c, cx, cy, col_w, "Title bar", g.restart.title_bar);
+    if !g.restart.title_bar {
+        let line = c.px(size::FORM_LINE_H);
+        c.text_right(
+            cx + col_w,
+            cy + line / 2.0,
+            TITLE_BAR_HINT,
+            text::META.color(DIM),
+        );
+    }
+    ui::select(
+        c,
+        r,
+        &g.title_bar.label,
+        g.focus == GeneralField::TitleBar,
+        false,
+    );
+    hit(c, r, GeneralField::TitleBar);
+    let title_bar_at = r;
+    let (cx, cy) = at(4);
     let r = labelled(c, cx, cy, col_w, "Editor command", false);
     text_field(
         c,
@@ -150,7 +172,7 @@ fn fields(
         &g.editor_hint,
     );
 
-    let below = y0 + if two { 2.0 } else { 4.0 } * step;
+    let below = y0 + if two { 3.0 } else { 5.0 } * step;
     let title = ui::group_title(c, x, below, w, "Behaviour");
     let mut sy = title.y + title.h + c.px(space::M);
     let row_h = c.px(size::FIELD_H);
@@ -181,7 +203,12 @@ fn fields(
         hit(c, rect(x, sy, (lx + tw - x).max(sw.w), row_h), field);
         sy += row_h + c.px(space::XS);
     }
-    g.dropdown.is_some().then_some(shell_at)
+    let open_at = if g.focus == GeneralField::TitleBar {
+        title_bar_at
+    } else {
+        shell_at
+    };
+    g.dropdown.is_some().then_some(open_at)
 }
 
 /// The status line and the buttons. Returns the top of the footer.
@@ -261,10 +288,16 @@ mod tests {
             check_updates: true,
             editor_command: String::new(),
             editor_hint: "nano".into(),
+            title_bar: ChoiceView {
+                label: "Integrated".into(),
+                other: None,
+                error: false,
+            },
             restart: RestartFields {
                 font_family: true,
                 font_size: false,
                 shell: false,
+                title_bar: false,
             },
             status: StatusLine {
                 text: "Not saved".into(),
@@ -312,6 +345,7 @@ mod tests {
             GeneralField::FontFamily,
             GeneralField::FontSize,
             GeneralField::Shell,
+            GeneralField::TitleBar,
             GeneralField::EditorCommand,
             GeneralField::WarnMultiline,
             GeneralField::CopyOnSelect,
@@ -321,6 +355,7 @@ mod tests {
         }
         assert!(d.hits.contains(&SettingsHit::GeneralSave));
         assert_eq!(d.texts.iter().filter(|t| *t == RESTART).count(), 1);
+        assert!(d.texts.iter().any(|t| t == TITLE_BAR_HINT));
         assert!(d.texts.iter().any(|t| t == "nano"), "the placeholder");
         assert!(d.texts.iter().any(|t| t == "Not saved"));
     }

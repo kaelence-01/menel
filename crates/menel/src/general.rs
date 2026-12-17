@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use menel_window::TitleBar;
+
 use crate::config::{self, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::config_edit::{ConfigDoc, General, Saved};
 use crate::dropdown::{self, Dropdown, Step};
@@ -18,7 +20,7 @@ use crate::follow::{self, Follow};
 use crate::input::{Key, Mods};
 use crate::open_pane::is_wsl_shell;
 use crate::view::vm::{
-    GeneralField, GeneralView, RestartFields, StatusKind, StatusLine, TomlPanel,
+    ChoiceView, GeneralField, GeneralView, RestartFields, StatusKind, StatusLine, TomlPanel,
 };
 
 /// What a key or a click did that the app must act on.
@@ -63,7 +65,7 @@ pub struct GeneralForm {
     io_error: Option<String>,
     toml: String,
     toml_error: Option<String>,
-    /// The open list of the shell select.
+    /// The open list of the focused select: the shell or the title bar.
     dropdown: Option<Dropdown>,
 }
 
@@ -72,6 +74,20 @@ fn size_text_of(size: Option<f32>) -> String {
         None => String::new(),
         Some(s) if s.fract() == 0.0 => format!("{s:.0}"),
         Some(s) => s.to_string(),
+    }
+}
+
+/// The frame a `title_bar` setting gives: an absent key is the platform default.
+fn effective(t: Option<TitleBar>) -> TitleBar {
+    t.unwrap_or_else(TitleBar::platform_default)
+}
+
+const TITLE_BARS: [TitleBar; 2] = [TitleBar::Integrated, TitleBar::Native];
+
+fn title_bar_label(t: TitleBar) -> &'static str {
+    match t {
+        TitleBar::Integrated => "Integrated",
+        TitleBar::Native => "Native",
     }
 }
 
@@ -196,6 +212,7 @@ impl GeneralForm {
             font_size: d.font_size.unwrap_or(DEFAULT_FONT_SIZE)
                 != r.font_size.unwrap_or(DEFAULT_FONT_SIZE),
             shell: clean(&d.shell) != clean(&r.shell),
+            title_bar: effective(d.title_bar) != effective(r.title_bar),
         }
     }
 
@@ -289,6 +306,7 @@ impl GeneralForm {
         if is_other(self.draft.shell.as_deref(), &shell_choices(&self.distros)) {
             v.push(ShellOther);
         }
+        v.push(TitleBar);
         v.extend([WarnMultiline, CopyOnSelect, CheckUpdates, EditorCommand]);
         if self.conflict {
             v.extend([Reload, Overwrite]);
@@ -399,6 +417,13 @@ impl GeneralForm {
                 k if dropdown::opens(k) => self.open_dropdown(),
                 _ => {}
             }
+        } else if f == GeneralField::TitleBar {
+            match key {
+                Key::Left => self.cycle_title_bar(-1),
+                Key::Right => self.cycle_title_bar(1),
+                k if dropdown::opens(k) => self.open_dropdown(),
+                _ => {}
+            }
         } else if is_switch(f) || matches!(f, GeneralField::Reload | GeneralField::Overwrite) {
             let pressed = match key {
                 Key::Enter => true,
@@ -415,7 +440,7 @@ impl GeneralForm {
     pub fn click(&mut self, f: GeneralField) -> Outcome {
         let was_open = self.dropdown.is_some() && self.focus == f;
         self.set_focus(f);
-        if f == GeneralField::Shell {
+        if matches!(f, GeneralField::Shell | GeneralField::TitleBar) {
             if !was_open {
                 self.open_dropdown();
             }
@@ -450,6 +475,18 @@ impl GeneralForm {
     }
 
     fn open_dropdown(&mut self) {
+        if self.focus == GeneralField::TitleBar {
+            let options = TITLE_BARS
+                .iter()
+                .map(|t| title_bar_label(*t).to_owned())
+                .collect();
+            let current = TITLE_BARS
+                .iter()
+                .position(|t| *t == effective(self.draft.title_bar))
+                .unwrap_or(0);
+            self.dropdown = Some(Dropdown::new(options, current));
+            return;
+        }
         let items = shell_choices(&self.distros);
         let options = std::iter::once(DEFAULT_LABEL.to_owned())
             .chain(items.iter().map(|(_, l)| l.clone()))
@@ -465,9 +502,31 @@ impl GeneralForm {
         let Some(d) = self.dropdown.take() else {
             return;
         };
-        if i < d.options.len() && i != d.current {
+        if i >= d.options.len() || i == d.current {
+            return;
+        }
+        if self.focus == GeneralField::TitleBar {
+            self.set_title_bar(TITLE_BARS[i]);
+        } else {
             self.cycle_shell(i as i32 - d.current as i32);
         }
+    }
+
+    fn cycle_title_bar(&mut self, dir: i32) {
+        let at = TITLE_BARS
+            .iter()
+            .position(|t| *t == effective(self.draft.title_bar))
+            .unwrap_or(0);
+        self.set_title_bar(TITLE_BARS[step(at, TITLE_BARS.len(), dir)]);
+    }
+
+    /// Choosing the platform default while the file has no key keeps the key absent, so the file
+    /// is not written for a value it already implies.
+    fn set_title_bar(&mut self, t: TitleBar) {
+        let implied = self.saved.title_bar.is_none() && t == TitleBar::platform_default();
+        self.draft.title_bar = (!implied).then_some(t);
+        self.io_error = None;
+        self.recheck();
     }
 
     fn cycle_shell(&mut self, dir: i32) {
@@ -539,6 +598,11 @@ impl GeneralForm {
             check_updates: self.draft.check_updates,
             editor_command: self.draft.editor_command.clone().unwrap_or_default(),
             editor_hint: hint,
+            title_bar: ChoiceView {
+                label: title_bar_label(effective(self.draft.title_bar)).into(),
+                other: None,
+                error: false,
+            },
             restart: self.restart_fields(),
             status: self.status(),
             conflict: self.conflict,
@@ -597,6 +661,7 @@ mod tests {
             copy_on_select: true,
             check_updates: true,
             editor_command: None,
+            title_bar: None,
         }
     }
 
@@ -864,5 +929,73 @@ mod tests {
         go(&mut f, GeneralField::WarnMultiline);
         f.insert_text("x");
         assert_eq!(f.draft.font_family.as_deref(), Some("Fira Code"));
+    }
+
+    #[test]
+    fn title_bar_select_follows_the_shell_and_opens_with_the_keyboard() {
+        let (_d, mut f) = form_for(None, "tb-focus");
+        go(&mut f, GeneralField::Shell);
+        f.key(&Key::Tab, NONE);
+        assert_eq!(f.focus, GeneralField::TitleBar);
+        f.key(&Key::Tab, NONE);
+        assert_eq!(f.focus, GeneralField::WarnMultiline);
+
+        go(&mut f, GeneralField::TitleBar);
+        f.key(&Key::Enter, NONE);
+        let list = f.view(0).dropdown.unwrap();
+        assert_eq!(list.options, ["Integrated", "Native"]);
+        assert_eq!(
+            list.current,
+            TITLE_BARS
+                .iter()
+                .position(|t| *t == TitleBar::platform_default())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn picking_a_title_bar_writes_it_and_the_platform_default_stays_absent() {
+        let (_d, mut f) = form_for(None, "tb-pick");
+        let default = TitleBar::platform_default();
+        let other = if default == TitleBar::Native {
+            TitleBar::Integrated
+        } else {
+            TitleBar::Native
+        };
+        let slot = |t| TITLE_BARS.iter().position(|x| *x == t).unwrap();
+
+        go(&mut f, GeneralField::TitleBar);
+        f.key(&Key::Enter, NONE);
+        f.click_option(slot(other));
+        assert!(!f.dropdown_open());
+        assert_eq!(f.draft.title_bar, Some(other));
+        assert!(f.restart_fields().title_bar);
+        assert!(
+            f.toml()
+                .contains(&format!("title_bar = \"{}\"", other.as_str()))
+        );
+
+        f.key(&Key::Enter, NONE);
+        f.click_option(slot(default));
+        assert_eq!(f.draft.title_bar, None);
+        assert!(!f.restart_fields().title_bar);
+        assert!(!f.is_dirty());
+    }
+
+    #[test]
+    fn title_bar_arrows_step_and_the_shell_list_still_picks_the_shell() {
+        let (_d, mut f) = form_for(None, "tb-arrows");
+        go(&mut f, GeneralField::TitleBar);
+        let before = f.view(0).title_bar.label;
+        f.key(&Key::Right, NONE);
+        assert_ne!(f.view(0).title_bar.label, before);
+        f.key(&Key::Left, NONE);
+        assert_eq!(f.view(0).title_bar.label, before);
+
+        go(&mut f, GeneralField::Shell);
+        f.key(&Key::Enter, NONE);
+        f.click_option(1);
+        assert!(f.draft.shell.is_some());
+        assert_eq!(f.draft.title_bar, None);
     }
 }

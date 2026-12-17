@@ -20,6 +20,7 @@ fn cfg(scale: f32) -> ViewConfig {
         scale,
         term_font_px: 16.0,
         cell: (9.0, 19.0),
+        title_bar: TitleBarView::NATIVE,
     }
 }
 
@@ -2022,6 +2023,11 @@ fn the_general_form_and_its_toml_draw_side_by_side() {
         check_updates: true,
         editor_command: String::new(),
         editor_hint: "nano".into(),
+        title_bar: ChoiceView {
+            label: "Integrated".into(),
+            other: None,
+            error: false,
+        },
         restart: RestartFields::default(),
         status: StatusLine {
             text: "Saved".into(),
@@ -2341,4 +2347,338 @@ fn a_closed_select_has_no_list() {
             .iter()
             .any(|t| t.text.starts_with("shell-"))
     );
+}
+
+// --- Integrated title bar (ADR-0020) ---
+
+fn integrated() -> TitleBarView {
+    TitleBarView {
+        integrated: true,
+        buttons: true,
+        ..TitleBarView::NATIVE
+    }
+}
+
+fn cfg_tb(scale: f32, title_bar: TitleBarView) -> ViewConfig {
+    ViewConfig {
+        title_bar,
+        ..cfg(scale)
+    }
+}
+
+fn tb_vm(right: bool) -> ViewModel {
+    let tab = |id: u64, focused| TabView {
+        id: SessionId(id),
+        name: format!("tab-{id}"),
+        dot: Dot::Working,
+        depth: 0,
+        hidden: false,
+        focused,
+    };
+    ViewModel {
+        show_right_panel: right,
+        ..with_bar(bar(vec![tab(1, true), tab(2, false), tab(3, false)]))
+    }
+}
+
+fn hit_rect(hits: &[HitRegion], hit: Hit) -> Rect {
+    hits.iter()
+        .find(|h| h.hit == hit)
+        .unwrap_or_else(|| panic!("no {hit:?}"))
+        .rect
+}
+
+#[test]
+fn integrated_bar_spans_the_window_and_the_columns_start_under_it() {
+    for scale in [1.0, 1.5] {
+        let c = cfg_tb(scale, integrated());
+        for right in [true, false] {
+            let reg = regions(W, H, right, &c);
+            let (bar_h, gap) = (
+                geometry::px(theme::size::TITLE_BAR_H, scale),
+                geometry::px(theme::size::GAP, scale),
+            );
+            let title = reg.title.expect("title bar");
+            assert_eq!((title.x, title.y, title.w, title.h), (0.0, 0.0, W, bar_h));
+            assert_eq!(reg.sidebar.y, bar_h + gap);
+            assert_eq!(reg.centre.y, bar_h + gap);
+            if let Some(r) = reg.right {
+                assert_eq!(r.y, bar_h + gap);
+            }
+            assert_eq!((reg.tabs.y, reg.tabs.h), (0.0, bar_h));
+            assert_eq!(reg.tabs.x, reg.centre.x);
+            let native = regions(W, H, right, &cfg(scale));
+            assert!(reg.centre.h > native.centre.h, "the panes gain the tab row");
+            assert_eq!(reg.centre.w, native.centre.w);
+            assert_eq!(
+                reg.sidebar.y + reg.sidebar.h,
+                native.sidebar.y + native.sidebar.h
+            );
+        }
+    }
+}
+
+#[test]
+fn native_regions_and_hits_are_untouched() {
+    let reg = regions(W, H, true, &cfg(1.0));
+    assert!(reg.title.is_none() && reg.brand.is_none());
+    let (_, hits) = build(&tb_vm(true), W, H, &cfg(1.0), &mut measure);
+    assert!(
+        !hits
+            .iter()
+            .any(|h| matches!(h.hit, Hit::TitleDrag | Hit::Caption(_)))
+    );
+}
+
+#[test]
+fn caption_buttons_sit_flush_in_the_top_right_corner_in_order() {
+    for scale in [1.0, 1.5] {
+        let c = cfg_tb(scale, integrated());
+        let (_, hits) = build(&tb_vm(true), W, H, &c, &mut measure);
+        let w = theme::size::CAPTION_BUTTON_W * scale;
+        let bar_h = geometry::px(theme::size::TITLE_BAR_H, scale);
+        let rects = [
+            CaptionKind::Minimize,
+            CaptionKind::Maximize,
+            CaptionKind::Close,
+        ]
+        .map(|k| hit_rect(&hits, Hit::Caption(k)));
+        for (i, r) in rects.iter().enumerate() {
+            assert_eq!(r.w, geometry::px(theme::size::CAPTION_BUTTON_W, scale));
+            assert!((r.w - w).abs() <= 0.5);
+            assert_eq!((r.y, r.h), (0.0, bar_h));
+            assert_eq!(r.x, W - (3 - i) as f32 * r.w);
+        }
+        assert_eq!(rects[2].x + rects[2].w, W);
+    }
+}
+
+#[test]
+fn caption_layout_keeps_drag_space_clear_of_every_control() {
+    for (width, right) in [
+        (1600.0, true),
+        (1600.0, false),
+        (900.0, true),
+        (900.0, false),
+    ] {
+        let c = cfg_tb(1.0, integrated());
+        let (_, hits) = build(&tb_vm(right), width, H, &c, &mut measure);
+        let layout = super::caption_layout(&hits);
+        assert!(!layout.drag.is_empty());
+        let controls = hits.iter().filter(|h| {
+            matches!(
+                h.hit,
+                Hit::Tab(_)
+                    | Hit::Preset(_)
+                    | Hit::VersionMark
+                    | Hit::NewTabIn(_)
+                    | Hit::CloseTab(_)
+                    | Hit::Caption(_)
+            )
+        });
+        for h in controls {
+            for d in &layout.drag {
+                assert!(!overlaps(d, &h.rect), "{:?} under drag {d:?}", h.hit);
+            }
+        }
+        let min = hit_rect(&hits, Hit::Caption(CaptionKind::Minimize));
+        assert_eq!(
+            layout.maximize,
+            Some(hit_rect(&hits, Hit::Caption(CaptionKind::Maximize)))
+        );
+        let presets_right = hits
+            .iter()
+            .filter(|h| matches!(h.hit, Hit::Preset(_)))
+            .map(|h| h.rect.x + h.rect.w)
+            .fold(0.0, f32::max);
+        let free = layout
+            .drag
+            .iter()
+            .filter(|d| d.x >= presets_right && d.x + d.w <= min.x + 0.5)
+            .map(|d| d.w)
+            .sum::<f32>();
+        assert!(
+            free >= theme::size::TITLE_DRAG_MIN,
+            "{width} {right}: {free}"
+        );
+    }
+}
+
+#[test]
+fn caption_layout_in_a_scaled_narrow_window_keeps_the_minimum() {
+    let scale = 1.5;
+    let c = cfg_tb(scale, integrated());
+    let (_, hits) = build(&tb_vm(false), 900.0 * scale, H * scale, &c, &mut measure);
+    let layout = super::caption_layout(&hits);
+    let min = hit_rect(&hits, Hit::Caption(CaptionKind::Minimize));
+    let last = layout.drag.last().expect("drag");
+    assert!(last.x + last.w >= min.x - 0.5);
+    assert!(last.w >= geometry::px(theme::size::TITLE_DRAG_MIN, scale) - 0.5);
+}
+
+#[test]
+fn hovered_caption_buttons_fill_close_red_and_nebula() {
+    let fills = |hover| {
+        let tb = TitleBarView {
+            hover: Some(hover),
+            ..integrated()
+        };
+        let (frame, hits) = build(&tb_vm(true), W, H, &cfg_tb(1.0, tb), &mut measure);
+        let r = hit_rect(&hits, Hit::Caption(hover));
+        frame
+            .rects
+            .iter()
+            .filter(|p| p.rect == r)
+            .map(|p| p.color)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(fills(CaptionKind::Close), [theme::CAPTION_CLOSE]);
+    assert_eq!(fills(CaptionKind::Maximize), [theme::NEBULA]);
+    assert_eq!(fills(CaptionKind::Minimize), [theme::NEBULA]);
+    let (frame, hits) = build(&tb_vm(true), W, H, &cfg_tb(1.0, integrated()), &mut measure);
+    let close = hit_rect(&hits, Hit::Caption(CaptionKind::Close));
+    assert!(!frame.rects.iter().any(|p| p.rect == close));
+}
+
+#[test]
+fn maximised_window_draws_the_restore_glyph() {
+    let outlines = |maximized| {
+        let tb = TitleBarView {
+            maximized,
+            ..integrated()
+        };
+        let (frame, hits) = build(&tb_vm(true), W, H, &cfg_tb(1.0, tb), &mut measure);
+        let r = hit_rect(&hits, Hit::Caption(CaptionKind::Maximize));
+        frame
+            .rects
+            .iter()
+            .filter(|p| p.border.is_some() && inside(&p.rect, &r))
+            .count()
+    };
+    assert_eq!(outlines(false), 1);
+    assert_eq!(outlines(true), 2);
+}
+
+#[test]
+fn fullscreen_keeps_the_row_but_drops_buttons_and_drag() {
+    let tb = TitleBarView {
+        fullscreen: true,
+        ..integrated()
+    };
+    let c = cfg_tb(1.0, tb);
+    let (_, hits) = build(&tb_vm(true), W, H, &c, &mut measure);
+    assert!(
+        !hits
+            .iter()
+            .any(|h| matches!(h.hit, Hit::TitleDrag | Hit::Caption(_)))
+    );
+    assert!(hits.iter().any(|h| matches!(h.hit, Hit::Tab(_))));
+    assert!(super::caption_layout(&hits).drag.is_empty());
+    assert_eq!(
+        regions(W, H, true, &c).centre.y,
+        regions(W, H, true, &cfg_tb(1.0, integrated())).centre.y
+    );
+}
+
+#[test]
+fn macos_like_bar_has_no_buttons_and_the_brand_clears_the_traffic_lights() {
+    let tb = TitleBarView {
+        buttons: false,
+        leading_inset: 78.0,
+        ..integrated()
+    };
+    for scale in [1.0, 2.0] {
+        let c = cfg_tb(scale, tb);
+        let (frame, hits) = build(&tb_vm(true), W, H, &c, &mut measure);
+        assert!(!hits.iter().any(|h| matches!(h.hit, Hit::Caption(_))));
+        assert!(hits.iter().any(|h| h.hit == Hit::TitleDrag));
+        let lockup = frame
+            .icons
+            .iter()
+            .find(|i| i.icon == Icon::Symbol)
+            .expect("lockup symbol");
+        assert!(lockup.rect.x >= 78.0 * scale, "{}", lockup.rect.x);
+    }
+}
+
+#[test]
+fn the_brand_moves_into_the_bar_and_the_sidebar_loses_its_band() {
+    let c = cfg_tb(1.0, integrated());
+    let (frame, hits) = build(&tb_vm(true), W, H, &c, &mut measure);
+    let reg = regions(W, H, true, &c);
+    let symbol = frame
+        .icons
+        .iter()
+        .find(|i| i.icon == Icon::Symbol)
+        .expect("symbol");
+    assert!(inside(&symbol.rect, &reg.title.unwrap()));
+    let mark = hit_rect(&hits, Hit::VersionMark);
+    assert!(mark.y + mark.h <= reg.title.unwrap().h);
+    assert!(
+        !frame
+            .texts
+            .iter()
+            .any(|t| t.text == "Projects" && t.y < reg.sidebar.y)
+    );
+}
+
+fn drag_hit(x: f32, w: f32) -> HitRegion {
+    HitRegion {
+        rect: Rect {
+            x,
+            y: 0.0,
+            w,
+            h: 36.0,
+        },
+        hit: Hit::TitleDrag,
+    }
+}
+
+fn other(x: f32, w: f32, y: f32, h: f32) -> HitRegion {
+    HitRegion {
+        rect: Rect { x, y, w, h },
+        hit: Hit::OpenPalette,
+    }
+}
+
+fn spans(l: &super::CaptionLayout) -> Vec<(f32, f32)> {
+    l.drag.iter().map(|r| (r.x, r.x + r.w)).collect()
+}
+
+#[test]
+fn caption_layout_without_overlap_returns_the_whole_bar() {
+    let l = super::caption_layout(&[drag_hit(0.0, 100.0), other(0.0, 50.0, 40.0, 10.0)]);
+    assert_eq!(spans(&l), [(0.0, 100.0)]);
+    assert_eq!((l.drag[0].y, l.drag[0].h), (0.0, 36.0));
+}
+
+#[test]
+fn caption_layout_splits_around_a_hit_in_the_middle() {
+    let l = super::caption_layout(&[drag_hit(0.0, 100.0), other(40.0, 20.0, 5.0, 10.0)]);
+    assert_eq!(spans(&l), [(0.0, 40.0), (60.0, 100.0)]);
+}
+
+#[test]
+fn caption_layout_merges_overlapping_hits_and_drops_slivers() {
+    let hits = [
+        drag_hit(0.0, 100.0),
+        other(30.0, 30.0, 0.0, 36.0),
+        other(50.0, 30.0, 0.0, 36.0),
+        other(80.5, 30.0, 10.0, 5.0),
+        other(0.0, 10.0, 0.0, 36.0),
+    ];
+    assert_eq!(spans(&super::caption_layout(&hits)), [(10.0, 30.0)]);
+}
+
+#[test]
+fn caption_layout_ignores_hits_registered_before_the_drag() {
+    let l = super::caption_layout(&[other(40.0, 20.0, 0.0, 36.0), drag_hit(0.0, 100.0)]);
+    assert_eq!(spans(&l), [(0.0, 100.0)]);
+}
+
+#[test]
+fn caption_layout_is_empty_without_a_title_bar() {
+    let (_, hits) = build(&tb_vm(true), W, H, &cfg(1.0), &mut measure);
+    let l = super::caption_layout(&hits);
+    assert!(l.drag.is_empty() && l.maximize.is_none());
 }

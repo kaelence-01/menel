@@ -10,11 +10,11 @@ use menel_render::{Icon, Rect, Rgba};
 
 use super::canvas::{Canvas, Style, rect};
 use super::theme::{
-    CYAN, DIM, DONE, DONE_FILL, DROP_FILL, ELEVATED, FAILED, FAILED_FILL, NEBULA, NEBULA_2,
-    OBSIDIAN, SCRIM, SILVER, STAR, VOID, WAITING, WAITING_FILL, WORKING, project_color,
+    CAPTION_CLOSE, CYAN, DIM, DONE, DONE_FILL, DROP_FILL, ELEVATED, FAILED, FAILED_FILL, NEBULA,
+    NEBULA_2, OBSIDIAN, SCRIM, SILVER, STAR, VOID, WAITING, WAITING_FILL, WORKING, project_color,
     project_tint, radius, size, space, status_color, status_icon, text,
 };
-use super::vm::{Dot, DropdownView, GitChip};
+use super::vm::{CaptionKind, Dot, DropdownView, GitChip};
 use crate::layout::Side;
 
 mod catalogue;
@@ -263,6 +263,50 @@ pub(crate) fn icon_button(c: &mut Canvas<'_>, right: f32, cy: f32, glyph: &str) 
     c.fill(r, NEBULA, radius::CONTROL);
     c.text_centred(r.x, r.w, cy, glyph, text::LABEL);
     r
+}
+
+/// A caption button of the integrated title bar filling `r` (ADR-0020): no border, no radius, the
+/// glyph from rects like the spike's. `hovered` fills NEBULA, or `CAPTION_CLOSE` for Close, and
+/// turns the glyph STAR; `maximized` makes Maximize the restore glyph.
+pub(crate) fn caption_button(
+    c: &mut Canvas<'_>,
+    r: Rect,
+    kind: CaptionKind,
+    maximized: bool,
+    hovered: bool,
+) {
+    let fill = match (hovered, kind) {
+        (false, _) => VOID,
+        (true, CaptionKind::Close) => CAPTION_CLOSE,
+        (true, _) => NEBULA,
+    };
+    if hovered {
+        c.fill(r, fill, 0.0);
+    }
+    let ink = if hovered { STAR } else { SILVER };
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let (g, line) = (c.px(size::CAPTION_GLYPH), c.px(size::BORDER));
+    let square = |c: &mut Canvas<'_>, x: f32, y: f32, side: f32| {
+        c.fill_bordered(rect(x, y, side, side), fill, 0.0, ink);
+    };
+    match kind {
+        CaptionKind::Minimize => {
+            c.fill(rect((cx - g / 2.0).round(), cy.round(), g, line), ink, 0.0);
+        }
+        CaptionKind::Maximize if maximized => {
+            let o = c.px(size::CAPTION_RESTORE_OFFSET);
+            let side = g - o;
+            let (x, y) = ((cx - g / 2.0).round(), (cy - g / 2.0).round());
+            square(c, x + o, y, side);
+            square(c, x, y + o, side);
+        }
+        CaptionKind::Maximize => {
+            square(c, (cx - g / 2.0).round(), (cy - g / 2.0).round(), g);
+        }
+        CaptionKind::Close => {
+            c.text_centred(r.x, r.w, cy, "×", text::LABEL.color(ink));
+        }
+    }
 }
 
 /// A keyboard shortcut from its left edge `x`: `keys` in `text::DATA` SILVER on NEBULA,

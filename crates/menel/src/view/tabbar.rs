@@ -17,7 +17,7 @@ pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
     let (xs, m, xl) = (c.px(space::XS), c.px(space::M), c.px(space::XL));
 
     let presets_left = presets(c, bar, area.x + area.w - xs, cy);
-    let x = pill(c, bar, area.x + xs, cy, (presets_left - area.x) / 3.0) + m;
+    let x = pill(c, bar, area.x + xs, cy, (presets_left - area.x) / 4.0) + m;
     let limit = presets_left - xl;
     let plus_w = c.px(size::SYMBOL);
     let settings_w = vm

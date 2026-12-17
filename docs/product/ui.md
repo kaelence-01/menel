@@ -73,11 +73,13 @@ de diseño*.
 
 ## Window layout
 
-There is no header band: the sidebar, the tab bar and the right column start right under the
-window's title bar, so the terminals get the height. The title bar itself is planned to become
-MENEL's top row (see *The title bar* below, ADR-0020).
+There is no header band. With the integrated title bar (the default on Windows and macOS) MENEL's
+top row *is* the title bar: brand band, tab bar and caption buttons share it, and the sidebar, the
+panes and the right column start under it. With the native title bar they start right under the
+system's bar. See *The title bar* below ([ADR-0020](../adr/0020-integrated-title-bar.md)).
 
-- The sidebar opens with the **brand band** (`size::BRAND_H`): lockup, version mark (the
+- The sidebar opens with the **brand band** (`size::BRAND_H`; in the title bar row when the bar
+  is integrated): lockup, version mark (the
   installed version only, in DIM) and workspace name. The name is dropped when the version mark
   leaves no room for it.
 - The **command line** at the bottom holds *Run a command* on the left, banners in the middle,
@@ -88,7 +90,7 @@ MENEL's top row (see *The title bar* below, ADR-0020).
   attention list takes at most 60 % of the column, its items are OBSIDIAN with a left bar in the
   item's colour; an empty list is one line (*Nothing needs you right now.*) and Resources moves up
   under it.
-- The **tab bar** (`size::TAB_BAR_H`) sits above the panes ([ADR-0013](../adr/0013-project-layouts.md))
+- The **tab bar** (`size::TAB_BAR_H`, or the title bar row when integrated) sits above the panes ([ADR-0013](../adr/0013-project-layouts.md))
   with no line under it. From the left: the **project pill** (monogram tile and name in
   TITLE; *Sessions* without colour for the ungrouped project) and one **tab** per session of the
   project: status mark, name, `↳` before a sub-agent, STAR text and a CYAN underline when focused,
@@ -161,27 +163,29 @@ MENEL's top row (see *The title bar* below, ADR-0020).
   while MENEL has the focus; an unfocused window asks for nothing. A click on the chip, in a pane
   header or on a project's summary line, opens the branch switcher of that session.
 
-### The title bar (planned: ADR-0020)
+### The title bar
 
-Not built yet; this is the target the code follows.
+[ADR-0020](../adr/0020-integrated-title-bar.md); `[window] title_bar` or Settings › General,
+applied at the next start. Gallery: `window-titlebar*.png`.
 
 - **Native** (`[window] title_bar = "native"`, and every window on Linux until M6): the system's
   title bar, always dark (`Theme::Dark`), with today's layout under it.
 - **Integrated** (the default on Windows and macOS): no system title bar. The top row spans the
   window at `size::TITLE_BAR_H` and the sidebar and right column start under it. From the left:
-  the leading inset (`size::TRAFFIC_LIGHTS_W` for the macOS traffic lights, 0 on Windows), the
+  the leading inset (`menel_window::TRAFFIC_LIGHTS_W` for the macOS traffic lights, 0 on Windows), the
   brand band, the project pill and tabs, the layout presets, the free space and, on Windows, the
   caption buttons.
 - **Dragging.** The brand band and the free space move the window; at least
   `size::TITLE_DRAG_MIN` of free space always stays. On Windows they behave as a native caption
-  (double-click maximises, right-click opens the system menu); on macOS double-click follows the
-  system setting. Tabs, presets and buttons keep their own clicks.
+  (double-click maximises, right-click opens the system menu); on macOS MENEL starts the drag
+  and a double-click maximises (the system's double-click setting is not read yet). Tabs, presets and buttons keep their own clicks.
 - **Caption buttons** (`caption_button`, Windows only): minimise, maximise or restore, close.
   `size::CAPTION_BUTTON_W` wide, the row's height, glyphs in SILVER, no border. Hover is a NEBULA
   fill; close turns `CAPTION_CLOSE` (Windows' close red, the only colour outside the palette)
   with a STAR glyph. Hovering maximise opens the Windows 11 snap layouts.
 - **Edges.** A `size::RESIZE_BAND` band around the window resizes it, except when maximised.
 - **Narrow windows.** The tabs collapse to `+N` first; the buttons and the drag space stay.
+  The project pill takes at most a quarter of the room left of the presets.
 - **Full screen** hides the buttons and the drag space.
 - The window title names the focused session (`MENEL — acl-financiero › main`) for the taskbar
   and `Alt+Tab`.
