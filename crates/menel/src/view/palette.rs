@@ -3,7 +3,7 @@
 use menel_render::Rect;
 
 use super::canvas::{Canvas, rect};
-use super::theme::{CYAN, NEBULA, NEBULA_2, OBSIDIAN, SCRIM, SILVER, radius, size, space, text};
+use super::theme::{CYAN, ELEVATED, NEBULA, SCRIM, SILVER, radius, size, space, text};
 use super::ui;
 use super::vm::{Hit, PaletteView};
 
@@ -41,7 +41,7 @@ pub(super) fn draw(c: &mut Canvas<'_>, p: &PaletteView, width: f32, height: f32)
 
     dismiss_outside(c, area, width, height);
 
-    c.fill_bordered(area, OBSIDIAN, radius::CARD, NEBULA_2);
+    c.fill_bordered(area, ELEVATED, radius::CARD, NEBULA);
 
     let pad = c.px(space::XL);
     let inner = (box_w - 2.0 * pad).max(0.0);
@@ -129,7 +129,7 @@ pub(super) fn input_line(
     let inner = (w - 2.0 * pad).max(0.0);
     let mut tx = x + pad;
     let prompt = prompt.to_uppercase();
-    tx += c.text(tx, cy, &prompt, text::SECTION.color(CYAN), Some(inner)) + c.px(space::L);
+    tx += c.text(tx, cy, &prompt, text::PROMPT.color(CYAN), Some(inner)) + c.px(space::L);
     let room = (x + w - pad - tx).max(0.0);
     let caret_x = if query.is_empty() {
         c.text(tx, cy, placeholder, text::META, Some(room));

@@ -31,6 +31,12 @@ and input latency per session. Running them is **optional** and never blocks a m
 - Already measured: the latency probe floor (~11 ms p50 at 144 Hz) and Suite C. `/mnt/c` is
   ~200–1000× slower than the Linux filesystem for git, search and file enumeration.
 
+## Track — visual polish
+
+The rest of the visual redesign (ADR-0019, ADR-0020) is planned in phases V0–V8 in the
+[visual roadmap](product/visual-roadmap.md). V0–V6 run alongside M4 and never block its gate;
+V7 (keyboard and accessibility) and V8 (refinement) finish before M6.
+
 ## M0 checklist
 
 - [x] Cargo workspace with the planned crates
@@ -85,6 +91,8 @@ and input latency per session. Running them is **optional** and never blocks a m
 - [x] Daily-driver wave 3: clickable links (URLs and OSC 8), clipboard from programs (OSC 52, copy only), visual bell with a mark on background sessions, confirmation before a multi-line paste
 - [x] UI design system (ADR-0009): bundled fonts, tokens, components, vector icons and window icon, UI gallery
 - [x] UI restyle: every screen built from the design system (the approved canvas)
+- [x] Quiet surfaces (ADR-0019): neutral palette, fewer borders, discreet focus; Settings errors under their field, sentence-case titles
+- [x] Title bar (ADR-0020): dark native caption, tabs and caption buttons in the title bar on Windows and macOS, `[window] title_bar = "native"` as the way back
 - [x] Session folder: OSC 7 / OSC 9;9 tracked by the host (protocol 2), shown in the pane header, **New session here**, `menel-cli ls`/`watch`; shell lines in the alpha guide
 - [x] Releases: `make release-prep` → `make promote` → `make release` publishes a tagged GitHub Release with the binaries ([releasing guide](guide/releasing.md))
 - [x] In-app updates (ADR-0010): version mark in the header, update dialog, *Check for updates* / *Update MENEL*, `menel-cli update`, sessions kept when the protocol is unchanged

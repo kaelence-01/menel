@@ -29,6 +29,9 @@
 //!
 //! [editor]
 //! command = "code --wait"    # program and args that open a file; default $EDITOR, else nano/edit
+//!
+//! [window]
+//! title_bar = "integrated"   # integrated | native; default integrated on Windows/macOS (ADR-0020)
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -48,6 +51,7 @@ pub struct Config {
     pub copy_on_select: bool,
     pub check_updates: bool,
     pub editor_command: Option<String>,
+    pub title_bar: menel_window::TitleBar,
 }
 
 impl Default for Config {
@@ -61,6 +65,7 @@ impl Default for Config {
             copy_on_select: true,
             check_updates: true,
             editor_command: None,
+            title_bar: menel_window::TitleBar::platform_default(),
         }
     }
 }
@@ -451,6 +456,7 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
             "selection",
             "updates",
             "editor",
+            "window",
         ],
         "",
         &mut warnings,
@@ -499,6 +505,18 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
     if let Some(editor) = sub_table(&root, "editor")? {
         warn_unknown(editor, &["command"], "editor", &mut warnings);
         config.editor_command = opt_string(editor, "command", "editor.command")?;
+    }
+    if let Some(window) = sub_table(&root, "window")? {
+        warn_unknown(window, &["title_bar"], "window", &mut warnings);
+        match window.get("title_bar") {
+            None => {}
+            Some(v) => match v.as_str().and_then(menel_window::TitleBar::parse) {
+                Some(t) => config.title_bar = t,
+                None => warnings.push(msg(
+                    "window.title_bar must be \"integrated\" or \"native\", using the default",
+                )),
+            },
+        }
     }
     Ok((config, warnings))
 }
@@ -923,6 +941,49 @@ cwd = "~/kaelence/menel"
         let (c, w) = parse("[paste]\nconfirm = true\n").unwrap();
         assert!(c.warn_multiline_paste);
         assert_eq!(w, vec!["config.toml: unknown key `paste.confirm`"]);
+    }
+
+    #[test]
+    fn title_bar_defaults_to_the_platform_choice() {
+        let want = menel_window::TitleBar::platform_default();
+        assert_eq!(parse("").unwrap().0.title_bar, want);
+        assert_eq!(parse("[window]\n").unwrap().0.title_bar, want);
+    }
+
+    #[test]
+    fn title_bar_values_are_parsed() {
+        use menel_window::TitleBar;
+        let (c, w) = parse("[window]\ntitle_bar = \"native\"\n").unwrap();
+        assert_eq!(c.title_bar, TitleBar::Native);
+        assert!(w.is_empty());
+        let (c, w) = parse("[window]\ntitle_bar = \"integrated\"\n").unwrap();
+        assert_eq!(c.title_bar, TitleBar::Integrated);
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn title_bar_bad_value_or_type_warns_and_keeps_default() {
+        for text in ["Native", "1"] {
+            let src = if text == "1" {
+                "[window]\ntitle_bar = 1\n".to_owned()
+            } else {
+                format!("[window]\ntitle_bar = \"{text}\"\n")
+            };
+            let (c, w) = parse(&src).unwrap();
+            assert_eq!(c.title_bar, menel_window::TitleBar::platform_default());
+            assert_eq!(
+                w,
+                vec![
+                    "config.toml: window.title_bar must be \"integrated\" or \"native\", using the default"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_window_key_warns() {
+        let (_, w) = parse("[window]\nborder = 1\n").unwrap();
+        assert_eq!(w, vec!["config.toml: unknown key `window.border`"]);
     }
 
     #[test]

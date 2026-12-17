@@ -24,6 +24,8 @@ it. Accepted ADRs are not rewritten; a later ADR supersedes them.
 | [0016](0016-workspace-trees-and-home.md) | Workspace trees (`parent`), a home folder for workspaces, saving open sessions as a workspace (`Adopt`) | Proposed | Projects from the UI |
 | [0017](0017-settings-tab.md) | A Settings tab (workspaces tree + form + live TOML, General) and an update chip in the command line | Proposed | Projects from the UI |
 | [0018](0018-restart-finished-sessions.md) | Restarting a finished or lost session in place (`Restart`, `SessionReplaced`, launches in `state.json`) | Proposed | Session lifecycle |
+| [0019](0019-quiet-surfaces.md) | Quiet surfaces: neutral palette, fewer borders, discreet focus (amends 0009) | Accepted | UI |
+| [0020](0020-integrated-title-bar.md) | Integrated title bar: dark native caption, then tabs in the title bar (amends 0006) | Accepted | UI (after phase 2 of 0019) |
 
 ## Template
 

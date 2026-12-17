@@ -42,6 +42,18 @@ make release                        # tag main, wait for the Release workflow
 
 `yes=1` skips the confirmation of `promote` and `release`.
 
+## Manual checks
+
+Some behaviour only the real window shows. Before `make promote`, on Windows 11 with the
+release build:
+
+- **Title bar** ([ADR-0020](../adr/0020-integrated-title-bar.md)): hovering maximise opens the
+  snap layouts flyout; dragging the free space moves the window, double-click maximises and
+  right-click opens the system menu; `Win+Arrow` snaps; the edges and the top row resize; the
+  window maximises to the work area (an auto-hide taskbar still shows); dragging between monitors
+  of different scale keeps the bar right; close hovers red. Over remote desktop the same holds.
+  `[window] title_bar = "native"` brings the dark system bar back after a restart.
+
 ## When something fails
 
 | Situation | What to do |

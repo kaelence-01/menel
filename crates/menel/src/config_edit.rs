@@ -10,6 +10,8 @@ use std::time::SystemTime;
 
 use toml_edit::{DocumentMut, Item, Table, Value};
 
+use menel_window::TitleBar;
+
 use crate::config::{self, Config, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
 
 /// The settings the Settings › General form edits. Profiles are not part of it.
@@ -23,6 +25,8 @@ pub struct General {
     pub copy_on_select: bool,
     pub check_updates: bool,
     pub editor_command: Option<String>,
+    /// `None`: the key is absent and the platform default applies.
+    pub title_bar: Option<TitleBar>,
 }
 
 /// Result of [`ConfigDoc::save`].
@@ -186,12 +190,17 @@ fn general_of(doc: &DocumentMut) -> Result<General, String> {
         copy_on_select,
         check_updates,
         editor_command,
+        title_bar,
         ..
     } = config::parse(&text)?.0;
     let has_size = doc
         .get("font")
         .and_then(Item::as_table_like)
         .is_some_and(|t| t.contains_key("size"));
+    let has_title_bar = doc
+        .get("window")
+        .and_then(Item::as_table_like)
+        .is_some_and(|t| t.contains_key("title_bar"));
     Ok(General {
         font_family,
         font_size: has_size.then_some(font_size),
@@ -200,6 +209,7 @@ fn general_of(doc: &DocumentMut) -> Result<General, String> {
         copy_on_select,
         check_updates,
         editor_command,
+        title_bar: has_title_bar.then_some(title_bar),
     })
 }
 
@@ -230,6 +240,19 @@ fn apply(doc: &mut DocumentMut, current: &General, new: &General) -> Result<(), 
         let skip = current.font_size.is_none() && new.font_size == Some(DEFAULT_FONT_SIZE);
         if !skip {
             put(doc, "font", "size", value)?;
+        }
+    }
+    if current.title_bar != new.title_bar {
+        // An absent key already means the platform default.
+        let skip =
+            current.title_bar.is_none() && new.title_bar == Some(TitleBar::platform_default());
+        if !skip {
+            put(
+                doc,
+                "window",
+                "title_bar",
+                new.title_bar.map(|t| Value::from(t.as_str())),
+            )?;
         }
     }
     let bools = [
@@ -357,6 +380,7 @@ mod tests {
             copy_on_select: true,
             check_updates: true,
             editor_command: None,
+            title_bar: None,
         }
     }
 
@@ -440,6 +464,64 @@ mod tests {
         let dir = Dir::new("absent");
         let (doc, mut g) = ConfigDoc::open(&dir.file()).unwrap();
         g.font_size = Some(DEFAULT_FONT_SIZE);
+        assert_eq!(doc.render(&g).unwrap(), "");
+    }
+
+    #[test]
+    fn title_bar_is_written_alone_and_removed_when_unset() {
+        let dir = Dir::new("titlebar");
+        let with_comment =
+            format!("{SAMPLE}\n# frame\n[window]\n# keep\ntitle_bar = \"native\" # now\n");
+        dir.write(&with_comment);
+        let (doc, g) = ConfigDoc::open(&dir.file()).unwrap();
+        assert_eq!(g.title_bar, Some(TitleBar::Native));
+        assert_eq!(doc.render(&g).unwrap(), with_comment);
+
+        let mut changed = g.clone();
+        changed.title_bar = Some(TitleBar::Integrated);
+        let text = doc.render(&changed).unwrap();
+        assert_eq!(text, with_comment.replace("\"native\"", "\"integrated\""));
+
+        changed.title_bar = None;
+        let text = doc.render(&changed).unwrap();
+        assert!(!text.contains("title_bar"), "{text}");
+        assert!(
+            text.contains("# frame") && text.starts_with(SAMPLE),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn title_bar_set_on_a_fresh_file_round_trips() {
+        let dir = Dir::new("titlebar-new");
+        dir.write(SAMPLE);
+        let (mut doc, g) = ConfigDoc::open(&dir.file()).unwrap();
+        assert_eq!(g.title_bar, None);
+        let other = if TitleBar::platform_default() == TitleBar::Native {
+            TitleBar::Integrated
+        } else {
+            TitleBar::Native
+        };
+        let mut changed = g.clone();
+        changed.title_bar = Some(other);
+        assert_eq!(doc.save(&changed, false), Ok(Saved::Written));
+        let text = std::fs::read_to_string(dir.file()).unwrap();
+        assert!(
+            text.contains(&format!("[window]\ntitle_bar = \"{}\"\n", other.as_str())),
+            "{text}"
+        );
+        let (_, again) = ConfigDoc::open(&dir.file()).unwrap();
+        assert_eq!(again.title_bar, Some(other));
+
+        assert_eq!(doc.save(&g, false), Ok(Saved::Written));
+        assert_eq!(std::fs::read_to_string(dir.file()).unwrap(), SAMPLE);
+    }
+
+    #[test]
+    fn the_platform_default_stays_absent() {
+        let dir = Dir::new("titlebar-default");
+        let (doc, mut g) = ConfigDoc::open(&dir.file()).unwrap();
+        g.title_bar = Some(TitleBar::platform_default());
         assert_eq!(doc.render(&g).unwrap(), "");
     }
 

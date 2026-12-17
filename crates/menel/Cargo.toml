@@ -18,6 +18,7 @@ menel-client = { path = "../menel-client" }
 menel-render = { path = "../menel-render" }
 menel-workspace = { path = "../menel-workspace" }
 menel-update = { path = "../menel-update" }
+menel-window = { path = "../menel-window" }
 winit = "0.30"
 arboard = { version = "3", default-features = false }
 serde = { version = "1", features = ["derive"] }

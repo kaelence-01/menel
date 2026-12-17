@@ -466,6 +466,15 @@ fn create_then_save_loads() {
 }
 
 #[test]
+fn a_slug_is_a_valid_name_or_none() {
+    assert_eq!(slug("Menel").as_deref(), Some("menel"));
+    assert_eq!(slug("API Financiero").as_deref(), Some("api-financiero"));
+    assert_eq!(slug("-x").as_deref(), Some("x"));
+    assert_eq!(slug("¿?"), None);
+    assert_eq!(slug(""), None);
+}
+
+#[test]
 fn suggested_names() {
     let n = |p: &str| suggest_name(Path::new(p));
     assert_eq!(n("/x/My Project"), "my-project");

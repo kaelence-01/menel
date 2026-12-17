@@ -15,17 +15,19 @@ use crate::layout::{self, Node, Preset};
 use crate::palette::Palette;
 use crate::settings::session_block_lines;
 use crate::view::vm::{
-    AttentionRow, CPU_HISTORY, ChoiceView, Dot, DropdownView, EditorField, EditorView,
-    GeneralField, GeneralState, GeneralView, GitChip, HostStatus, PaletteItem, PaletteView,
-    PaneView, ProjectForm, ProjectView, ReleaseInfo, ResourceRow, RestartFields, SessionForm,
-    SessionItem, SessionRow, SettingsSection, SettingsView, StatusKind, StatusLine, TabBarView,
-    TabView, TomlPanel, TreeDrag, TreeZone, UpdateState, UpdateView, UpdatesFocus, UpdatesView,
-    ViewConfig, ViewModel, WorkspaceRow, WorkspacesView, monogram, session_label,
+    AttentionRow, CPU_HISTORY, CaptionKind, ChoiceView, Dot, DropdownView, EditorField, EditorView,
+    FieldProblem, GeneralField, GeneralState, GeneralView, GitChip, HostStatus, PaletteItem,
+    PaletteView, PaneView, ProjectForm, ProjectView, ReleaseInfo, ResourceRow, RestartFields,
+    SessionForm, SessionItem, SessionRow, SettingsSection, SettingsView, StatusKind, StatusLine,
+    TabBarView, TabView, TitleBarView, TomlPanel, TreeDrag, TreeZone, UpdateState, UpdateView,
+    UpdatesFocus, UpdatesView, ViewConfig, ViewModel, WorkspaceRow, WorkspacesView, monogram,
+    session_label,
 };
 use crate::view::{self, pane_rects};
 
 const WIDTH: f32 = 1440.0;
 const HEIGHT: f32 = 900.0;
+const NARROW_WIDTH: f32 = 900.0;
 const CATALOGUE_HEIGHT: f32 = 1420.0;
 const FONT_PX: f32 = crate::config::DEFAULT_FONT_SIZE;
 
@@ -55,6 +57,50 @@ enum SceneKind {
     SettingsUpdates,
     /// The Settings form with the session's Shell list open.
     SettingsSelect,
+    TitleBar(TitleScene),
+}
+
+/// The integrated title bar as each platform and state draws it (ADR-0020).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TitleScene {
+    Windows,
+    Narrow,
+    Macos,
+    Hover,
+}
+
+impl TitleScene {
+    fn width(self) -> f32 {
+        match self {
+            Self::Narrow => NARROW_WIDTH,
+            _ => WIDTH,
+        }
+    }
+
+    fn right_panel(self) -> bool {
+        self != Self::Narrow
+    }
+
+    fn title_bar(self) -> TitleBarView {
+        let windows = TitleBarView {
+            integrated: true,
+            buttons: true,
+            ..TitleBarView::NATIVE
+        };
+        match self {
+            Self::Windows | Self::Narrow => windows,
+            Self::Macos => TitleBarView {
+                buttons: false,
+                leading_inset: 78.0,
+                ..windows
+            },
+            Self::Hover => TitleBarView {
+                maximized: true,
+                hover: Some(CaptionKind::Close),
+                ..windows
+            },
+        }
+    }
 }
 
 /// The state of the update chip a scene shows.
@@ -110,6 +156,26 @@ fn render_all(dir: &Path) -> Result<(), String> {
             SceneKind::Update(UpdateScene::Failed),
         ),
         (
+            "window-titlebar.png",
+            1.0,
+            SceneKind::TitleBar(TitleScene::Windows),
+        ),
+        (
+            "window-titlebar-narrow.png",
+            1.0,
+            SceneKind::TitleBar(TitleScene::Narrow),
+        ),
+        (
+            "window-titlebar-macos.png",
+            1.0,
+            SceneKind::TitleBar(TitleScene::Macos),
+        ),
+        (
+            "window-titlebar-hover.png",
+            1.0,
+            SceneKind::TitleBar(TitleScene::Hover),
+        ),
+        (
             "window-settings-updates.png",
             1.0,
             SceneKind::SettingsUpdates,
@@ -131,7 +197,11 @@ fn render_all(dir: &Path) -> Result<(), String> {
         } else {
             HEIGHT
         };
-        let (w_px, h_px) = ((WIDTH * scale) as u32, (height * scale) as u32);
+        let width = match kind {
+            SceneKind::TitleBar(t) => t.width(),
+            _ => WIDTH,
+        };
+        let (w_px, h_px) = ((width * scale) as u32, (height * scale) as u32);
         let (w, h) = (w_px as f32, h_px as f32);
         let mut r = OffscreenRenderer::new(w_px, h_px).map_err(|e| match e {
             RenderError::NoAdapter(m) => format!("no GPU adapter ({m})"),
@@ -142,6 +212,10 @@ fn render_all(dir: &Path) -> Result<(), String> {
             scale,
             term_font_px: FONT_PX * scale,
             cell: r.cell_size(FONT_PX * scale),
+            title_bar: match kind {
+                SceneKind::TitleBar(t) => t.title_bar(),
+                _ => TitleBarView::NATIVE,
+            },
         };
         let vm = match kind {
             SceneKind::Grid => Some(grid_scene(&cfg, w, h, &theme)),
@@ -173,6 +247,7 @@ fn render_all(dir: &Path) -> Result<(), String> {
                 ))
             }
             SceneKind::SettingsGeneral => Some(settings_general_scene(&cfg, w, h, &theme)),
+            SceneKind::TitleBar(t) => Some(title_bar_scene(&cfg, w, h, &theme, t.right_panel())),
             SceneKind::Catalogue => None,
         };
         let mut measure = |t: &str, s, role, wt, tr| r.measure(t, s, role, wt, tr);
@@ -575,6 +650,17 @@ fn pane(row: &SessionRow, grid: Arc<GridSnapshot>, focused: bool) -> PaneView {
 }
 
 fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
+    grid_scene_with(cfg, width, height, theme, true)
+}
+
+/// The grid scene with the right panel shown or hidden; the pane grids follow the layout.
+fn grid_scene_with(
+    cfg: &ViewConfig,
+    width: f32,
+    height: f32,
+    theme: &Theme,
+    right_panel: bool,
+) -> ViewModel {
     let mut sessions = sessions();
     // The four visible tabs of `acl-financiero`; its fifth tab, `release`, is hidden.
     let shown = [
@@ -589,7 +675,7 @@ fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewM
         cfg,
         (width, height),
         tree.as_ref().expect("four panes"),
-        true,
+        right_panel,
     );
     let panes = shown
         .iter()
@@ -632,8 +718,20 @@ fn grid_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewM
             resource("deploy", 1.1, 180),
         ],
         total: resource("Total", 44.1, 1202),
+        show_right_panel: right_panel,
         ..base_vm()
     }
+}
+
+/// The grid scene for the integrated title bar scenes.
+fn title_bar_scene(
+    cfg: &ViewConfig,
+    width: f32,
+    height: f32,
+    theme: &Theme,
+    right_panel: bool,
+) -> ViewModel {
+    grid_scene_with(cfg, width, height, theme, right_panel)
 }
 
 /// Names of the sessions the update popover lists.
@@ -709,6 +807,7 @@ fn settings_updates_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &The
                 scroll: 0,
                 mark: None,
                 error_line: None,
+                stale: false,
             },
         },
     );
@@ -871,7 +970,7 @@ fn workspace_scene(
         sessions[1].error = true;
         sessions[1].name = "agent".into();
         let status = StatusLine {
-            text: "duplicate session name `agent`".into(),
+            text: "Fix the field in red to save.".into(),
             kind: StatusKind::Error,
         };
         (EditorField::SessionName, 5, status, String::new())
@@ -909,6 +1008,11 @@ fn workspace_scene(
         saving: false,
         toml: ACL_TOML.into(),
         toml_error_line: error.then_some(11),
+        toml_stale: error,
+        problem: error.then(|| FieldProblem {
+            field: EditorField::SessionName,
+            text: "Another session already has this name.".into(),
+        }),
         dropdown: None,
     };
     let toml = TomlPanel {
@@ -917,6 +1021,7 @@ fn workspace_scene(
         scroll: 0,
         mark: session_block_lines(ACL_TOML, "api"),
         error_line: editor.toml_error_line,
+        stale: editor.toml_stale,
     };
     let rows = vec![
         ws_row("acl-financiero", ProjectColor::Violet, 2),
@@ -1028,6 +1133,8 @@ fn settings_workspaces(drag: Option<TreeDrag>, dropdown: Option<DropdownView>) -
         saving: false,
         toml: ECHO_TOML.into(),
         toml_error_line: None,
+        toml_stale: false,
+        problem: None,
         dropdown,
     };
     let workspaces = WorkspacesView {
@@ -1044,6 +1151,7 @@ fn settings_workspaces(drag: Option<TreeDrag>, dropdown: Option<DropdownView>) -
             scroll: 0,
             mark: session_block_lines(ECHO_TOML, "api-financiero"),
             error_line: None,
+            stale: false,
         },
         editor: Some(editor),
     };
@@ -1068,10 +1176,16 @@ fn settings_general_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &The
         check_updates: true,
         editor_command: String::new(),
         editor_hint: "edit".into(),
+        title_bar: ChoiceView {
+            label: "Integrated".into(),
+            other: None,
+            error: false,
+        },
         restart: RestartFields {
             font_family: true,
             font_size: true,
             shell: false,
+            title_bar: false,
         },
         status: StatusLine {
             text: "Not saved".into(),
@@ -1084,6 +1198,7 @@ fn settings_general_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &The
             scroll: 0,
             mark: None,
             error_line: None,
+            stale: false,
         },
         dropdown: None,
     };
@@ -1099,6 +1214,7 @@ fn settings_general_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &The
                 scroll: 0,
                 mark: None,
                 error_line: None,
+                stale: false,
             },
         },
     );
@@ -1250,6 +1366,7 @@ mod tests {
             scale,
             term_font_px: FONT_PX * scale,
             cell: (8.0 * scale, 17.0 * scale),
+            title_bar: TitleBarView::NATIVE,
         }
     }
 

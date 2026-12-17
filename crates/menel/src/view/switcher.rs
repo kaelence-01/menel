@@ -6,9 +6,7 @@ use menel_render::Rect;
 
 use super::canvas::{Canvas, rect};
 use super::palette::{dismiss_outside, input_line};
-use super::theme::{
-    CYAN, NEBULA, NEBULA_2, OBSIDIAN, SCRIM, SILVER, STAR, radius, size, space, text,
-};
+use super::theme::{CYAN, ELEVATED, NEBULA, SCRIM, SILVER, STAR, radius, size, space, text};
 use super::ui::{self, ButtonKind};
 use super::vm::{Hit, PaletteItem, SwitcherBody, SwitcherRow, SwitcherView};
 
@@ -55,7 +53,7 @@ pub(super) fn draw(c: &mut Canvas<'_>, sw: &SwitcherView, width: f32, height: f3
     };
     let area = rect(x, y, box_w, title_h + sep + body_h);
     dismiss_outside(c, area, width, height);
-    c.fill_bordered(area, OBSIDIAN, radius::CARD, NEBULA_2);
+    c.fill_bordered(area, ELEVATED, radius::CARD, NEBULA);
 
     title(c, sw, rect(x, y, box_w, title_h));
     c.fill(rect(x, y + title_h, box_w, sep), NEBULA, 0.0);
@@ -180,7 +178,7 @@ fn list_rows(
                 c.text(
                     r.x + inset,
                     cy,
-                    &title.to_uppercase(),
+                    title,
                     st,
                     Some((r.w - 2.0 * inset).max(0.0)),
                 );

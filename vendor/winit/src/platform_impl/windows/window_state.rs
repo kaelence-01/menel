@@ -1,6 +1,7 @@
 use crate::dpi::{PhysicalPosition, PhysicalSize, Size};
 use crate::icon::Icon;
 use crate::keyboard::ModifiersState;
+use crate::platform::windows::CaptionRegions;
 use crate::platform_impl::platform::{event_loop, util, Fullscreen, SelectedCursor};
 use crate::window::{Theme, WindowAttributes};
 use bitflags::bitflags;
@@ -56,6 +57,9 @@ pub(crate) struct WindowState {
     pub dragging: bool,
 
     pub skip_taskbar: bool,
+
+    /// MENEL patch: the app-drawn title bar, used by `WM_NCHITTEST`.
+    pub caption_regions: Option<CaptionRegions>,
 }
 
 #[derive(Clone)]
@@ -177,6 +181,7 @@ impl WindowState {
             dragging: false,
 
             skip_taskbar: false,
+            caption_regions: None,
         }
     }
 

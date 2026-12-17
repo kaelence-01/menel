@@ -4,7 +4,7 @@
 use menel_render::Rect;
 
 use super::canvas::{Canvas, rect};
-use super::theme::{CYAN, NEBULA, SILVER, STAR, project_color, size, space, text};
+use super::theme::{CYAN, SILVER, STAR, project_color, size, space, text};
 use super::ui;
 use super::vm::{Hit, SettingsView, TabBarView, ViewModel};
 use crate::layout::Preset;
@@ -13,17 +13,11 @@ pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) {
     let Some(bar) = &vm.tab_bar else {
         return;
     };
-    let line = c.px(size::BORDER);
-    c.fill(
-        rect(area.x, area.y + area.h - line, area.w, line),
-        NEBULA,
-        0.0,
-    );
     let cy = area.y + area.h / 2.0;
     let (xs, m, xl) = (c.px(space::XS), c.px(space::M), c.px(space::XL));
 
     let presets_left = presets(c, bar, area.x + area.w - xs, cy);
-    let x = pill(c, bar, area.x + xs, cy, (presets_left - area.x) / 3.0) + m;
+    let x = pill(c, bar, area.x + xs, cy, (presets_left - area.x) / 4.0) + m;
     let limit = presets_left - xl;
     let plus_w = c.px(size::SYMBOL);
     let settings_w = vm

@@ -162,11 +162,11 @@ workspace…** and **Add to workspace…** actions, and a project's `⋯`, now o
 
 ### General
 
-Font family, font size, default shell, editor command and the switches *Warn before pasting
+Font family, font size, default shell, title bar, editor command and the switches *Warn before pasting
 several lines*, *Copy on select* and *Check for updates*, with the `config.toml` that **Save**
 would write beside the form. Saving writes only the keys that changed and keeps your comments.
-Font family, font size and the default shell apply after a restart; the switches take effect
-when you save.
+Font family, font size, the default shell and the title bar (*Integrated* or *Native*) apply
+after a restart; the switches take effect when you save.
 
 ### Updates
 
@@ -347,6 +347,10 @@ check = true               # look for new releases automatically
 
 [editor]
 command = "code --wait"    # Open in pane ↗: program and args (else $EDITOR, then nano/notepad)
+
+[window]
+title_bar = "integrated"   # integrated: tabs in the title bar | native: the system's, dark
+                           # default integrated on Windows and macOS; applies on next start
 ```
 
 A mistake in the file never keeps the app from opening: MENEL uses the defaults for what it

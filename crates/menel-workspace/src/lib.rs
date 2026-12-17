@@ -16,7 +16,7 @@
 
 mod edit;
 
-pub use edit::{Document, Draft, DraftSession, Run, Saved, suggest_name};
+pub use edit::{Document, Draft, DraftSession, Run, Saved, slug, suggest_name};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -196,7 +196,8 @@ fn parent_dir(path: &Path) -> PathBuf {
 }
 
 /// True when `s` matches `[a-z0-9][a-z0-9._-]{0,31}`.
-fn valid_name(s: &str) -> bool {
+/// The rule for workspace and session names: `[a-z0-9][a-z0-9._-]{0,31}`.
+pub fn valid_name(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
         && b.len() <= 32

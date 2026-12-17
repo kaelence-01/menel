@@ -32,7 +32,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::Input::Ime::{GCS_COMPSTR, GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::Input::Pointer::{
     POINTER_FLAG_DOWN, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
@@ -46,7 +46,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
     RegisterClassExW, RegisterWindowMessageA, SetCursor, SetWindowPos, TranslateMessage,
-    CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTCAPTION, HTCLIENT,
+    CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, PT_PEN,
     PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE,
     SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
@@ -56,7 +57,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN, WM_POINTERUP,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_POINTERDOWN, WM_POINTERUP,
     WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
     WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED,
     WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
@@ -1216,6 +1218,132 @@ unsafe fn public_window_callback_inner(
             result = ProcResult::Value(0);
         },
 
+        // MENEL patch: with caption regions set, `WM_NCHITTEST` answers `HTMAXBUTTON` over the
+        // app's maximise button, so Windows 11 shows the snap layouts flyout. Windows then sends
+        // non-client messages there; turn them into the client mouse events the app expects.
+        WM_NCHITTEST => {
+            let hit = {
+                let state = userdata.window_state_lock();
+                caption_hit_test(window, &state, lparam)
+            };
+            match hit {
+                Some(code) => result = ProcResult::Value(code as LRESULT),
+                None => result = ProcResult::DefWindowProc(wparam),
+            }
+        },
+
+        // Over every non-client part of the bar, not only the button: leaving the button for the
+        // resize band or a drag area must move the app's hover too.
+        WM_NCMOUSEMOVE if caption_regions_set(userdata) => {
+            use crate::event::WindowEvent::CursorEntered;
+
+            let (x, y) = nc_to_client(window, lparam);
+            let position = PhysicalPosition::new(x as f64, y as f64);
+
+            let entered = {
+                let mut w = userdata.window_state_lock();
+                let inside = w.mouse.cursor_flags().contains(CursorFlags::IN_WINDOW);
+                if !inside {
+                    w.mouse.set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, true)).ok();
+                }
+                !inside
+            };
+            if entered {
+                userdata.send_event(Event::WindowEvent {
+                    window_id: RootWindowId(WindowId(window)),
+                    event: CursorEntered { device_id: DEVICE_ID },
+                });
+            }
+
+            // Both trackings, on every move: the cursor may leave toward the client area (which
+            // needs the client `WM_MOUSELEAVE` later) or toward outside the window
+            // (`WM_NCMOUSELEAVE`).
+            unsafe {
+                TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                    cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: window,
+                    dwHoverTime: HOVER_DEFAULT,
+                });
+                TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                    cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE | TME_NONCLIENT,
+                    hwndTrack: window,
+                    dwHoverTime: HOVER_DEFAULT,
+                });
+            }
+
+            send_cursor_moved(window, userdata, position);
+            // The maximise button stays ours; elsewhere Windows keeps its own handling.
+            result = if wparam == HTMAXBUTTON as usize {
+                ProcResult::Value(0)
+            } else {
+                ProcResult::DefWindowProc(wparam)
+            };
+        },
+
+        WM_NCMOUSELEAVE if caption_regions_set(userdata) => {
+            use crate::event::WindowEvent::CursorLeft;
+
+            // The cursor may only have moved from the button into the client area.
+            let (x, y) = cursor_client_pos(window);
+            let was_inside = userdata
+                .window_state_lock()
+                .mouse
+                .cursor_flags()
+                .contains(CursorFlags::IN_WINDOW);
+            if let PointerMoveKind::Leave = get_pointer_move_kind(window, was_inside, x, y) {
+                userdata
+                    .window_state_lock()
+                    .mouse
+                    .set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, false))
+                    .ok();
+                userdata.send_event(Event::WindowEvent {
+                    window_id: RootWindowId(WindowId(window)),
+                    event: CursorLeft { device_id: DEVICE_ID },
+                });
+            }
+            result = ProcResult::Value(0);
+        },
+
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK
+            if wparam == HTMAXBUTTON as usize && caption_regions_set(userdata) =>
+        {
+            use crate::event::ElementState::Pressed;
+            use crate::event::MouseButton::Left;
+            use crate::event::WindowEvent::MouseInput;
+
+            let (x, y) = nc_to_client(window, lparam);
+            send_cursor_moved(window, userdata, PhysicalPosition::new(x as f64, y as f64));
+
+            // Capture like `WM_LBUTTONDOWN`: the release then arrives as `WM_LBUTTONUP` even when
+            // the cursor left the button, so the app always sees the matching `Released`. A double
+            // click is just another press, never a system maximise.
+            unsafe { capture_mouse(window, &mut userdata.window_state_lock()) };
+            update_modifiers(window, userdata);
+            userdata.send_event(Event::WindowEvent {
+                window_id: RootWindowId(WindowId(window)),
+                event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Left },
+            });
+            // Not passed to `DefWindowProc`: it would track the button itself and paint a
+            // classic maximise button.
+            result = ProcResult::Value(0);
+        },
+
+        // Without capture (e.g. capture lost) the release still comes as a non-client message.
+        WM_NCLBUTTONUP if wparam == HTMAXBUTTON as usize && caption_regions_set(userdata) => {
+            use crate::event::ElementState::Released;
+            use crate::event::MouseButton::Left;
+            use crate::event::WindowEvent::MouseInput;
+
+            update_modifiers(window, userdata);
+            userdata.send_event(Event::WindowEvent {
+                window_id: RootWindowId(WindowId(window)),
+                event: MouseInput { device_id: DEVICE_ID, state: Released, button: Left },
+            });
+            result = ProcResult::Value(0);
+        },
+
         WM_NCLBUTTONDOWN => {
             if wparam == HTCAPTION as _ {
                 // Prevent the user event loop from pausing when left clicking the title bar.
@@ -1711,6 +1839,19 @@ unsafe fn public_window_callback_inner(
 
         WM_MOUSELEAVE => {
             use crate::event::WindowEvent::CursorLeft;
+
+            // MENEL patch: moving from the client area onto the maximise button leaves the client
+            // area for Windows, but not for the app; its `WM_NCMOUSEMOVE` keeps the cursor inside.
+            let over_max_button = {
+                let state = userdata.window_state_lock();
+                state.caption_regions.is_some()
+                    && caption_hit_test_at_cursor(window, &state) == Some(HTMAXBUTTON)
+            };
+            if over_max_button {
+                result = ProcResult::Value(0);
+                return;
+            }
+
             {
                 let mut w = userdata.window_state_lock();
                 w.mouse.set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, false)).ok();
@@ -2164,7 +2305,11 @@ unsafe fn public_window_callback_inner(
                 // The return value for the preceding `WM_NCHITTEST` message is conveniently
                 // provided through the low-order word of lParam. We use that here since
                 // `WM_MOUSEMOVE` seems to come after `WM_SETCURSOR` for a given cursor movement.
-                let in_client_area = super::loword(lparam as u32) as u32 == HTCLIENT;
+                let hit = super::loword(lparam as u32) as u32;
+                // MENEL patch: the app's maximise button is non-client for Windows but the app
+                // owns its cursor.
+                let in_client_area = hit == HTCLIENT
+                    || (hit == HTMAXBUTTON && window_state.caption_regions.is_some());
                 if in_client_area {
                     Some(window_state.mouse.selected_cursor.clone())
                 } else {
@@ -2673,6 +2818,113 @@ enum PointerMoveKind {
     Leave,
     /// Pointer is inside the window or `GetClientRect` failed.
     None,
+}
+
+// MENEL patch: helpers for caption hit-testing.
+
+fn caption_regions_set(userdata: &WindowData) -> bool {
+    userdata.window_state_lock().caption_regions.is_some()
+}
+
+fn nc_to_client(window: HWND, lparam: LPARAM) -> (i32, i32) {
+    let mut point = POINT {
+        x: super::get_x_lparam(lparam as u32) as i32,
+        y: super::get_y_lparam(lparam as u32) as i32,
+    };
+    unsafe { ScreenToClient(window, &mut point) };
+    (point.x, point.y)
+}
+
+fn cursor_client_pos(window: HWND) -> (i32, i32) {
+    let mut point = POINT { x: 0, y: 0 };
+    unsafe {
+        GetCursorPos(&mut point);
+        ScreenToClient(window, &mut point);
+    }
+    (point.x, point.y)
+}
+
+/// Sends `CursorMoved` unless the position is unchanged (spurious moves, as in `WM_MOUSEMOVE`).
+fn send_cursor_moved(window: HWND, userdata: &WindowData, position: PhysicalPosition<f64>) {
+    let moved = {
+        let mut w = userdata.window_state_lock();
+        let moved = w.mouse.last_position != Some(position);
+        w.mouse.last_position = Some(position);
+        moved
+    };
+    if moved {
+        update_modifiers(window, userdata);
+        userdata.send_event(Event::WindowEvent {
+            window_id: RootWindowId(WindowId(window)),
+            event: WindowEvent::CursorMoved { device_id: DEVICE_ID, position },
+        });
+    }
+}
+
+fn caption_hit_test_at_cursor(window: HWND, state: &WindowState) -> Option<u32> {
+    let mut point = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut point) };
+    caption_hit_test(window, state, pack_screen_point(point))
+}
+
+fn pack_screen_point(point: POINT) -> LPARAM {
+    ((point.x as i16 as u16 as u32) | ((point.y as i16 as u16 as u32) << 16)) as LPARAM
+}
+
+/// Answer for `WM_NCHITTEST`, or `None` to leave it to `DefWindowProc`.
+fn caption_hit_test(window: HWND, state: &WindowState, lparam: LPARAM) -> Option<u32> {
+    let regions = state.caption_regions.as_ref()?;
+    let flags = state.window_flags;
+    if flags.contains(WindowFlags::MARKER_DECORATIONS) || state.fullscreen.is_some() {
+        return None;
+    }
+
+    let (px, py) = nc_to_client(window, lparam);
+    let (px, py) = (px as i64, py as i64);
+
+    if regions.resize_band > 0
+        && flags.contains(WindowFlags::RESIZABLE)
+        && !util::is_maximized(window)
+    {
+        let mut rect: RECT = unsafe { mem::zeroed() };
+        if unsafe { GetClientRect(window, &mut rect) } != 0 {
+            let band = regions.resize_band as i64;
+            let left = px - (rect.left as i64) < band;
+            let right = (rect.right as i64) - px <= band;
+            let top = py - (rect.top as i64) < band;
+            let bottom = (rect.bottom as i64) - py <= band;
+            // Windows only hit-tests points of the window, so a point outside the client rect
+            // (the 1 px row the undecorated shadow leaves at the top) is on an edge.
+            {
+                let code = match (left, right, top, bottom) {
+                    (true, _, true, _) => Some(HTTOPLEFT),
+                    (_, true, true, _) => Some(HTTOPRIGHT),
+                    (true, _, _, true) => Some(HTBOTTOMLEFT),
+                    (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                    (true, ..) => Some(HTLEFT),
+                    (_, true, ..) => Some(HTRIGHT),
+                    (_, _, true, _) => Some(HTTOP),
+                    (_, _, _, true) => Some(HTBOTTOM),
+                    _ => None,
+                };
+                if let Some(code) = code {
+                    return Some(code);
+                }
+            }
+        }
+    }
+
+    let contains = |r: &crate::platform::windows::CaptionRect| {
+        let (x, y) = (r.x as i64, r.y as i64);
+        px >= x && px < x + r.width as i64 && py >= y && py < y + r.height as i64
+    };
+    if regions.maximize.as_ref().is_some_and(contains) {
+        return Some(HTMAXBUTTON);
+    }
+    if regions.drag.iter().any(contains) {
+        return Some(HTCAPTION);
+    }
+    Some(HTCLIENT)
 }
 
 fn get_pointer_move_kind(

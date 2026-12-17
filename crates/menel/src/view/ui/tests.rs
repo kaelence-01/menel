@@ -26,24 +26,24 @@ fn area(w: f32, h: f32) -> Rect {
 }
 
 #[test]
-fn card_has_a_nebula_border() {
+fn card_is_an_obsidian_surface_without_a_border() {
     let mut m = measure;
     let mut c = Canvas::new(1.0, VOID, &mut m);
     card(&mut c, area(100.0, 80.0));
     let r = &c.frame.rects[0];
     assert_eq!(r.color, OBSIDIAN);
-    assert_eq!(r.border.map(|b| b.color), Some(NEBULA));
-    assert_eq!(r.radius, 6.0);
+    assert_eq!(r.border, None);
+    assert_eq!(r.radius, radius::CARD);
 }
 
 #[test]
-fn section_heading_is_uppercase_with_divider() {
+fn section_heading_is_in_sentence_case_without_a_divider() {
     let mut m = measure;
     let mut c = Canvas::new(1.0, VOID, &mut m);
     let band = section_heading(&mut c, area(300.0, 200.0), "Sessions");
     assert_eq!(band.h, size::SECTION_H);
-    assert_eq!(c.frame.texts[0].text, "SESSIONS");
-    assert!(c.frame.rects.iter().any(|r| r.color == NEBULA));
+    assert_eq!(c.frame.texts[0].text, "Sessions");
+    assert!(c.frame.rects.is_empty());
 }
 
 #[test]
@@ -57,13 +57,8 @@ fn chip_pushes_status_shape_and_label() {
         assert_eq!(c.frame.icons[0].icon, theme::status_icon(dot));
         assert_eq!(c.frame.icons[0].color, theme::status_color(dot));
         assert_eq!(c.frame.texts[0].text, "label");
-        assert_eq!(c.frame.rects[0].border.map(|b| b.color), Some(NEBULA_2));
-        let want = if matches!(dot, Dot::Shell | Dot::Ended) {
-            SILVER
-        } else {
-            theme::status_color(dot)
-        };
-        assert_eq!(c.frame.texts[0].color, want);
+        assert!(c.frame.rects.is_empty(), "no border or fill");
+        assert_eq!(c.frame.texts[0].color, SILVER);
     }
 }
 
@@ -97,7 +92,7 @@ fn primary_button_is_cyan_and_secondary_is_not() {
     assert_eq!(p.h, size::CONTROL_H);
     button(&mut c, 200.0, 50.0, "Dismiss", ButtonKind::Secondary);
     assert_eq!(c.frame.rects[1].color, NEBULA);
-    assert_eq!(c.frame.rects[1].border.map(|b| b.color), Some(NEBULA_2));
+    assert_eq!(c.frame.rects[1].border, None);
     assert_eq!(c.frame.texts[1].color, STAR);
 }
 
@@ -118,7 +113,8 @@ fn kbd_draws_its_keys() {
     let mut c = Canvas::new(1.0, VOID, &mut m);
     let r = kbd(&mut c, 10.0, 20.0, "Ctrl+K");
     assert_eq!(c.frame.texts[0].text, "Ctrl+K");
-    assert_eq!(c.frame.rects[0].border.map(|b| b.color), Some(NEBULA_2));
+    assert_eq!(c.frame.rects[0].color, NEBULA);
+    assert_eq!(c.frame.rects[0].border, None);
     assert_eq!(r.x, 10.0);
 }
 
@@ -180,14 +176,12 @@ fn sparkline_draws_nothing_without_data() {
 }
 
 #[test]
-fn selected_row_has_a_cyan_edge() {
+fn selected_row_is_a_nebula_fill_without_an_edge() {
     let mut m = measure;
     let mut c = Canvas::new(1.0, VOID, &mut m);
     list_row(&mut c, area(200.0, 44.0), true);
+    assert_eq!(c.frame.rects.len(), 1);
     assert_eq!(c.frame.rects[0].color, NEBULA);
-    let edge = &c.frame.rects[1];
-    assert_eq!(edge.color, CYAN);
-    assert_eq!(edge.rect.w, size::ROW_EDGE);
 }
 
 #[test]
@@ -275,7 +269,7 @@ fn catalogue_shows_every_status_and_role() {
         );
     }
     for label in [
-        "Working", "Waiting", "Failed", "Ended", "MENEL", "STATUS", "AF",
+        "Working", "Waiting", "Failed", "Ended", "MENEL", "Status", "AF",
     ] {
         assert!(c.frame.texts.iter().any(|t| t.text == label), "{label}");
     }
@@ -331,15 +325,25 @@ fn segmented_returns_ordered_buttons_ending_at_right_with_one_selected() {
     let rs = segmented(&mut c, 400.0, 20.0, &["Focus", "Grid", "Columns"], Some(1));
     assert_eq!(rs.len(), 3);
     assert!(rs[0].x < rs[1].x && rs[1].x < rs[2].x);
-    assert_eq!(rs[2].x + rs[2].w, 400.0);
+    assert_eq!(rs[2].x + rs[2].w, 400.0 - size::SEGMENT_INSET);
     assert!(rs.iter().all(|r| r.h == size::SEGMENT_H));
-    let cyan = c
+    assert!(
+        rs.windows(2).all(|w| w[0].x + w[0].w == w[1].x),
+        "one track"
+    );
+    let track = &c.frame.rects[0];
+    assert_eq!((track.color, track.border), (OBSIDIAN, None));
+    assert_eq!(track.rect.x + track.rect.w, 400.0);
+    let selected: Vec<_> = c
         .frame
         .rects
         .iter()
-        .filter(|p| p.border.map(|b| b.color) == Some(CYAN))
-        .count();
-    assert_eq!(cyan, 1);
+        .filter(|p| p.color == NEBULA_2)
+        .collect();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].rect, rs[1]);
+    let ink = |l: &str| c.frame.texts.iter().find(|t| t.text == l).unwrap().color;
+    assert_eq!((ink("Grid"), ink("Focus")), (STAR, SILVER));
     assert!(segmented(&mut c, 10.0, 5.0, &[], None).is_empty());
 }
 
@@ -770,7 +774,7 @@ fn sheet_dims_the_area_and_returns_its_card_content() {
     let content = sheet(&mut c, a);
     assert_eq!((c.frame.rects[0].rect, c.frame.rects[0].color), (a, SCRIM));
     let frame = c.frame.rects[1].rect;
-    assert_eq!(c.frame.rects[1].color, OBSIDIAN);
+    assert_eq!(c.frame.rects[1].color, ELEVATED);
     assert_eq!(
         frame,
         rect(
@@ -812,7 +816,7 @@ fn catalogue_has_a_form_card() {
     let mut m = measure;
     let mut c = Canvas::new(1.0, VOID, &mut m);
     catalogue(&mut c, area(1440.0, 1420.0));
-    for label in ["FORM", "Name", "my-project", "Auto", "▾", "×"] {
+    for label in ["Form", "Name", "my-project", "Auto", "▾", "×"] {
         assert!(c.frame.texts.iter().any(|t| t.text == label), "{label}");
     }
     assert!(
@@ -873,18 +877,13 @@ fn tree_row_shows_the_arrow_only_below_the_root() {
 }
 
 #[test]
-fn tree_row_without_a_dot_has_no_mark_and_a_selected_one_has_the_edge() {
+fn tree_row_without_a_dot_has_no_mark_and_a_selected_one_has_the_fill() {
     let mut m = measure;
     let mut c = Canvas::new(1.0, VOID, &mut m);
     let r = rect(0.0, 0.0, 200.0, ROW_H);
     tree_row(&mut c, r, "docs", 0, None, true, true, TreeDrop::None);
     assert!(c.frame.icons.is_empty());
-    assert!(
-        c.frame
-            .rects
-            .iter()
-            .any(|p| p.color == CYAN && p.rect.w == size::ROW_EDGE)
-    );
+    assert!(c.frame.rects.iter().any(|p| p.color == NEBULA));
     assert_eq!(c.frame.overlay.len(), 1);
 }
 
@@ -951,8 +950,8 @@ fn popover_sits_above_the_anchor_right_aligned_on_the_popup_layer() {
     let content = popover(&mut c, anchor, 320.0, 150.0, bounds);
     assert!(c.frame.rects.is_empty());
     let card = &c.frame.popup.rects[0];
-    assert_eq!(card.color, OBSIDIAN);
-    assert_eq!(card.border.map(|b| b.color), Some(NEBULA_2));
+    assert_eq!(card.color, ELEVATED);
+    assert_eq!(card.border.map(|b| b.color), Some(NEBULA));
     assert_eq!(card.rect.x + card.rect.w, anchor.x + anchor.w);
     assert!(card.rect.y + card.rect.h <= anchor.y);
     assert_eq!(content.x, card.rect.x + space::XL);
@@ -1261,4 +1260,39 @@ fn a_dropdown_without_room_draws_nothing() {
     let mut c = Canvas::new(1.0, VOID, &mut m);
     let anchor = rect(0.0, 0.0, 200.0, size::FIELD_H);
     assert!(dropdown(&mut c, anchor, &options(3, 0), anchor).is_empty());
+}
+
+#[test]
+fn caption_button_glyphs_follow_hover_and_the_maximised_state() {
+    let draw = |kind, maximized, hovered| {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, VOID, &mut m);
+        caption_button(&mut c, area(46.0, 36.0), kind, maximized, hovered);
+        c.frame
+    };
+    let rest = draw(CaptionKind::Minimize, false, false);
+    assert_eq!(rest.rects.len(), 1);
+    assert_eq!(rest.rects[0].color, SILVER);
+    assert_eq!(
+        draw(CaptionKind::Minimize, false, true).rects[1].color,
+        STAR
+    );
+
+    assert_eq!(draw(CaptionKind::Maximize, false, false).rects.len(), 1);
+    let restore = draw(CaptionKind::Maximize, true, false);
+    assert_eq!(restore.rects.len(), 2);
+    assert!(
+        restore
+            .rects
+            .iter()
+            .all(|r| r.border.is_some_and(|b| b.color == SILVER))
+    );
+
+    let close = draw(CaptionKind::Close, false, true);
+    assert_eq!(close.rects[0].color, theme::CAPTION_CLOSE);
+    assert_eq!(
+        (close.texts[0].text.as_str(), close.texts[0].color),
+        ("×", STAR)
+    );
+    assert_eq!(draw(CaptionKind::Close, false, false).rects.len(), 0);
 }

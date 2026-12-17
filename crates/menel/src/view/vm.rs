@@ -589,8 +589,19 @@ pub struct EditorView {
     pub toml: String,
     /// The line of `toml` an error is about, when the message names one.
     pub toml_error_line: Option<usize>,
+    /// The draft does not render: `toml` is the last text that did.
+    pub toml_stale: bool,
+    /// The error that stops saving, when its field is on the form shown.
+    pub problem: Option<FieldProblem>,
     /// The open list of the focused select.
     pub dropdown: Option<DropdownView>,
+}
+
+/// An error of the form in plain words, drawn under `field`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldProblem {
+    pub field: EditorField,
+    pub text: String,
 }
 
 /// The open list of a select, under the focused one.
@@ -675,6 +686,8 @@ pub struct TomlPanel {
     /// First and last line of the selected session's block, inclusive.
     pub mark: Option<(usize, usize)>,
     pub error_line: Option<usize>,
+    /// `text` is the last version that was valid, not what the form holds now.
+    pub stale: bool,
 }
 
 /// A control of the General form that can take the keyboard focus.
@@ -684,6 +697,7 @@ pub enum GeneralField {
     FontSize,
     Shell,
     ShellOther,
+    TitleBar,
     WarnMultiline,
     CopyOnSelect,
     CheckUpdates,
@@ -698,6 +712,7 @@ pub struct RestartFields {
     pub font_family: bool,
     pub font_size: bool,
     pub shell: bool,
+    pub title_bar: bool,
 }
 
 /// The General form (ADR-0017 §4) and its TOML.
@@ -717,6 +732,8 @@ pub struct GeneralView {
     pub editor_command: String,
     /// What the empty editor field says: the command MENEL would use.
     pub editor_hint: String,
+    /// The title bar select: Integrated or Native (ADR-0020).
+    pub title_bar: ChoiceView,
     pub restart: RestartFields,
     pub status: StatusLine,
     /// The file changed on disk while the form has unsaved edits.
@@ -871,6 +888,49 @@ pub enum Hit {
     UpdateDetails,
     /// The link to the release notes of the known release.
     UpdateNotes,
+    /// A caption button of the integrated title bar (ADR-0020).
+    Caption(CaptionKind),
+    /// Free space of the integrated title bar: it moves the window. On Windows the system does
+    /// it from the caption regions; elsewhere the app starts the drag.
+    TitleDrag,
+}
+
+/// A caption button the integrated title bar draws (Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptionKind {
+    Minimize,
+    /// Maximise, or restore when the window is maximised.
+    Maximize,
+    Close,
+}
+
+/// The window's title bar as the view lays it out (ADR-0020).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TitleBarView {
+    /// The top row spans the window and replaces the system's title bar.
+    pub integrated: bool,
+    /// Draw minimise, maximise and close (Windows).
+    pub buttons: bool,
+    /// Logical px left free at the left for the macOS traffic lights.
+    pub leading_inset: f32,
+    /// The maximise button shows restore.
+    pub maximized: bool,
+    /// No buttons and no drag space.
+    pub fullscreen: bool,
+    /// The caption button under the pointer.
+    pub hover: Option<CaptionKind>,
+}
+
+impl TitleBarView {
+    /// The system draws the title bar; MENEL's layout is unchanged.
+    pub const NATIVE: Self = Self {
+        integrated: false,
+        buttons: false,
+        leading_inset: 0.0,
+        maximized: false,
+        fullscreen: false,
+        hover: None,
+    };
 }
 
 /// A clickable area of the last frame.
@@ -891,6 +951,7 @@ pub struct ViewConfig {
     pub term_font_px: f32,
     /// Terminal cell `(width, height)` for `term_font_px` (from `Renderer::cell_size`).
     pub cell: (f32, f32),
+    pub title_bar: TitleBarView,
 }
 
 #[cfg(test)]

@@ -483,6 +483,7 @@ impl Settings {
                     .and_then(Editor::selected_session)
                     .and_then(|name| session_block_lines(&ev.toml, name)),
                 error_line: ev.toml_error_line,
+                stale: ev.toml_stale,
             },
             None => TomlPanel {
                 file: String::new(),
@@ -490,6 +491,7 @@ impl Settings {
                 scroll: 0,
                 mark: None,
                 error_line: None,
+                stale: false,
             },
         };
         SettingsView {
@@ -1078,6 +1080,7 @@ command = ["cargo", "watch"]
             copy_on_select: true,
             check_updates: true,
             editor_command: None,
+            title_bar: None,
         };
         let form = GeneralForm::open(&dir.join("config.toml"), general, None, "sh".into());
         s.set_general(form);

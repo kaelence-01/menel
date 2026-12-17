@@ -72,6 +72,8 @@ if ($CheckPath) {
 
 Write-Host '8. host data'
 Set-Content -Path "$dir\state.json" -Value '{}'
+# What an interrupted in-app update leaves; the uninstaller must still remove `bin`.
+Set-Content -Path "$bin\menel.exe.1.new" -Value ''
 
 Write-Host '9. silent uninstall'
 Check ((Invoke-Wait "$dir\uninstall.exe" @('/S', "_?=$dir")) -eq 0) 'uninstaller exits 0'
