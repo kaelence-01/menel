@@ -1,7 +1,7 @@
 # ADR-0020 — Integrated title bar
 
-- **Status:** Accepted (2026-12-15). Step 1 and step 2 are not built yet; see *Implementation
-  plan*.
+- **Status:** Accepted (2026-12-15). Built (2026-12-17): step 1, the snap layouts spike (passed
+  on Windows 11) and step 2.
 - **Date:** 2026-12-15
 - **Follows:** [ADR-0019](0019-quiet-surfaces.md) (the title bar was left out of its phase 2)
 - **Amends:** [ADR-0006](0006-cross-platform.md) (a new platform crate, `menel-window`)
@@ -122,7 +122,7 @@ coloured VOID (no tabs in the bar), and this ADR is amended.
 2. **`integrated` is the default** on Windows and macOS as soon as step 2 ships; `native` stays
    in Settings › General as the way back.
 3. **The close button turns red on hover** (`CAPTION_CLOSE`), as on every Windows app.
-4. Development goes on one branch, `docs/titlebar-adr`, after this documentation: step 1, the
+4. Development goes on one branch, `feature/titlebar`, after this documentation: step 1, the
    spike and step 2 land together.
 
 ## Alternatives considered
@@ -156,7 +156,7 @@ coloured VOID (no tabs in the bar), and this ADR is amended.
 
 ## Implementation plan
 
-One branch (`docs/titlebar-adr`), in this order. Each task ends with `make ci` green; the
+One branch (`feature/titlebar`), in this order. Each task ends with `make ci` green; the
 devlog entry of the branch grows with each one.
 
 ### T1 — Step 1: dark native caption

@@ -33,7 +33,7 @@ use theme::{
     CYAN, DIM, OBSIDIAN, VOID, WAITING, format_cpu, format_mem, radius, size, space, text,
 };
 use ui::ButtonKind;
-use vm::{Dot, Hit, HitRegion, HostStatus, UpdateView, ViewConfig, ViewModel};
+use vm::{CaptionKind, Dot, Hit, HitRegion, HostStatus, UpdateView, ViewConfig, ViewModel};
 
 const COMMAND_HINT: &str = "Ctrl+Shift+P";
 
@@ -141,6 +141,46 @@ pub fn panel_at(
     has(&attention).then_some(Panel::Attention)
 }
 
+/// The drag areas and the maximise button of the integrated title bar, physical px.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CaptionLayout {
+    pub drag: Vec<Rect>,
+    pub maximize: Option<Rect>,
+}
+
+/// What the app tells Windows after each frame: each `Hit::TitleDrag` region minus the x-ranges
+/// of the hits registered after it that overlap it (a later hit wins over the drag area).
+pub fn caption_layout(hits: &[HitRegion]) -> CaptionLayout {
+    let overlaps = |a: &Rect, b: &Rect| {
+        a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+    };
+    let mut drag = Vec::new();
+    for (i, h) in hits.iter().enumerate() {
+        if h.hit != Hit::TitleDrag {
+            continue;
+        }
+        let bar = h.rect;
+        let mut cuts: Vec<(f32, f32)> = hits[i + 1..]
+            .iter()
+            .filter(|o| overlaps(&bar, &o.rect))
+            .map(|o| (o.rect.x, o.rect.x + o.rect.w))
+            .collect();
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut from = bar.x;
+        for (start, end) in cuts.into_iter().chain([(bar.x + bar.w, bar.x + bar.w)]) {
+            if start - from >= 1.0 {
+                drag.push(rect(from, bar.y, start - from, bar.h));
+            }
+            from = from.max(end);
+        }
+    }
+    let maximize = hits
+        .iter()
+        .find(|h| h.hit == Hit::Caption(CaptionKind::Maximize))
+        .map(|h| h.rect);
+    CaptionLayout { drag, maximize }
+}
+
 /// Builds the frame and the clickable regions for one redraw.
 pub fn build(
     vm: &ViewModel,
@@ -152,12 +192,34 @@ pub fn build(
     let reg = geometry::regions(width, height, vm.show_right_panel, cfg);
     let mut c = Canvas::new(cfg.scale, VOID, measure);
 
-    sidebar::draw(&mut c, vm, reg.sidebar);
+    let tb = cfg.title_bar;
+    // The drag area is registered first: every later hit wins over it (and the app subtracts them).
+    if let Some(bar) = reg.title {
+        c.fill(bar, VOID, 0.0);
+        if !tb.fullscreen {
+            c.hit(bar, Hit::TitleDrag);
+        }
+    }
+    if let Some(band) = reg.brand {
+        sidebar::brand_band(&mut c, vm, band);
+    }
+    sidebar::draw(&mut c, vm, reg.sidebar, reg.title.is_none());
     if let Some(r) = reg.right {
         right::draw(&mut c, vm, r);
     }
 
     tabbar::draw(&mut c, vm, reg.tabs);
+    if tb.integrated && tb.buttons && !tb.fullscreen {
+        let kinds = [
+            CaptionKind::Minimize,
+            CaptionKind::Maximize,
+            CaptionKind::Close,
+        ];
+        for (r, kind) in geometry::caption_rects(width, cfg).into_iter().zip(kinds) {
+            ui::caption_button(&mut c, r, kind, tb.maximized, tb.hover == Some(kind));
+            c.hit(r, Hit::Caption(kind));
+        }
+    }
 
     let in_settings = vm.settings.as_ref().filter(|s| s.focused);
     let geoms = if in_settings.is_some() {

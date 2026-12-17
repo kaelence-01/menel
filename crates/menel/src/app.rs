@@ -55,8 +55,8 @@ use crate::switcher;
 use crate::update::{FirstStart, Updater, first_start};
 use crate::view;
 use crate::view::vm::{
-    EditorHit, Hit, HitRegion, SettingsHit, UpdateState, UpdateView, UpdatesFocus, UpdatesView,
-    ViewConfig,
+    CaptionKind, EditorHit, Hit, HitRegion, SettingsHit, TitleBarView, UpdateState, UpdateView,
+    UpdatesFocus, UpdatesView, ViewConfig,
 };
 use crate::workspace;
 use crate::workspace::Seed;
@@ -394,6 +394,18 @@ struct App {
     pending: workspace::PendingChildren,
     workspace: Option<PathBuf>,
     clicks: ClickTracker,
+    /// Double-click detection on the title bar's drag area (macOS).
+    title_clicks: ClickTracker,
+    /// The frame this window was created with; a config reload does not change it.
+    window_bar: menel_window::TitleBar,
+    /// The caption button that got the left press; it acts on release over the same button.
+    caption_pressed: Option<CaptionKind>,
+    /// The close button was released; `window_event` runs the close request, which needs the
+    /// event loop.
+    close_pending: bool,
+    /// The last caption regions given to the window; the outer `None` means none sent yet.
+    sent_regions: Option<Option<menel_window::CaptionRegions>>,
+    window_title: String,
     held: Option<Held>,
     picker: Option<SessionId>,
     last_motion: Option<(SessionId, (u16, u16))>,
@@ -467,6 +479,12 @@ impl App {
             workspace,
             pending: workspace::PendingChildren::default(),
             clicks: ClickTracker::default(),
+            title_clicks: ClickTracker::default(),
+            window_bar: config.title_bar,
+            caption_pressed: None,
+            close_pending: false,
+            sent_regions: None,
+            window_title: String::new(),
             held: None,
             picker: None,
             last_motion: None,
@@ -496,6 +514,7 @@ impl App {
                 scale: 1.0,
                 term_font_px: zoom,
                 cell: (8.0, 16.0),
+                title_bar: TitleBarView::NATIVE,
             },
             font_px: zoom,
             config,
@@ -552,6 +571,12 @@ impl App {
             scale: scale * self.zoom(),
             term_font_px: font,
             cell,
+            title_bar: title_bar_view(
+                self.window_bar,
+                window.is_maximized(),
+                window.fullscreen().is_some(),
+                self.cfg.title_bar.hover,
+            ),
         };
         self.state.set_layout_area(
             view::layout_area(
@@ -2078,6 +2103,7 @@ impl App {
             copy_on_select: c.copy_on_select,
             check_updates: c.check_updates,
             editor_command: c.editor_command.clone(),
+            title_bar: Some(c.title_bar),
         }
     }
 
@@ -2352,6 +2378,53 @@ impl App {
         self.redraw();
     }
 
+    /// Acts on a caption button released over the button that got the press.
+    fn caption_action(&mut self, kind: CaptionKind) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        match kind {
+            CaptionKind::Minimize => window.set_minimized(true),
+            CaptionKind::Maximize => window.set_maximized(!window.is_maximized()),
+            CaptionKind::Close => self.close_pending = true,
+        }
+    }
+
+    fn set_caption_hover(&mut self, hover: Option<CaptionKind>) {
+        if self.cfg.title_bar.hover != hover {
+            self.cfg.title_bar.hover = hover;
+            self.redraw();
+        }
+    }
+
+    /// Gives the window the drag and maximise regions of the last frame when they changed.
+    fn send_caption_regions(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let tb = self.cfg.title_bar;
+        let regions = (tb.integrated && !tb.fullscreen).then(|| {
+            caption_regions(
+                &view::caption_layout(&self.hits),
+                window.scale_factor() as f32,
+            )
+        });
+        if self.sent_regions.as_ref() != Some(&regions) {
+            menel_window::set_caption_regions(window, self.window_bar, regions.as_ref());
+            self.sent_regions = Some(regions);
+        }
+    }
+
+    fn set_window_title(&mut self, focused: Option<&str>) {
+        let title = window_title(focused);
+        if title != self.window_title {
+            if let Some(w) = &self.window {
+                w.set_title(&title);
+            }
+            self.window_title = title;
+        }
+    }
+
     /// The window's close button. When the user chose to install the update on close, the
     /// update runs first with its progress in the chip and the process exits when it is done;
     /// the host connection drops meanwhile and nothing needs the UI thread to wait.
@@ -2591,6 +2664,8 @@ impl App {
             | Hit::UpdateOnClose
             | Hit::UpdateDetails
             | Hit::UpdateNotes => self.update_hit(hit),
+            // Caption buttons act on release and the drag area on press (`mouse_press`).
+            Hit::Caption(_) | Hit::TitleDrag => {}
         }
     }
 
@@ -2924,6 +2999,15 @@ impl App {
 
     fn mouse_release(&mut self, btn: MouseBtn) {
         self.last_motion = None;
+        if btn == MouseBtn::Left
+            && let Some(kind) = self.caption_pressed.take()
+        {
+            let (x, y) = self.cursor;
+            if self.hit_at(x, y) == Some(Hit::Caption(kind)) {
+                self.caption_action(kind);
+            }
+            return;
+        }
         if btn == MouseBtn::Left && self.settings.as_ref().is_some_and(Settings::is_dragging) {
             return self.finish_tree_drag();
         }
@@ -2976,6 +3060,23 @@ impl App {
         }
     }
 
+    /// A left press on the title bar's drag area when the app moves the window: a second press
+    /// within the double-click interval toggles maximise, any other starts the drag.
+    fn title_press(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        if self
+            .title_clicks
+            .register(Instant::now(), SessionId(0), (0, 0))
+            == 2
+        {
+            window.set_maximized(!window.is_maximized());
+        } else if let Err(e) = window.drag_window() {
+            eprintln!("menel: cannot start the window drag: {e}");
+        }
+    }
+
     fn mouse_press(&mut self, btn: MouseBtn) {
         self.last_motion = None;
         let (cx, cy) = self.cursor;
@@ -2998,6 +3099,18 @@ impl App {
                 s.begin_drag(n);
             }
             return self.redraw();
+        }
+        if btn == MouseBtn::Left {
+            match self.hit_at(cx, cy) {
+                Some(Hit::Caption(kind)) => {
+                    self.caption_pressed = Some(kind);
+                    return;
+                }
+                Some(Hit::TitleDrag) if menel_window::app_starts_drag(self.window_bar) => {
+                    return self.title_press();
+                }
+                _ => {}
+            }
         }
         if btn == MouseBtn::Left && self.begin_chrome_drag() {
             self.update_cursor();
@@ -3128,7 +3241,15 @@ impl App {
 
     fn pointer_moved(&mut self) {
         self.update_cursor();
-        if self.palette.is_some() || self.updater.popover_open() || self.picker.is_some() {
+        let overlay =
+            self.palette.is_some() || self.updater.popover_open() || self.picker.is_some();
+        let (x, y) = self.cursor;
+        let hover = match self.hit_at(x, y) {
+            Some(Hit::Caption(kind)) if !overlay => Some(kind),
+            _ => None,
+        };
+        self.set_caption_hover(hover);
+        if overlay {
             return;
         }
         if self.settings.as_ref().is_some_and(Settings::is_dragging) {
@@ -3408,6 +3529,7 @@ impl App {
             return;
         };
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let focused_label = vm.panes.iter().find(|p| p.focused).map(|p| p.title.clone());
         let (frame, hits) = view::build(&vm, w, h, &self.cfg, &mut |t, s, r, wt, tr| {
             renderer.measure(t, s, r, wt, tr)
         });
@@ -3415,6 +3537,53 @@ impl App {
         if let Err(e) = renderer.render(&frame) {
             self.banner(format!("render error: {e}"));
         }
+        self.send_caption_regions();
+        self.set_window_title(focused_label.as_deref());
+    }
+}
+
+/// The title bar as the view lays it out: integrated only where the app draws it (Windows
+/// buttons, macOS drag); elsewhere the system keeps the frame.
+fn title_bar_view(
+    bar: menel_window::TitleBar,
+    maximized: bool,
+    fullscreen: bool,
+    hover: Option<CaptionKind>,
+) -> TitleBarView {
+    let buttons = menel_window::draws_caption_buttons(bar);
+    TitleBarView {
+        integrated: bar == menel_window::TitleBar::Integrated
+            && (buttons || menel_window::app_starts_drag(bar)),
+        buttons,
+        leading_inset: menel_window::leading_inset(bar),
+        maximized,
+        fullscreen,
+        hover,
+    }
+}
+
+/// The band keeps its size under chrome zoom, so it takes the window scale, not `cfg.scale`.
+fn caption_regions(
+    layout: &view::CaptionLayout,
+    window_scale: f32,
+) -> menel_window::CaptionRegions {
+    let rect = |r: &Rect| menel_window::Rect {
+        x: r.x,
+        y: r.y,
+        w: r.w,
+        h: r.h,
+    };
+    menel_window::CaptionRegions {
+        drag: layout.drag.iter().map(rect).collect(),
+        maximize: layout.maximize.as_ref().map(rect),
+        resize_band: view::theme::size::RESIZE_BAND * window_scale,
+    }
+}
+
+fn window_title(focused: Option<&str>) -> String {
+    match focused {
+        Some(label) => format!("MENEL \u{2014} {label}"),
+        None => "MENEL".to_owned(),
     }
 }
 
@@ -3509,12 +3678,14 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_some() {
             return;
         }
-        let mut attrs = Window::default_attributes()
-            .with_title("MENEL")
-            // MENEL has no light theme: without this, Windows in light mode draws a white caption.
-            .with_theme(Some(winit::window::Theme::Dark))
-            .with_inner_size(LogicalSize::new(1440.0, 900.0))
-            .with_min_inner_size(LogicalSize::new(900.0, 560.0));
+        self.window_bar = self.config.title_bar;
+        let mut attrs = menel_window::attributes(
+            Window::default_attributes()
+                .with_title("MENEL")
+                .with_inner_size(LogicalSize::new(1440.0, 900.0))
+                .with_min_inner_size(LogicalSize::new(900.0, 560.0)),
+            self.window_bar,
+        );
         match winit::window::Icon::from_rgba(menel_render::icons::app_icon(64), 64, 64) {
             Ok(icon) => attrs = attrs.with_window_icon(Some(icon)),
             Err(e) => eprintln!("menel: cannot build the window icon: {e}"),
@@ -3764,8 +3935,14 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorLeft { .. } => {
                 self.last_motion = None;
                 self.clear_hover();
+                self.set_caption_hover(None);
             }
-            WindowEvent::MouseInput { state, button, .. } => self.mouse_button(state, button),
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.mouse_button(state, button);
+                if std::mem::take(&mut self.close_pending) {
+                    self.close_requested(event_loop);
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             _ => {}
         }
@@ -3878,6 +4055,45 @@ mod tests {
             shift,
             ..Mods::default()
         }
+    }
+
+    #[test]
+    fn caption_regions_keep_the_rects_and_scale_only_the_band() {
+        let layout = view::CaptionLayout {
+            drag: vec![Rect {
+                x: 10.0,
+                y: 0.0,
+                w: 200.0,
+                h: 36.0,
+            }],
+            maximize: Some(Rect {
+                x: 900.0,
+                y: 0.0,
+                w: 46.0,
+                h: 36.0,
+            }),
+        };
+        let r = caption_regions(&layout, 1.5);
+        assert_eq!(r.drag.len(), 1);
+        assert_eq!((r.drag[0].x, r.drag[0].w), (10.0, 200.0));
+        assert_eq!(r.maximize.map(|m| m.x), Some(900.0));
+        assert_eq!(r.resize_band, view::theme::size::RESIZE_BAND * 1.5);
+    }
+
+    #[test]
+    fn window_title_names_the_focused_session() {
+        assert_eq!(window_title(None), "MENEL");
+        assert_eq!(
+            window_title(Some("api › main")),
+            "MENEL \u{2014} api › main"
+        );
+    }
+
+    #[test]
+    fn native_bar_never_integrates() {
+        let v = title_bar_view(menel_window::TitleBar::Native, true, false, None);
+        assert!(!v.integrated && !v.buttons);
+        assert!(v.maximized);
     }
 
     #[test]

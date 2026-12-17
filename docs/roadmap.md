@@ -86,7 +86,7 @@ and input latency per session. Running them is **optional** and never blocks a m
 - [x] UI design system (ADR-0009): bundled fonts, tokens, components, vector icons and window icon, UI gallery
 - [x] UI restyle: every screen built from the design system (the approved canvas)
 - [x] Quiet surfaces (ADR-0019): neutral palette, fewer borders, discreet focus; Settings errors under their field, sentence-case titles
-- [ ] Title bar (ADR-0020): dark native caption first, then the tabs in the title bar on Windows (gated by the snap layouts spike)
+- [x] Title bar (ADR-0020): dark native caption, tabs and caption buttons in the title bar on Windows and macOS, `[window] title_bar = "native"` as the way back
 - [x] Session folder: OSC 7 / OSC 9;9 tracked by the host (protocol 2), shown in the pane header, **New session here**, `menel-cli ls`/`watch`; shell lines in the alpha guide
 - [x] Releases: `make release-prep` → `make promote` → `make release` publishes a tagged GitHub Release with the binaries ([releasing guide](guide/releasing.md))
 - [x] In-app updates (ADR-0010): version mark in the header, update dialog, *Check for updates* / *Update MENEL*, `menel-cli update`, sessions kept when the protocol is unchanged

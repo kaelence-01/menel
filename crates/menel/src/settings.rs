@@ -1080,6 +1080,7 @@ command = ["cargo", "watch"]
             copy_on_select: true,
             check_updates: true,
             editor_command: None,
+            title_bar: None,
         };
         let form = GeneralForm::open(&dir.join("config.toml"), general, None, "sh".into());
         s.set_general(form);

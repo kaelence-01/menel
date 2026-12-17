@@ -1261,3 +1261,38 @@ fn a_dropdown_without_room_draws_nothing() {
     let anchor = rect(0.0, 0.0, 200.0, size::FIELD_H);
     assert!(dropdown(&mut c, anchor, &options(3, 0), anchor).is_empty());
 }
+
+#[test]
+fn caption_button_glyphs_follow_hover_and_the_maximised_state() {
+    let draw = |kind, maximized, hovered| {
+        let mut m = measure;
+        let mut c = Canvas::new(1.0, VOID, &mut m);
+        caption_button(&mut c, area(46.0, 36.0), kind, maximized, hovered);
+        c.frame
+    };
+    let rest = draw(CaptionKind::Minimize, false, false);
+    assert_eq!(rest.rects.len(), 1);
+    assert_eq!(rest.rects[0].color, SILVER);
+    assert_eq!(
+        draw(CaptionKind::Minimize, false, true).rects[1].color,
+        STAR
+    );
+
+    assert_eq!(draw(CaptionKind::Maximize, false, false).rects.len(), 1);
+    let restore = draw(CaptionKind::Maximize, true, false);
+    assert_eq!(restore.rects.len(), 2);
+    assert!(
+        restore
+            .rects
+            .iter()
+            .all(|r| r.border.is_some_and(|b| b.color == SILVER))
+    );
+
+    let close = draw(CaptionKind::Close, false, true);
+    assert_eq!(close.rects[0].color, theme::CAPTION_CLOSE);
+    assert_eq!(
+        (close.texts[0].text.as_str(), close.texts[0].color),
+        ("×", STAR)
+    );
+    assert_eq!(draw(CaptionKind::Close, false, false).rects.len(), 0);
+}
