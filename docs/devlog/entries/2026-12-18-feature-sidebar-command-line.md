@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.4.1
 ---
 
 # The command line moves into the sidebar; compact sidebar

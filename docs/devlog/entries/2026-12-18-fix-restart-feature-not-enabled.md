@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.4.1
 ---
 
 # Fix: restart of lost sessions never enabled in the window
