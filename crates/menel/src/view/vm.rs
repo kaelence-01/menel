@@ -274,7 +274,7 @@ pub struct ViewModel {
     pub resources: Vec<ResourceRow>,
     /// Totals over all sessions.
     pub total: ResourceRow,
-    /// MENEL itself (this window and `menel-host`), for the command line and the resources panel;
+    /// MENEL itself (this window and `menel-host`), for the resources panel;
     /// `None` until a CPU % can be computed (the second sample, about 2 s after connecting).
     pub overhead: Option<ResourceRow>,
     /// Transient message for the status line (errors, hints), if any.
@@ -848,13 +848,15 @@ pub enum Hit {
     SplitTo(layout::Side),
     /// Show or hide the right panel.
     ToggleRightPanel,
+    /// Switch the sidebar between full and compact (ADR-0021).
+    ToggleSidebar,
     /// Open the item: focus its session and acknowledge it.
     AttentionOpen(AttentionId),
     /// Acknowledge the item without opening it.
     AttentionDismiss(AttentionId),
     /// Run the palette item at this index of `PaletteView::items`.
     PaletteItem(usize),
-    /// The command line at the bottom of the window: open the palette.
+    /// The *Run a command* button at the foot of the sidebar: open the palette.
     OpenPalette,
     /// The "Open as tab" button of the switcher row at this index of `SwitcherBody::List::rows`.
     PaletteAction(usize),
@@ -952,6 +954,8 @@ pub struct ViewConfig {
     /// Terminal cell `(width, height)` for `term_font_px` (from `Renderer::cell_size`).
     pub cell: (f32, f32),
     pub title_bar: TitleBarView,
+    /// The sidebar is the compact rail (ADR-0021).
+    pub sidebar_compact: bool,
 }
 
 #[cfg(test)]

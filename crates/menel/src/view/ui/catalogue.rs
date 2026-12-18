@@ -5,11 +5,11 @@ use menel_ipc::msg::ProjectColor;
 use menel_render::{Icon, Rect, Rgba};
 
 use super::{
-    ButtonKind, ChipKind, TreeDrop, badge, button, card, chip_button, direction_picker,
-    drop_preview, error_block, field_error, field_hint, field_label, git_chip, highlight_toml,
-    icon_button, kbd, key_value_row, list_row, lockup, meter, monogram, popover, popover_bordered,
-    section_heading, segmented, select, sparkline, status_chip, status_mark, swatches, switch, tab,
-    text_field, toml_view, tree_row,
+    ButtonKind, ChipKind, Glyph, TreeDrop, badge, button, card, chip_button, direction_picker,
+    drop_preview, error_block, field_error, field_hint, field_label, git_chip, glyph_button,
+    highlight_toml, icon_button, kbd, key_value_row, list_row, lockup, meter, monogram, popover,
+    popover_bordered, section_heading, segmented, segmented_icons, select, sparkline, status_chip,
+    status_mark, swatches, switch, tab, text_field, toml_view, tree_row,
 };
 use crate::view::canvas::{Canvas, Style, rect};
 use crate::view::theme::{
@@ -275,7 +275,7 @@ fn controls(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
 }
 
 fn tabs(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
-    let (r, body) = framed(c, x, y, w, 3.0, "Tabs");
+    let (r, body) = framed(c, x, y, w, 4.0, "Tabs");
     let gap = c.px(space::XS);
     let samples = [
         ("main", Dot::Working, 0, false, true),
@@ -303,6 +303,9 @@ fn tabs(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
         &["Focus", "Main + stack", "Columns", "Grid"],
         Some(3),
     );
+    let cy = row_cy(c, body, 3);
+    let left = segmented_icons(c, body.x + body.w, cy, &Glyph::PRESETS, Some(1))[0].x;
+    glyph_button(c, left - c.px(space::M), cy, Glyph::PanelRight, true);
     r.y + r.h
 }
 

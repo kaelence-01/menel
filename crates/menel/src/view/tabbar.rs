@@ -77,13 +77,12 @@ fn settings_tab(c: &mut Canvas<'_>, s: &SettingsView, x: f32, cy: f32) -> f32 {
 
 /// The switcher with the Custom mark before it; returns the left edge of both.
 fn presets(c: &mut Canvas<'_>, bar: &TabBarView, right: f32, cy: f32) -> f32 {
-    let labels: Vec<&str> = Preset::ALL.iter().map(|p| p.label()).collect();
     let selected = if bar.custom {
         None
     } else {
         Preset::ALL.iter().position(|p| *p == bar.preset)
     };
-    let rects = ui::segmented(c, right, cy, &labels, selected);
+    let rects = ui::segmented_icons(c, right, cy, &ui::Glyph::PRESETS, selected);
     for (r, p) in rects.iter().zip(Preset::ALL) {
         c.hit(*r, Hit::Preset(p));
     }
@@ -120,7 +119,7 @@ fn tabs(
     room: f32,
     insert: Option<f32>,
 ) -> f32 {
-    let gap = c.px(space::XS);
+    let gap = c.px(space::M);
     let close = c.px(size::BADGE);
     let widths: Vec<f32> = bar
         .tabs

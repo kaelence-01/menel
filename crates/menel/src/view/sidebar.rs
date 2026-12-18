@@ -2,15 +2,18 @@
 
 use std::borrow::Cow;
 
-use menel_render::Rect;
+use menel_render::{Icon, Rect};
 
 use super::canvas::{Canvas, rect};
 use super::theme::{
-    NEBULA_2, OBSIDIAN, SILVER, WAITING, format_mem, project_color, project_tint, radius, size,
-    space, status_color, text,
+    CYAN, NEBULA_2, OBSIDIAN, SILVER, WAITING, format_mem, project_color, project_tint, radius,
+    size, space, status_color, text,
 };
-use super::ui::{self, ButtonKind};
-use super::vm::{Dot, Hit, ProjectView, SessionRow, ViewModel, monogram};
+use super::ui::{self, ButtonKind, Glyph};
+use super::update;
+use super::vm::{Dot, Hit, HostStatus, ProjectView, SessionRow, ViewModel, monogram};
+
+const COMMAND_HINT: &str = "Ctrl+Shift+P";
 
 /// Status marks a collapsed block shows before it folds the rest into `+N`.
 const COLLAPSED_MARKS: usize = 8;
@@ -183,14 +186,38 @@ fn plan(blocks: &[Block<'_>], start: usize, mut y: f32, limit: f32, m: Metrics) 
 /// Draws the sidebar straight on the window background, with no card (ADR-0019 §3).
 /// Draws the sidebar card area. With `brand` the band with the lockup tops it; without, the
 /// integrated title bar carries the brand (`brand_band`) and the list starts at `area.y`.
-pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect, brand: bool) {
+pub(crate) fn draw(
+    c: &mut Canvas<'_>,
+    vm: &ViewModel,
+    area: Rect,
+    brand: bool,
+    compact: bool,
+) -> Option<Rect> {
     let below = if brand {
         let band = rect(area.x, area.y, area.w, c.px(size::BRAND_H).min(area.h));
-        brand_band(c, vm, band);
+        brand_band(c, vm, band, compact);
         rect(area.x, band.y + band.h, area.w, (area.h - band.h).max(0.0))
     } else {
         area
     };
+    let inset = c.px(space::XS);
+    let (foot_top, chip) = foot(c, vm, area, compact);
+    let bottom = foot_top - inset;
+
+    if compact {
+        let band = rect(below.x, below.y, below.w, c.px(size::SECTION_H));
+        let toggle = ui::glyph_button(
+            c,
+            band.x + (band.w + c.px(size::SYMBOL)) / 2.0,
+            band.y + band.h / 2.0,
+            Glyph::SidebarLeft,
+            false,
+        );
+        c.hit(toggle, Hit::ToggleSidebar);
+        rail(c, vm, area, band.y + band.h + inset, bottom);
+        return chip;
+    }
+
     let band = ui::section_heading(c, below, "Projects");
     let new = ui::button(
         c,
@@ -200,14 +227,20 @@ pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect, brand: bool) 
         ButtonKind::Secondary,
     );
     c.hit(new, Hit::NewSession);
+    let toggle = ui::glyph_button(
+        c,
+        new.x - c.px(space::S),
+        band.y + band.h / 2.0,
+        Glyph::SidebarLeft,
+        true,
+    );
+    c.hit(toggle, Hit::ToggleSidebar);
 
-    let inset = c.px(space::XS);
     let pad = c.px(space::L);
     let more_h = c.px(space::XL);
     let m = Metrics::new(c);
     let list_x = area.x + inset;
     let list_w = area.w - 2.0 * inset;
-    let bottom = area.y + area.h - inset;
     let mut y = band.y + band.h + inset;
 
     let all = blocks(vm);
@@ -247,6 +280,120 @@ pub(crate) fn draw(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect, brand: bool) 
             text::META,
             Some(area.w - 2.0 * pad),
         );
+    }
+    chip
+}
+
+/// The foot of the sidebar (ADR-0021): *Run a command* and under it the host status with the
+/// update chip. Returns its top edge and the chip.
+fn foot(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect, compact: bool) -> (f32, Option<Rect>) {
+    let (m, xs, s) = (c.px(space::M), c.px(space::XS), c.px(space::S));
+    let (button_h, line_h) = (c.px(size::CONTROL_H), c.px(size::SUMMARY_H));
+    let top = area.y + area.h - (m + button_h + xs + line_h + s);
+    let button = rect(area.x + m, top + m, area.w - 2.0 * m, button_h);
+    let cy = button.y + button.h / 2.0;
+    c.fill(button, OBSIDIAN, radius::CONTROL);
+    c.hit(button, Hit::OpenPalette);
+    let line_cy = button.y + button.h + xs + line_h / 2.0;
+    let mark = c.px(size::STATUS_MARK);
+    let dot = match &vm.host {
+        HostStatus::Connected => Dot::Done,
+        HostStatus::Connecting => Dot::Waiting,
+        HostStatus::Disconnected(_) => Dot::Failed,
+    };
+    if compact {
+        c.text_centred(button.x, button.w, cy, "›", text::DATA.color(CYAN));
+        ui::status_mark(c, area.x + area.w / 2.0, line_cy, dot);
+        return (top, None);
+    }
+
+    let pad = c.px(space::L);
+    let prompt = c.text(
+        button.x + pad,
+        cy,
+        "›",
+        text::DATA.color(CYAN),
+        Some(button.w),
+    );
+    let label_x = button.x + pad + prompt + c.px(space::S);
+    let keys_w = c.width(COMMAND_HINT, text::DATA) + 2.0 * s;
+    let keys_x = button.x + button.w - pad - keys_w;
+    c.text(
+        label_x,
+        cy,
+        "Run a command…",
+        text::META,
+        Some((keys_x - label_x - s).max(0.0)),
+    );
+    ui::kbd(c, keys_x, cy, COMMAND_HINT);
+
+    let right = area.x + area.w - m;
+    let chip = update::chip(c, &vm.update, right, line_cy);
+    let room_right = chip.map_or(right, |r| r.x - c.px(space::M));
+    let message = match &vm.host {
+        HostStatus::Connected => "host connected".to_string(),
+        HostStatus::Connecting => "connecting…".to_string(),
+        HostStatus::Disconnected(why) => format!("host offline: {why}"),
+    };
+    let x = area.x + pad;
+    ui::status_mark(c, x + mark / 2.0, line_cy, dot);
+    let tx = x + mark + s;
+    c.text(
+        tx,
+        line_cy,
+        &message,
+        text::META,
+        Some((room_right - tx).max(0.0)),
+    );
+    (top, chip)
+}
+
+/// The compact rail: per project its monogram, with the status marks of its sessions under it.
+/// A click focuses the project's focused (or first) session.
+fn rail(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect, top: f32, bottom: f32) {
+    let (inset, gap) = (c.px(space::XS), c.px(space::M));
+    let tile_h = c.px(size::ROW_H);
+    let (mark, step) = (
+        c.px(size::STATUS_MARK),
+        c.px(size::STATUS_MARK) + c.px(space::XS),
+    );
+    let sym = c.px(size::SYMBOL);
+    let mut y = top;
+    for b in blocks(vm) {
+        if y + tile_h > bottom {
+            break;
+        }
+        let tile = rect(area.x + inset, y, area.w - 2.0 * inset, tile_h);
+        if b.project.active {
+            c.fill(tile, OBSIDIAN, radius::CARD);
+        }
+        let mono = if b.project.monogram.is_empty() {
+            "S"
+        } else {
+            b.project.monogram.as_str()
+        };
+        let color = b.project.color.map(project_color);
+        let mono_y = y + c.px(space::XS) + sym / 2.0;
+        ui::monogram(
+            c,
+            tile.x + (tile.w - sym) / 2.0,
+            mono_y,
+            size::SYMBOL,
+            mono,
+            color,
+        );
+        let shown = b.rows.len().min(4);
+        let marks_w = shown as f32 * step - c.px(space::XS);
+        let mut mx = tile.x + (tile.w - marks_w) / 2.0 + mark / 2.0;
+        let marks_y = y + c.px(space::XS) + sym + c.px(space::S) + mark / 2.0;
+        for s in &b.rows[..shown] {
+            ui::status_mark(c, mx, marks_y, s.dot);
+            mx += step;
+        }
+        if let Some(s) = b.rows.iter().find(|s| s.focused).or(b.rows.first()) {
+            c.hit(tile, Hit::Session(s.id));
+        }
+        y += tile_h + gap;
     }
 }
 
@@ -417,9 +564,15 @@ fn status_word(dot: Dot) -> &'static str {
 /// workspace name is dropped when less than `space::XXL` is left for it.
 /// The lockup, the version mark and the workspace title in `band`: the top of the sidebar, or its
 /// part of the integrated title bar.
-pub(super) fn brand_band(c: &mut Canvas<'_>, vm: &ViewModel, band: Rect) {
+pub(super) fn brand_band(c: &mut Canvas<'_>, vm: &ViewModel, band: Rect, compact: bool) {
     let line = c.px(size::BORDER);
     let cy = band.y + band.h / 2.0;
+    if compact {
+        let sym = c.px(size::SYMBOL);
+        let r = rect(band.x + (band.w - sym) / 2.0, cy - sym / 2.0, sym, sym);
+        c.icon(r, Icon::Symbol, CYAN);
+        return;
+    }
     let pad = c.px(space::L);
     let right = band.x + band.w - pad;
 
@@ -605,18 +758,22 @@ mod tests {
         hits: Vec<Hit>,
     }
 
+    /// Where the foot starts in the 600 px tall test sidebar.
+    const FOOT_FROM: f32 = 520.0;
+
     fn drawn(vm: &ViewModel) -> Drawn {
         let mut m = measure;
         let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
-        draw(&mut c, vm, rect(0.0, 0.0, 240.0, 600.0), true);
+        draw(&mut c, vm, rect(0.0, 0.0, 240.0, 600.0), true, false);
         Drawn {
             rects: c.frame.rects,
-            // The brand band's symbol is drawn on every sidebar; the tests look at the rows.
+            // The brand band's symbol and the host mark of the foot are drawn on every sidebar;
+            // the tests look at the rows.
             icons: c
                 .frame
                 .icons
                 .into_iter()
-                .filter(|i| i.icon != Icon::Symbol)
+                .filter(|i| i.icon != Icon::Symbol && i.rect.y < FOOT_FROM)
                 .collect(),
             texts: c.frame.texts.into_iter().map(|t| t.text).collect(),
             hits: c.hits.into_iter().map(|h| h.hit).collect(),
@@ -722,7 +879,7 @@ mod tests {
     fn session_x(vm: &ViewModel, id: u64) -> f32 {
         let mut m = measure;
         let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
-        draw(&mut c, vm, rect(0.0, 0.0, 240.0, 600.0), true);
+        draw(&mut c, vm, rect(0.0, 0.0, 240.0, 600.0), true, false);
         c.hits
             .iter()
             .find(|h| h.hit == Hit::Session(SessionId(id)))
@@ -746,7 +903,7 @@ mod tests {
         on_branch(&mut vm);
         let mut m = measure;
         let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
-        draw(&mut c, &vm, rect(0.0, 0.0, 240.0, 600.0), true);
+        draw(&mut c, &vm, rect(0.0, 0.0, 240.0, 600.0), true, false);
         let x = |s: &str| c.frame.texts.iter().find(|t| t.text == s).map(|t| t.x);
         let (branch, changed, dot, working) = (x("develop"), x("●3"), x("·"), x("2 working"));
         assert!(branch < changed && changed < dot && dot < working);
@@ -760,12 +917,12 @@ mod tests {
         on_branch(&mut vm);
         let mut m = measure;
         let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
-        draw(&mut c, &vm, rect(0.0, 0.0, 240.0, 600.0), true);
+        draw(&mut c, &vm, rect(0.0, 0.0, 240.0, 600.0), true, false);
         assert!(!c.hits.iter().any(|h| matches!(h.hit, Hit::GitChip(_))));
 
         vm.projects[0].branch_session = Some(SessionId(2));
         let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
-        draw(&mut c, &vm, rect(0.0, 0.0, 240.0, 600.0), true);
+        draw(&mut c, &vm, rect(0.0, 0.0, 240.0, 600.0), true, false);
         let chips: Vec<_> = c
             .hits
             .iter()
@@ -798,7 +955,7 @@ mod tests {
     fn session_y(vm: &ViewModel, id: u64) -> f32 {
         let mut m = measure;
         let mut c = Canvas::new(1.0, crate::view::theme::VOID, &mut m);
-        draw(&mut c, vm, rect(0.0, 0.0, 240.0, 600.0), true);
+        draw(&mut c, vm, rect(0.0, 0.0, 240.0, 600.0), true, false);
         c.hits
             .iter()
             .find(|h| h.hit == Hit::Session(SessionId(id)))
