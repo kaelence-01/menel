@@ -1384,9 +1384,20 @@ impl State {
         changed
     }
 
-    /// Moves the focus `delta` sessions along the sidebar order, wrapping around.
+    /// Moves the focus `delta` sessions along the sidebar order, wrapping around inside the
+    /// focused session's workspace (ungrouped sessions count as one). Without a focused session
+    /// it walks every session.
     pub fn focus_next(&mut self, delta: i32) -> bool {
-        let ids = self.ordered_ids();
+        let group = self.active_project();
+        let ids: Vec<SessionId> = self
+            .ordered_ids()
+            .into_iter()
+            .filter(|id| {
+                group.as_deref().is_none_or(|g| {
+                    self.sessions[id].info.group.as_deref().unwrap_or_default() == g
+                })
+            })
+            .collect();
         if ids.is_empty() {
             return false;
         }
@@ -3570,6 +3581,25 @@ mod tests {
             st.close_focused(),
             Some(ClientMsg::Kill { session: sid(1) })
         );
+    }
+
+    #[test]
+    fn focus_next_stays_inside_the_focused_workspace() {
+        let mut st = with_sessions(5);
+        for (id, g) in [(1, "api"), (2, "web"), (3, "api"), (4, "web")] {
+            st.sessions.get_mut(&sid(id)).unwrap().info.group = Some(g.into());
+        }
+        assert_eq!(st.focused, Some(sid(1)));
+        st.focus_next(1);
+        assert_eq!(st.focused, Some(sid(3)));
+        st.focus_next(1);
+        assert_eq!(st.focused, Some(sid(1)));
+        st.focus_next(-1);
+        assert_eq!(st.focused, Some(sid(3)));
+        // The only ungrouped session has nowhere to go.
+        assert!(st.focus(sid(5)));
+        st.focus_next(1);
+        assert_eq!(st.focused, Some(sid(5)));
     }
 
     fn set_state(st: &mut State, id: u64, state: SessionState) {
