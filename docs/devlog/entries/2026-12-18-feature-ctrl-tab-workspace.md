@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude
 pr: pending
-version: unreleased
+version: v0.4.2
 ---
 
 # Ctrl+Tab stays inside the focused workspace
