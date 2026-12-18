@@ -487,6 +487,141 @@ pub(crate) fn segmented(
     rects
 }
 
+/// A drawn icon (ADR-0021): rectangles only, so no icon font is needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Glyph {
+    /// One block: the Focus preset.
+    Focus,
+    /// A large block and two small ones: Main + stack.
+    MainStack,
+    /// Three columns.
+    Columns,
+    /// Two by two.
+    Grid,
+    /// A window with its right side filled: the side panel.
+    PanelRight,
+    /// A window with its left side filled: the sidebar.
+    SidebarLeft,
+}
+
+impl Glyph {
+    /// The preset an icon stands for, in `Preset::ALL` order.
+    pub(crate) const PRESETS: [Glyph; 4] =
+        [Glyph::Focus, Glyph::MainStack, Glyph::Columns, Glyph::Grid];
+}
+
+/// Draws `g` in `ink`, centred on `(cx, cy)`, inside a `size::ICON_BOX` square.
+pub(crate) fn glyph(c: &mut Canvas<'_>, cx: f32, cy: f32, g: Glyph, ink: Rgba) {
+    let b = c.px(size::ICON_BOX);
+    let gap = (c.px(space::XS) / 2.0).max(1.0);
+    let (x, y) = ((cx - b / 2.0).round(), (cy - b / 2.0).round());
+    let r = 1.0;
+    let block = |c: &mut Canvas<'_>, bx: f32, by: f32, w: f32, h: f32| {
+        c.fill(rect(x + bx, y + by, w, h), ink, r);
+    };
+    match g {
+        Glyph::Focus => block(c, 0.0, 0.0, b, b),
+        Glyph::MainStack => {
+            let (big, small) = ((b - gap) * 0.6, (b - gap) * 0.4);
+            let half = (b - gap) / 2.0;
+            block(c, 0.0, 0.0, big, b);
+            block(c, big + gap, 0.0, small, half);
+            block(c, big + gap, half + gap, small, half);
+        }
+        Glyph::Columns => {
+            let w = (b - 2.0 * gap) / 3.0;
+            for i in 0..3 {
+                block(c, i as f32 * (w + gap), 0.0, w, b);
+            }
+        }
+        Glyph::Grid => {
+            let w = (b - gap) / 2.0;
+            for (i, j) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                block(c, i * (w + gap), j * (w + gap), w, w);
+            }
+        }
+        Glyph::PanelRight | Glyph::SidebarLeft => {
+            let line = c.px(size::BORDER).max(1.0);
+            let h = (b * 0.86).round();
+            let top = ((b - h) / 2.0).round();
+            let side = (b * 0.36).round();
+            block(c, 0.0, top, b, line);
+            block(c, 0.0, top + h - line, b, line);
+            block(c, 0.0, top, line, h);
+            block(c, b - line, top, line, h);
+            let fx = if g == Glyph::PanelRight {
+                b - side
+            } else {
+                0.0
+            };
+            block(c, fx, top, side, h);
+        }
+    }
+}
+
+/// A square `size::SYMBOL` button with a drawn icon, right edge `right`, centred on `cy`: the
+/// Secondary fill. `active` draws the icon in STAR, otherwise in SILVER.
+pub(crate) fn glyph_button(
+    c: &mut Canvas<'_>,
+    right: f32,
+    cy: f32,
+    g: Glyph,
+    active: bool,
+) -> Rect {
+    let s = c.px(size::SYMBOL);
+    let r = rect(right - s, cy - s / 2.0, s, s);
+    c.fill(r, NEBULA, radius::CONTROL);
+    glyph(
+        c,
+        r.x + r.w / 2.0,
+        cy,
+        g,
+        if active { STAR } else { SILVER },
+    );
+    r
+}
+
+/// Like [`segmented`] with a drawn icon per segment instead of a label: `size::ICON_SEGMENT_W`
+/// wide each. Returns one rectangle per icon.
+pub(crate) fn segmented_icons(
+    c: &mut Canvas<'_>,
+    right: f32,
+    cy: f32,
+    icons: &[Glyph],
+    selected: Option<usize>,
+) -> Vec<Rect> {
+    let (inset, h, w) = (
+        c.px(size::SEGMENT_INSET),
+        c.px(size::SEGMENT_H),
+        c.px(size::ICON_SEGMENT_W),
+    );
+    let total = w * icons.len() as f32;
+    let track = rect(
+        right - total - 2.0 * inset,
+        cy - h / 2.0 - inset,
+        total + 2.0 * inset,
+        h + 2.0 * inset,
+    );
+    if !icons.is_empty() {
+        c.fill(track, OBSIDIAN, radius::CONTROL);
+    }
+    let mut x = track.x + inset;
+    let mut rects = Vec::with_capacity(icons.len());
+    for (i, icon) in icons.iter().enumerate() {
+        let r = rect(x, cy - h / 2.0, w, h);
+        let ink = if selected == Some(i) {
+            c.fill(r, NEBULA_2, radius::CONTROL);
+            STAR
+        } else {
+            SILVER
+        };
+        glyph(c, r.x + r.w / 2.0, cy, *icon, ink);
+        x += w;
+        rects.push(r);
+    }
+    rects
+}
+
 /// Where a dragged pane or tab would dock: `r` (physical px) tinted with CYAN at low alpha and
 /// outlined by a CYAN `size::FOCUS_RING`. Draw it in the popup layer, so it covers the terminals.
 pub(crate) fn drop_preview(c: &mut Canvas<'_>, r: Rect) {

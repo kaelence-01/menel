@@ -82,10 +82,13 @@ system's bar. See *The title bar* below ([ADR-0020](../adr/0020-integrated-title
   is integrated): lockup, version mark (the
   installed version only, in DIM) and workspace name. The name is dropped when the version mark
   leaves no room for it.
-- The **command line** at the bottom holds *Run a command* on the left, banners in the middle,
-  and on the right the update chip (when there is something to say), the host status, MENEL's own
-  usage and the Panel button. The Grid/Focus button left the command line: the tab
-  bar replaces it.
+- There is no bottom row ([ADR-0021](../adr/0021-sidebar-command-line.md)). The foot of the
+  sidebar holds *Run a command* and under it the host status with the update chip (when there is
+  something to say). The **Panel** button is an icon in the top row, after the tabs. Banners are
+  a toast at the bottom of the work area. MENEL's own usage is only in *Resources*.
+- The layout presets are four drawn icons (focus, main + stack, columns, grid), not labels.
+- The sidebar has a **compact rail** (56 px): monogram and status marks per project, the `›`
+  button and the host mark. `Ctrl+Shift+E` or the icon in the *Projects* heading switches it.
 - The **right column** sits on VOID with no card: *Attention* on top, *Resources* below. The
   attention list takes at most 60 % of the column, its items are OBSIDIAN with a left bar in the
   item's colour; an empty list is one line (*Nothing needs you right now.*) and Resources moves up
@@ -397,7 +400,7 @@ VOID fill: border NEBULA, CYAN when focused, FAILED when in error (error wins ov
 
 The installed version sits right after the wordmark in DIM (`v0.1.0`), in the brand band at the
 top of the sidebar. It shows only the installed version, and a click on it opens Settings ›
-Updates. The update state lives in a **chip** in the command line, left of the host status, and
+Updates. The update state lives in a **chip** at the foot of the sidebar, right of the host status, and
 it never opens anything by itself ([ADR-0017](../adr/0017-settings-tab.md) §5):
 
 | State | Chip |

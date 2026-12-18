@@ -143,6 +143,8 @@ pub struct State {
     layouts_changed: u64,
     area: Option<(Rect, f32, (f32, f32))>,
     pub show_right_panel: bool,
+    /// The sidebar is the compact rail (ADR-0021).
+    pub sidebar_compact: bool,
     pub host: HostStatus,
     pub banner: Option<(String, Instant)>,
     pending_focus: Option<(Option<String>, String)>,
@@ -444,6 +446,7 @@ impl State {
             layouts_changed: 0,
             area: None,
             show_right_panel: true,
+            sidebar_compact: false,
             host: HostStatus::Connecting,
             banner: None,
             pending_focus: None,
@@ -1551,6 +1554,11 @@ impl State {
     /// Shows or hides the right panel.
     pub fn toggle_right_panel(&mut self) {
         self.show_right_panel = !self.show_right_panel;
+    }
+
+    /// Switches the sidebar between the full one and the compact rail.
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_compact = !self.sidebar_compact;
     }
 
     /// Message that acknowledges an attention item.
@@ -5115,6 +5123,16 @@ mod tests {
             host_pid: 1,
             features: vec![FEATURE_RESTART.into()],
         });
+    }
+
+    #[test]
+    fn the_sidebar_toggles_between_full_and_compact() {
+        let mut st = State::new();
+        assert!(!st.sidebar_compact);
+        st.toggle_sidebar();
+        assert!(st.sidebar_compact);
+        st.toggle_sidebar();
+        assert!(!st.sidebar_compact);
     }
 
     #[test]

@@ -89,9 +89,9 @@ pub mod size {
     pub const CAPTION_RESTORE_OFFSET: f32 = 2.0;
     /// The band along the window edge that resizes it; the app sends it to Windows.
     pub const RESIZE_BAND: f32 = 6.0;
-    /// The command line at the bottom of the window.
-    pub const STATUS_H: f32 = 30.0;
     pub const SIDEBAR_W: f32 = 240.0;
+    /// The compact sidebar: monograms and status marks only (ADR-0021).
+    pub const SIDEBAR_COMPACT_W: f32 = 56.0;
     pub const RIGHT_W: f32 = 300.0;
     /// Between cards, and between cards and the window edge.
     pub const GAP: f32 = 8.0;
@@ -127,8 +127,10 @@ pub mod size {
     pub const PALETTE_W: f32 = 560.0;
     /// The update dialog's card.
     pub const DIALOG_W: f32 = 440.0;
-    /// The command button at the left of the command line.
-    pub const COMMAND_W: f32 = 260.0;
+    /// One icon segment of the layout presets.
+    pub const ICON_SEGMENT_W: f32 = 30.0;
+    /// The side of the box the drawn icons (presets, panel and sidebar toggles) fit in.
+    pub const ICON_BOX: f32 = 14.0;
     pub const SEARCH_W: f32 = 340.0;
     /// An arrow button of the split direction picker.
     pub const PICKER_BTN: f32 = 28.0;

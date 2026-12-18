@@ -2,7 +2,7 @@
 
 use menel_render::Rect;
 
-use super::theme::size;
+use super::theme::{size, space};
 use super::vm::ViewConfig;
 use crate::layout;
 
@@ -24,7 +24,20 @@ pub(crate) struct Regions {
     pub tabs: Rect,
     /// Where the panes go, below the tab bar and a gap (below the title bar when integrated).
     pub centre: Rect,
-    pub status: Rect,
+    /// The button that shows or hides the right panel, at the right end of the top row.
+    pub panel_toggle: Rect,
+}
+
+/// Width of the sidebar: the full one or the compact rail.
+pub(crate) fn sidebar_w(cfg: &ViewConfig) -> f32 {
+    px(
+        if cfg.sidebar_compact {
+            size::SIDEBAR_COMPACT_W
+        } else {
+            size::SIDEBAR_W
+        },
+        cfg.scale,
+    )
 }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -45,17 +58,16 @@ pub(crate) fn caption_rects(width: f32, cfg: &ViewConfig) -> [Rect; 3] {
     [2.0, 1.0, 0.0].map(|n| rect(width - (n + 1.0) * w, 0.0, w, h))
 }
 
-/// Splits the window into the full-width command line at the bottom and above it the body:
-/// sidebar card, centre and optional right card, `size::GAP` apart and from the window edge.
+/// Splits the window into the body: sidebar card, centre and optional right card, `size::GAP`
+/// apart and from the window edge.
 /// With an integrated title bar the body starts under the bar and the tab bar sits in it.
 pub(crate) fn regions(width: f32, height: f32, show_right: bool, cfg: &ViewConfig) -> Regions {
     let s = cfg.scale;
     let tb = cfg.title_bar;
     let gap = px(size::GAP, s);
-    let st = px(size::STATUS_H, s);
     let bar_h = px(size::TITLE_BAR_H, s);
     let (sw, rw) = (
-        px(size::SIDEBAR_W, s),
+        sidebar_w(cfg),
         if show_right {
             px(size::RIGHT_W, s)
         } else {
@@ -63,12 +75,14 @@ pub(crate) fn regions(width: f32, height: f32, show_right: bool, cfg: &ViewConfi
         },
     );
     let top = if tb.integrated { bar_h + gap } else { gap };
-    let body_h = height - st - top - gap;
+    let body_h = height - top - gap;
     let right = show_right.then(|| rect(width - gap - rw, top, rw, body_h));
     let centre_x = gap + sw + gap;
     let centre_right = right.map_or(width - gap, |r| r.x - gap);
     let tabs_h = px(size::TAB_BAR_H, s);
-    let (title, brand, tabs, centre);
+    let toggle = px(size::SYMBOL, s);
+    let toggle_room = toggle + 2.0 * px(space::XS, s);
+    let (title, brand, tabs, centre, panel_toggle);
     if tb.integrated {
         // The tabs give way before the free drag space and the caption buttons do.
         let buttons = if tb.buttons && !tb.fullscreen {
@@ -85,13 +99,25 @@ pub(crate) fn regions(width: f32, height: f32, show_right: bool, cfg: &ViewConfi
         let brand_x = gap.max(px(tb.leading_inset, s));
         title = Some(rect(0.0, 0.0, width, bar_h));
         brand = Some(rect(brand_x, 0.0, gap + sw - brand_x, bar_h));
-        tabs = rect(centre_x, 0.0, tabs_right - centre_x, bar_h);
+        tabs = rect(centre_x, 0.0, tabs_right - centre_x - toggle_room, bar_h);
+        panel_toggle = rect(
+            tabs_right - px(space::XS, s) - toggle,
+            (bar_h - toggle) / 2.0,
+            toggle,
+            toggle,
+        );
         centre = rect(centre_x, top, centre_right - centre_x, body_h);
     } else {
         let centre_w = centre_right - centre_x;
         title = None;
         brand = None;
-        tabs = rect(centre_x, top, centre_w, tabs_h);
+        tabs = rect(centre_x, top, centre_w - toggle_room, tabs_h);
+        panel_toggle = rect(
+            centre_x + centre_w - px(space::XS, s) - toggle,
+            top + (tabs_h - toggle) / 2.0,
+            toggle,
+            toggle,
+        );
         centre = rect(
             centre_x,
             top + tabs_h + gap,
@@ -106,7 +132,7 @@ pub(crate) fn regions(width: f32, height: f32, show_right: bool, cfg: &ViewConfi
         right,
         tabs,
         centre,
-        status: rect(0.0, height - st, width, st),
+        panel_toggle,
     }
 }
 

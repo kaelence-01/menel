@@ -513,6 +513,7 @@ impl App {
                 term_font_px: zoom,
                 cell: (8.0, 16.0),
                 title_bar: TitleBarView::NATIVE,
+                sidebar_compact: false,
             },
             font_px: zoom,
             config,
@@ -575,6 +576,7 @@ impl App {
                 window.fullscreen().is_some(),
                 self.cfg.title_bar.hover,
             ),
+            sidebar_compact: self.state.sidebar_compact,
         };
         self.state.set_layout_area(
             view::layout_area(
@@ -900,6 +902,10 @@ impl App {
             }
             Shortcut::ToggleRightPanel => {
                 self.state.toggle_right_panel();
+                self.after_change(Vec::new());
+            }
+            Shortcut::ToggleSidebar => {
+                self.state.toggle_sidebar();
                 self.after_change(Vec::new());
             }
             Shortcut::OpenAttention => {
@@ -2634,6 +2640,10 @@ impl App {
                 self.state.toggle_right_panel();
                 self.after_change(Vec::new());
             }
+            Hit::ToggleSidebar => {
+                self.state.toggle_sidebar();
+                self.after_change(Vec::new());
+            }
             Hit::AttentionOpen(id) => {
                 self.leave_settings();
                 let msgs = self.state.open_attention(id);
@@ -3958,6 +3968,7 @@ fn settings_shortcut(sc: Shortcut) -> bool {
             | Shortcut::NewTabHere
             | Shortcut::OpenAttention
             | Shortcut::ToggleRightPanel
+            | Shortcut::ToggleSidebar
             | Shortcut::ZoomIn
             | Shortcut::ZoomOut
             | Shortcut::ZoomReset

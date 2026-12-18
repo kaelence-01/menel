@@ -22,6 +22,7 @@ pub enum Shortcut {
     Split,
     CyclePreset,
     ToggleRightPanel,
+    ToggleSidebar,
     OpenAttention,
     Copy,
     Paste,
@@ -77,6 +78,7 @@ pub fn shortcut(key: &Key, mods: Mods) -> Option<Shortcut> {
             "d" => Some(Shortcut::Split),
             "g" => Some(Shortcut::CyclePreset),
             "b" => Some(Shortcut::ToggleRightPanel),
+            "e" => Some(Shortcut::ToggleSidebar),
             "a" => Some(Shortcut::OpenAttention),
             "c" => Some(Shortcut::Copy),
             "v" => Some(Shortcut::Paste),
@@ -132,6 +134,7 @@ mod tests {
         assert_eq!(shortcut(&ch("D"), CS), Some(Shortcut::Split));
         assert_eq!(shortcut(&ch("d"), CS), Some(Shortcut::Split));
         assert_eq!(shortcut(&ch("B"), CS), Some(Shortcut::ToggleRightPanel));
+        assert_eq!(shortcut(&ch("E"), CS), Some(Shortcut::ToggleSidebar));
         assert_eq!(shortcut(&ch("A"), CS), Some(Shortcut::OpenAttention));
         assert_eq!(shortcut(&ch("C"), CS), Some(Shortcut::Copy));
         assert_eq!(shortcut(&ch("V"), CS), Some(Shortcut::Paste));
