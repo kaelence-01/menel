@@ -238,6 +238,11 @@ pub fn entries(
             Shortcut::ToggleRightPanel,
         ),
         shortcut_entry(
+            "Show the full or the compact sidebar",
+            "Ctrl+Shift+E",
+            Shortcut::ToggleSidebar,
+        ),
+        shortcut_entry(
             "Open the oldest attention item",
             "Ctrl+Shift+A",
             Shortcut::OpenAttention,
@@ -833,8 +838,8 @@ mod tests {
     fn windows_and_linux_lists() {
         let win = entries("wsl", &[], "windows", None, false);
         let lin = entries("bash", &[], "linux", None, false);
-        assert_eq!(win.len(), 32);
-        assert_eq!(lin.len(), 28);
+        assert_eq!(win.len(), 33);
+        assert_eq!(lin.len(), 29);
         assert_eq!(win[0].label, "New session");
         assert_eq!(win[0].hint, "");
         assert_eq!(win[1].label, "New session: WSL");
@@ -1051,7 +1056,7 @@ mod tests {
     #[test]
     fn filters_by_words_ignoring_case() {
         let mut p = palette();
-        assert_eq!(p.view().items.len(), 32);
+        assert_eq!(p.view().items.len(), 33);
         type_text(&mut p, "ZOOM");
         assert_eq!(labels(&p), ["Zoom in", "Zoom out", "Reset zoom"]);
         type_text(&mut p, " rE");
@@ -1072,7 +1077,7 @@ mod tests {
         let mut p = palette();
         assert_eq!(p.view().selected, Some(0));
         assert_eq!(p.key(&Key::Up, NONE), Outcome::Stay);
-        assert_eq!(p.view().selected, Some(31));
+        assert_eq!(p.view().selected, Some(32));
         p.key(&Key::Down, NONE);
         assert_eq!(p.view().selected, Some(0));
         p.key(&Key::Down, NONE);

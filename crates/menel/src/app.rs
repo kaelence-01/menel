@@ -22,9 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use menel_client::{Client, HostLaunch, Recv, ensure_host};
-use menel_ipc::msg::{
-    ClientMsg, FEATURE_ADOPT, FEATURE_GIT, HostMsg, SessionId, SessionInfo, Size,
-};
+use menel_ipc::msg::{ClientMsg, FEATURE_ADOPT, HostMsg, SessionId, SessionInfo, Size};
 use menel_render::{Rect, Renderer};
 use menel_update::{Applied, Progress, Release, UpdateError};
 use winit::application::ApplicationHandler;
@@ -515,6 +513,7 @@ impl App {
                 term_font_px: zoom,
                 cell: (8.0, 16.0),
                 title_bar: TitleBarView::NATIVE,
+                sidebar_compact: false,
             },
             font_px: zoom,
             config,
@@ -577,6 +576,7 @@ impl App {
                 window.fullscreen().is_some(),
                 self.cfg.title_bar.hover,
             ),
+            sidebar_compact: self.state.sidebar_compact,
         };
         self.state.set_layout_area(
             view::layout_area(
@@ -902,6 +902,10 @@ impl App {
             }
             Shortcut::ToggleRightPanel => {
                 self.state.toggle_right_panel();
+                self.after_change(Vec::new());
+            }
+            Shortcut::ToggleSidebar => {
+                self.state.toggle_sidebar();
                 self.after_change(Vec::new());
             }
             Shortcut::OpenAttention => {
@@ -2636,6 +2640,10 @@ impl App {
                 self.state.toggle_right_panel();
                 self.after_change(Vec::new());
             }
+            Hit::ToggleSidebar => {
+                self.state.toggle_sidebar();
+                self.after_change(Vec::new());
+            }
             Hit::AttentionOpen(id) => {
                 self.leave_settings();
                 let msgs = self.state.open_attention(id);
@@ -3736,8 +3744,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.state.host = crate::view::vm::HostStatus::Connected;
                 // The host also pushes its state after `Hello`; this makes the first list certain.
                 let _ = client.send(ClientMsg::List);
-                self.state
-                    .set_git_enabled(client.features().iter().any(|f| f == FEATURE_GIT));
+                self.state.set_host_features(client.features());
                 self.adopt_enabled = client.features().iter().any(|f| f == FEATURE_ADOPT);
                 self.client = Some(client);
                 self.after_change(Vec::new());
@@ -3961,6 +3968,7 @@ fn settings_shortcut(sc: Shortcut) -> bool {
             | Shortcut::NewTabHere
             | Shortcut::OpenAttention
             | Shortcut::ToggleRightPanel
+            | Shortcut::ToggleSidebar
             | Shortcut::ZoomIn
             | Shortcut::ZoomOut
             | Shortcut::ZoomReset

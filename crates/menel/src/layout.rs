@@ -42,15 +42,6 @@ impl Preset {
         Preset::Grid,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Preset::Focus => "Focus",
-            Preset::MainStack => "Main + stack",
-            Preset::Columns => "Columns",
-            Preset::Grid => "Grid",
-        }
-    }
-
     /// Cycles in `ALL` order; `Grid` goes back to `Focus`.
     pub fn next(self) -> Preset {
         match self {
@@ -843,13 +834,9 @@ mod tests {
     }
 
     #[test]
-    fn preset_cycle_and_labels() {
+    fn preset_cycle() {
         assert_eq!(Preset::Focus.next(), Preset::MainStack);
         assert_eq!(Preset::Grid.next(), Preset::Focus);
-        assert_eq!(
-            Preset::ALL.map(Preset::label),
-            ["Focus", "Main + stack", "Columns", "Grid"]
-        );
         let mut p = Preset::Focus;
         for expected in Preset::ALL.iter().skip(1) {
             p = p.next();

@@ -29,13 +29,8 @@ use crate::layout::{DropZone, Node};
 use menel_render::{FontRole, FontWeight, Frame, Rect};
 
 use canvas::{Canvas, rect};
-use theme::{
-    CYAN, DIM, OBSIDIAN, VOID, WAITING, format_cpu, format_mem, radius, size, space, text,
-};
-use ui::ButtonKind;
-use vm::{CaptionKind, Dot, Hit, HitRegion, HostStatus, UpdateView, ViewConfig, ViewModel};
-
-const COMMAND_HINT: &str = "Ctrl+Shift+P";
+use theme::{DIM, ELEVATED, VOID, WAITING, radius, size, space, text};
+use vm::{CaptionKind, Hit, HitRegion, UpdateView, ViewConfig, ViewModel};
 
 /// Terminal content rects (inside each pane's header and padding) for the leaves of `tree`, in
 /// `layout::leaves` order. Each rect is a whole number of cells.
@@ -201,14 +196,29 @@ pub fn build(
         }
     }
     if let Some(band) = reg.brand {
-        sidebar::brand_band(&mut c, vm, band);
+        sidebar::brand_band(&mut c, vm, band, cfg.sidebar_compact);
     }
-    sidebar::draw(&mut c, vm, reg.sidebar, reg.title.is_none());
+    let chip = sidebar::draw(
+        &mut c,
+        vm,
+        reg.sidebar,
+        reg.title.is_none(),
+        cfg.sidebar_compact,
+    );
     if let Some(r) = reg.right {
         right::draw(&mut c, vm, r);
     }
 
     tabbar::draw(&mut c, vm, reg.tabs);
+    let toggle = reg.panel_toggle;
+    ui::glyph_button(
+        &mut c,
+        toggle.x + toggle.w,
+        toggle.y + toggle.h / 2.0,
+        ui::Glyph::PanelRight,
+        vm.show_right_panel,
+    );
+    c.hit(toggle, Hit::ToggleRightPanel);
     if tb.integrated && tb.buttons && !tb.fullscreen {
         let kinds = [
             CaptionKind::Minimize,
@@ -239,7 +249,10 @@ pub fn build(
         panes::draw(&mut c, pane, geom, cfg.term_font_px, several);
     }
 
-    let chip = command_line(&mut c, vm, reg.status);
+    if let Some(b) = &vm.banner {
+        c.set_popup(true);
+        toast(&mut c, b, reg.centre);
+    }
     if let Some(s) = &vm.search
         && let Some((_, geom)) = vm
             .panes
@@ -274,6 +287,30 @@ pub fn build(
     (c.frame, c.hits)
 }
 
+/// A banner as a toast at the bottom of `area`: an ELEVATED card with WAITING text, ellipsized to
+/// the width (ADR-0021).
+fn toast(c: &mut Canvas<'_>, message: &str, area: Rect) {
+    let (pad, margin) = (c.px(space::XL), c.px(space::XL));
+    let h = c.px(size::CONTROL_H) + c.px(space::S);
+    let style = text::META.color(WAITING);
+    let room = (area.w - 2.0 * margin).max(0.0);
+    let w = (c.width(message, style) + 2.0 * pad).min(room);
+    let card = rect(
+        area.x + (area.w - w) / 2.0,
+        area.y + area.h - margin - h,
+        w,
+        h,
+    );
+    c.fill(card, ELEVATED, radius::CARD);
+    c.text(
+        card.x + pad,
+        card.y + card.h / 2.0,
+        message,
+        style,
+        Some((w - 2.0 * pad).max(0.0)),
+    );
+}
+
 /// The component catalogue of the design system on a VOID background, for the UI gallery.
 pub fn build_catalogue(
     width: f32,
@@ -300,74 +337,4 @@ fn version_mark(c: &mut Canvas<'_>, u: &UpdateView, x: f32, cy: f32, right: f32)
     let h = c.px(size::CONTROL_H);
     c.hit(rect(x, cy - h / 2.0, w, h), Hit::VersionMark);
     x + w
-}
-
-/// Draws the command line; returns the update chip, which the popover is anchored to.
-fn command_line(c: &mut Canvas<'_>, vm: &ViewModel, area: Rect) -> Option<Rect> {
-    c.fill(area, VOID, 0.0);
-    let cy = area.y + area.h / 2.0;
-
-    let (pad, h) = (c.px(space::M), c.px(size::CONTROL_H));
-    let button = rect(area.x + pad, cy - h / 2.0, c.px(size::COMMAND_W), h);
-    c.fill(button, OBSIDIAN, radius::CONTROL);
-    let prompt = c.text(
-        button.x + pad,
-        cy,
-        "›",
-        text::DATA.color(CYAN),
-        Some(button.w),
-    );
-    let label_x = button.x + pad + prompt + c.px(space::S);
-    c.text(label_x, cy, "Run a command…", text::META, Some(button.w));
-    let keys_w = c.width(COMMAND_HINT, text::DATA) + 2.0 * c.px(space::S);
-    ui::kbd(c, button.x + button.w - pad - keys_w, cy, COMMAND_HINT);
-    c.hit(button, Hit::OpenPalette);
-
-    // Right side, from the edge inwards.
-    let mut right = area.x + area.w - pad;
-    let top = cy - h / 2.0;
-    let panel = ui::button(c, right, top, "Panel", ButtonKind::Secondary);
-    c.hit(panel, Hit::ToggleRightPanel);
-    right = panel.x - c.px(space::XL);
-
-    if let Some(o) = &vm.overhead {
-        let usage = format!(
-            "{} CPU · {}",
-            format_cpu(o.cpu_pct),
-            format_mem(o.rss_bytes)
-        );
-        let left = c.text_right(right, cy, &usage, text::DATA);
-        let left = c.text_right(left - c.px(space::S), cy, "MENEL", text::META);
-        right = left - c.px(space::XL);
-    }
-
-    let x = button.x + button.w + c.px(space::XL);
-    let (dot, message) = match &vm.host {
-        HostStatus::Connected => (Dot::Done, "host connected".to_string()),
-        HostStatus::Connecting => (Dot::Waiting, "connecting…".to_string()),
-        HostStatus::Disconnected(why) => (Dot::Failed, format!("host offline: {why}")),
-    };
-    let (mark, gap) = (c.px(size::STATUS_MARK), c.px(space::S));
-    // The host message takes at most half of what is left, so a banner always keeps a share.
-    let max_text = ((right - x) / 2.0 - mark - gap).max(0.0);
-    let tw = c.width(&message, text::META).min(max_text);
-    let tx = right - tw;
-    c.text(tx, cy, &message, text::META, Some(max_text));
-    ui::status_mark(c, tx - gap - mark / 2.0, cy, dot);
-
-    let mut left = tx - gap - mark - c.px(space::XL);
-    let chip = update::chip(c, &vm.update, left, cy);
-    if let Some(r) = chip {
-        left = r.x - c.px(space::XL);
-    }
-    if let Some(b) = &vm.banner {
-        c.text(
-            x,
-            cy,
-            b,
-            text::META.color(WAITING),
-            Some((left - x).max(0.0)),
-        );
-    }
-    chip
 }

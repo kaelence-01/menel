@@ -42,6 +42,8 @@ enum Screen {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SceneKind {
     Grid,
+    /// The grid with the compact sidebar (ADR-0021).
+    Compact,
     FocusPalette,
     Switcher,
     SwitcherError,
@@ -135,6 +137,7 @@ fn render_all(dir: &Path) -> Result<(), String> {
         ("window-empty.png", 1.0, SceneKind::Empty),
         ("catalogue.png", 1.0, SceneKind::Catalogue),
         ("window-grid@1.5.png", 1.5, SceneKind::Grid),
+        ("window-compact.png", 1.0, SceneKind::Compact),
         (
             "window-update-available.png",
             1.0,
@@ -216,9 +219,15 @@ fn render_all(dir: &Path) -> Result<(), String> {
                 SceneKind::TitleBar(t) => t.title_bar(),
                 _ => TitleBarView::NATIVE,
             },
+            sidebar_compact: matches!(kind, SceneKind::Compact),
         };
         let vm = match kind {
             SceneKind::Grid => Some(grid_scene(&cfg, w, h, &theme)),
+            SceneKind::Compact => {
+                let mut vm = grid_scene(&cfg, w, h, &theme);
+                vm.banner = Some("Session lost (WSL stopped or the host restarted)".into());
+                Some(vm)
+            }
             SceneKind::FocusPalette => Some(focus_palette_scene(&cfg, w, h, &theme)),
             SceneKind::Switcher => Some(switcher_scene(&cfg, w, h, &theme, false)),
             SceneKind::SwitcherError => Some(switcher_scene(&cfg, w, h, &theme, true)),
@@ -1367,6 +1376,7 @@ mod tests {
             term_font_px: FONT_PX * scale,
             cell: (8.0 * scale, 17.0 * scale),
             title_bar: TitleBarView::NATIVE,
+            sidebar_compact: false,
         }
     }
 

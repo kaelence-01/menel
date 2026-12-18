@@ -143,6 +143,8 @@ pub struct State {
     layouts_changed: u64,
     area: Option<(Rect, f32, (f32, f32))>,
     pub show_right_panel: bool,
+    /// The sidebar is the compact rail (ADR-0021).
+    pub sidebar_compact: bool,
     pub host: HostStatus,
     pub banner: Option<(String, Instant)>,
     pending_focus: Option<(Option<String>, String)>,
@@ -444,6 +446,7 @@ impl State {
             layouts_changed: 0,
             area: None,
             show_right_panel: true,
+            sidebar_compact: false,
             host: HostStatus::Connecting,
             banner: None,
             pending_focus: None,
@@ -966,6 +969,13 @@ impl State {
                 })
             })
             .collect()
+    }
+
+    /// Records the features of the host a client just connected to. The client's handshake
+    /// consumes `Hello`, so this is the only way they reach the state on a real connection.
+    pub fn set_host_features(&mut self, features: &[String]) {
+        self.set_git_enabled(features.iter().any(|f| f == FEATURE_GIT));
+        self.restart_enabled = features.iter().any(|f| f == FEATURE_RESTART);
     }
 
     /// Records whether the connected host has [`FEATURE_GIT`]. Every connection starts from
@@ -1544,6 +1554,11 @@ impl State {
     /// Shows or hides the right panel.
     pub fn toggle_right_panel(&mut self) {
         self.show_right_panel = !self.show_right_panel;
+    }
+
+    /// Switches the sidebar between the full one and the compact rail.
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_compact = !self.sidebar_compact;
     }
 
     /// Message that acknowledges an attention item.
@@ -5108,6 +5123,31 @@ mod tests {
             host_pid: 1,
             features: vec![FEATURE_RESTART.into()],
         });
+    }
+
+    #[test]
+    fn the_sidebar_toggles_between_full_and_compact() {
+        let mut st = State::new();
+        assert!(!st.sidebar_compact);
+        st.toggle_sidebar();
+        assert!(st.sidebar_compact);
+        st.toggle_sidebar();
+        assert!(!st.sidebar_compact);
+    }
+
+    #[test]
+    fn features_from_the_client_handshake_enable_restart() {
+        let mut st = with_sessions(1);
+        set_state(&mut st, 1, SessionState::Lost);
+        assert!(st.restart_focused().is_none() && st.restart_lost().is_empty());
+
+        st.set_host_features(&[FEATURE_RESTART.to_string()]);
+        st.focused = Some(sid(1));
+        assert!(st.restart_focused().is_some());
+        assert_eq!(st.restart_lost().len(), 1);
+
+        st.set_host_features(&[]);
+        assert!(st.restart_focused().is_none() && st.restart_lost().is_empty());
     }
 
     /// What the host sends when `new` restarts `old`.

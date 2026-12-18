@@ -21,6 +21,7 @@ fn cfg(scale: f32) -> ViewConfig {
         term_font_px: 16.0,
         cell: (9.0, 19.0),
         title_bar: TitleBarView::NATIVE,
+        sidebar_compact: false,
     }
 }
 
@@ -197,9 +198,8 @@ fn regions_add_up_with_the_gaps() {
         let gap = geometry::px(theme::size::GAP, scale);
         for show_right in [true, false] {
             let r = regions(W, H, show_right, &cfg);
-            assert_eq!(r.status.h, geometry::px(theme::size::STATUS_H, scale));
             assert_eq!(r.sidebar.y, gap, "the body starts at the top of the window");
-            assert_eq!(r.sidebar.y + r.sidebar.h + gap, r.status.y);
+            assert_eq!(r.sidebar.y + r.sidebar.h + gap, H, "no row under the body");
             assert_eq!(r.sidebar.x, gap);
             assert_eq!(r.sidebar.x + r.sidebar.w + gap, r.centre.x);
             let right_edge = match r.right {
@@ -310,9 +310,17 @@ fn the_tab_bar_sits_above_the_panes() {
         let r = regions(W, H, true, &cfg);
         let gap = geometry::px(theme::size::GAP, scale);
         assert_eq!(r.tabs.h, geometry::px(theme::size::TAB_BAR_H, scale));
-        assert_eq!((r.tabs.x, r.tabs.w), (r.centre.x, r.centre.w));
+        assert_eq!(r.tabs.x, r.centre.x);
+        assert!(
+            r.tabs.x + r.tabs.w < r.panel_toggle.x,
+            "the toggle is after the tabs"
+        );
+        assert_eq!(
+            r.panel_toggle.x + r.panel_toggle.w + geometry::px(theme::space::XS, scale),
+            r.centre.x + r.centre.w
+        );
         assert_eq!(r.tabs.y + r.tabs.h + gap, r.centre.y);
-        assert_eq!(r.centre.y + r.centre.h + gap, r.status.y);
+        assert_eq!(r.centre.y + r.centre.h + gap, H);
     }
 }
 
@@ -404,15 +412,20 @@ fn focused_pane_has_the_soft_focus_line_and_labels() {
 }
 
 #[test]
-fn banner_shows_in_the_command_line_before_the_host_status() {
+fn banner_is_a_toast_at_the_bottom_of_the_centre() {
     let mut vm = sample();
     vm.banner = Some("oops".into());
     let (frame, _) = build(&vm, W, H, &cfg(1.0), &mut measure);
-    let status = regions(W, H, true, &cfg(1.0)).status;
-    let run = |s: &str| frame.texts.iter().find(|t| t.text == s).expect(s);
-    let (banner, host) = (run("oops"), run("host connected"));
-    assert!(banner.y >= status.y && host.y >= status.y);
-    assert!(banner.x + banner.max_width.expect("bounded") <= host.x);
+    let centre = regions(W, H, true, &cfg(1.0)).centre;
+    let toast = frame
+        .popup
+        .texts
+        .iter()
+        .find(|t| t.text == "oops")
+        .expect("toast text in the popup layer");
+    assert!(toast.x >= centre.x && toast.x < centre.x + centre.w);
+    assert!(toast.y > centre.y + centre.h / 2.0 && toast.y < centre.y + centre.h);
+    assert!(!frame.texts.iter().any(|t| t.text == "oops"));
 }
 
 #[test]
@@ -426,26 +439,79 @@ fn command_line_lists_no_shortcuts() {
 }
 
 #[test]
-fn command_button_opens_the_palette_from_the_bottom_line() {
+fn command_button_opens_the_palette_from_the_foot_of_the_sidebar() {
     let (frame, hits) = build(&sample(), W, H, &cfg(1.0), &mut measure);
-    let status = regions(W, H, true, &cfg(1.0)).status;
+    let sidebar = regions(W, H, true, &cfg(1.0)).sidebar;
     let open: Vec<_> = hits.iter().filter(|r| r.hit == Hit::OpenPalette).collect();
     assert_eq!(open.len(), 1);
-    assert!(inside(&open[0].rect, &status));
+    assert!(inside(&open[0].rect, &sidebar));
+    assert!(open[0].rect.y > sidebar.y + sidebar.h / 2.0, "at the foot");
     assert!(frame.texts.iter().any(|t| t.text == "Run a command…"));
     assert!(frame.texts.iter().any(|t| t.text == "Ctrl+Shift+P"));
+    assert!(frame.texts.iter().any(|t| t.text == "host connected"));
 }
 
 #[test]
-fn panel_button_sits_in_the_command_line() {
+fn panel_button_sits_in_the_top_row() {
     let (_, hits) = build(&sample(), W, H, &cfg(1.0), &mut measure);
-    let status = regions(W, H, true, &cfg(1.0)).status;
+    let toggle = regions(W, H, true, &cfg(1.0)).panel_toggle;
     let r = hits
         .iter()
         .find(|r| r.hit == Hit::ToggleRightPanel)
         .expect("button")
         .rect;
-    assert!(inside(&r, &status));
+    assert_eq!(r, toggle);
+}
+
+#[test]
+fn presets_are_icons_without_labels() {
+    let (frame, hits) = build(&tb_vm(true), W, H, &cfg(1.0), &mut measure);
+    for label in ["Focus", "Main + stack", "Columns", "Grid"] {
+        assert!(!frame.texts.iter().any(|t| t.text == label), "{label}");
+    }
+    let presets = hits
+        .iter()
+        .filter(|r| matches!(r.hit, Hit::Preset(_)))
+        .count();
+    assert_eq!(presets, crate::layout::Preset::ALL.len());
+}
+
+#[test]
+fn compact_sidebar_is_a_rail_with_monograms_and_the_command_button() {
+    let compact = ViewConfig {
+        sidebar_compact: true,
+        ..cfg(1.0)
+    };
+    let reg = regions(W, H, true, &compact);
+    assert_eq!(
+        reg.sidebar.w,
+        geometry::px(theme::size::SIDEBAR_COMPACT_W, 1.0)
+    );
+    assert!(reg.centre.w > regions(W, H, true, &cfg(1.0)).centre.w);
+
+    let (frame, hits) = build(&sample(), W, H, &compact, &mut measure);
+    assert!(has_hit(&hits, Hit::ToggleSidebar));
+    let open: Vec<_> = hits.iter().filter(|r| r.hit == Hit::OpenPalette).collect();
+    assert_eq!(open.len(), 1);
+    assert!(inside(&open[0].rect, &reg.sidebar));
+    assert!(
+        hits.iter()
+            .any(|r| matches!(r.hit, Hit::Session(_)) && inside(&r.rect, &reg.sidebar))
+    );
+    for gone in ["Projects", "+ New", "Run a command…", "host connected"] {
+        assert!(!frame.texts.iter().any(|t| t.text == gone), "{gone}");
+    }
+}
+
+#[test]
+fn the_full_sidebar_has_the_toggle_in_the_projects_heading() {
+    let (_, hits) = build(&sample(), W, H, &cfg(1.0), &mut measure);
+    let sidebar = regions(W, H, true, &cfg(1.0)).sidebar;
+    let toggle = hits
+        .iter()
+        .find(|r| r.hit == Hit::ToggleSidebar)
+        .expect("toggle");
+    assert!(inside(&toggle.rect, &sidebar));
 }
 
 /// The brand band at the top of the sidebar.
@@ -503,23 +569,6 @@ fn pane_header_shows_the_folder_in_place_of_the_kind() {
     };
     assert_eq!(shown(Some("~/src/api")), (true, false));
     assert_eq!(shown(None), (false, true));
-}
-
-#[test]
-fn overhead_is_shown_only_when_sampled() {
-    let usage = |vm: &ViewModel| {
-        let (frame, _) = build(vm, W, H, &cfg(1.0), &mut measure);
-        text_with(&frame, "0.6% CPU")
-    };
-    let mut vm = sample();
-    assert_eq!(usage(&vm), None);
-    vm.overhead = Some(ResourceRow {
-        label: "MENEL".into(),
-        cpu_pct: 0.6,
-        rss_bytes: 71 << 20,
-        cpu_share: 0.0,
-    });
-    assert_eq!(usage(&vm).as_deref(), Some("0.6% CPU · 71 MB"));
 }
 
 #[test]
@@ -1050,21 +1099,21 @@ fn version_mark_clears_the_title_and_stays_in_the_brand_band() {
 }
 
 #[test]
-fn the_chip_sits_in_the_command_line_and_opens_nothing_by_itself() {
+fn the_chip_sits_in_the_sidebar_foot_and_opens_nothing_by_itself() {
     let vm = update_vm(available(false), false);
     let (frame, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
     let chip = hits
         .iter()
         .find(|r| r.hit == Hit::UpdateChip)
         .expect("chip");
-    let line = geometry::regions(W, H, vm.show_right_panel, &cfg(1.0)).status;
-    assert!(chip.rect.y >= line.y && chip.rect.y + chip.rect.h <= line.y + line.h);
+    let sidebar = geometry::regions(W, H, vm.show_right_panel, &cfg(1.0)).sidebar;
+    assert!(inside(&chip.rect, &sidebar));
     let host = frame
         .texts
         .iter()
         .find(|t| t.text == "host connected")
         .unwrap();
-    assert!(chip.rect.x + chip.rect.w <= host.x);
+    assert!(host.x + host.max_width.expect("bounded") <= chip.rect.x);
     assert!(frame.texts.iter().any(|t| t.text == "v0.2.0 ready"));
     assert!(frame.popup.texts.is_empty());
     assert!(!has_hit(&hits, Hit::UpdateConfirm));
