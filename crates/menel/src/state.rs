@@ -968,6 +968,13 @@ impl State {
             .collect()
     }
 
+    /// Records the features of the host a client just connected to. The client's handshake
+    /// consumes `Hello`, so this is the only way they reach the state on a real connection.
+    pub fn set_host_features(&mut self, features: &[String]) {
+        self.set_git_enabled(features.iter().any(|f| f == FEATURE_GIT));
+        self.restart_enabled = features.iter().any(|f| f == FEATURE_RESTART);
+    }
+
     /// Records whether the connected host has [`FEATURE_GIT`]. Every connection starts from
     /// nothing: the answers and request times of the previous host are dropped.
     pub fn set_git_enabled(&mut self, enabled: bool) {
@@ -5108,6 +5115,21 @@ mod tests {
             host_pid: 1,
             features: vec![FEATURE_RESTART.into()],
         });
+    }
+
+    #[test]
+    fn features_from_the_client_handshake_enable_restart() {
+        let mut st = with_sessions(1);
+        set_state(&mut st, 1, SessionState::Lost);
+        assert!(st.restart_focused().is_none() && st.restart_lost().is_empty());
+
+        st.set_host_features(&[FEATURE_RESTART.to_string()]);
+        st.focused = Some(sid(1));
+        assert!(st.restart_focused().is_some());
+        assert_eq!(st.restart_lost().len(), 1);
+
+        st.set_host_features(&[]);
+        assert!(st.restart_focused().is_none() && st.restart_lost().is_empty());
     }
 
     /// What the host sends when `new` restarts `old`.

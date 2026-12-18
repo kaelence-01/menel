@@ -22,9 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use menel_client::{Client, HostLaunch, Recv, ensure_host};
-use menel_ipc::msg::{
-    ClientMsg, FEATURE_ADOPT, FEATURE_GIT, HostMsg, SessionId, SessionInfo, Size,
-};
+use menel_ipc::msg::{ClientMsg, FEATURE_ADOPT, HostMsg, SessionId, SessionInfo, Size};
 use menel_render::{Rect, Renderer};
 use menel_update::{Applied, Progress, Release, UpdateError};
 use winit::application::ApplicationHandler;
@@ -3736,8 +3734,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.state.host = crate::view::vm::HostStatus::Connected;
                 // The host also pushes its state after `Hello`; this makes the first list certain.
                 let _ = client.send(ClientMsg::List);
-                self.state
-                    .set_git_enabled(client.features().iter().any(|f| f == FEATURE_GIT));
+                self.state.set_host_features(client.features());
                 self.adopt_enabled = client.features().iter().any(|f| f == FEATURE_ADOPT);
                 self.client = Some(client);
                 self.after_change(Vec::new());
