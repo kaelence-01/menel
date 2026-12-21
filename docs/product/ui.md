@@ -431,7 +431,10 @@ the update when the window closes. The old modal update dialog is gone.
 4. If you need something twice and no component covers it, add a component to `view/ui/` with a
    test and an entry in the catalogue (`ui::catalogue`).
 5. Check the result in the gallery: `menel --gallery <dir>` writes PNGs of the window and the
-   catalogue. Compare them before and after the change.
+   catalogue at 1× and 1.5×. `make gallery` writes them to `target/gallery/`; `make gallery-diff`
+   renders `develop` (or `base=<ref>`) too and writes `target/gallery-diff/index.html` with the
+   scenes that changed side by side. The gallery is deterministic, so an unchanged scene is
+   byte-identical.
 6. `make ci`. The test `view::lint::view_code_uses_tokens` fails on a colour literal or a raw
    pixel size in view code outside `theme.rs`. Its legacy allowlist is empty and stays empty.
 

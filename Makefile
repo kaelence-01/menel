@@ -12,8 +12,8 @@ TARGETS := x86_64-pc-windows-gnu x86_64-unknown-linux-gnu x86_64-apple-darwin
 DEVLOG_VERIFY := .claude/skills/devlog/scripts/verify.sh
 
 .PHONY: help sync start check push pr merge finish push-pr push-pr-merge merge-finish ship prune \
-	fmt fmt-check lint test check-targets portability icon devlog ci dev-install dev-install-check dev-build run \
-	setup release-prep promote release
+	fmt fmt-check lint test check-targets portability icon gallery gallery-diff devlog ci dev-install \
+	dev-install-check dev-build run setup release-prep promote release
 
 ##@ Git (develop is the integration branch; main only receives develop)
 
@@ -118,6 +118,15 @@ icon: ## Regenerate crates/menel/assets/menel.ico (Windows exe and setup icon) f
 	cargo run -q -p menel-render --example app_icon_ico -- crates/menel/assets/menel.ico
 
 ci: fmt-check lint test portability check-targets ## Everything CI runs, plus cross-target checks
+
+gallery: ## Render the UI scenes at 1x and 1.5x into target/gallery/ (menel --gallery)
+	@mkdir -p target/gallery
+	@rm -f target/gallery/*.png
+	cargo run -q -p menel --release -- --gallery target/gallery >/dev/null
+	@echo "target/gallery/ ($$(ls target/gallery | wc -l) PNGs)"
+
+gallery-diff: ## Before/after of the UI against base=<ref> (default develop): target/gallery-diff/index.html
+	bash scripts/gallery-diff.sh $(or $(base),$(BASE))
 
 ##@ Daily use (Windows + WSL, run from WSL)
 
