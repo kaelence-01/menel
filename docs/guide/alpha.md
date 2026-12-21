@@ -188,7 +188,7 @@ An *On close* update installs when you close the window. In Settings › Updates
 | Ctrl+Shift+D | Split the focused pane: a picker asks on which side the new tab opens |
 | Ctrl+Shift+W, twice within 3 s | Kill the focused session |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous session in the same workspace |
-| Ctrl+Shift+G | Cycle the layout presets of the project |
+| Ctrl+Shift+G | Cycle the layout presets of the project (Main + stack shows the focused tab's orchestrator and its sub-agents) |
 | Alt+arrows / Alt+Shift+arrows | Move the focus to the neighbouring pane / move the focused pane's divider by one step |
 | Ctrl+Shift+B | Show / hide the attention and resources panel |
 | Ctrl+Shift+A | Open the oldest attention item |

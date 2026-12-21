@@ -106,7 +106,10 @@ system's bar. See *The title bar* below ([ADR-0020](../adr/0020-integrated-title
   NEBULA_2 in STAR; a layout the user shaped by hand shows
   a *Custom* mark before it and no preset selected. When the tabs do not fit, `+N` stands for
   those left out, earlier tabs first; the focused tab, the pill and the switcher always stay.
-  `Ctrl+Shift+G` cycles the presets. Dragging a tab **along the bar** reorders the project's
+  `Ctrl+Shift+G` cycles the presets. Focus, Columns and Grid use every tab of the project; **Main +
+  stack** uses only the focused session's tree: its root on the left, its sub-agents stacked on
+  the right, the other trees hidden, and a root without sub-agents alone
+  ([ADR-0022](../adr/0022-main-stack-follows-the-focused-tree.md)). Dragging a tab **along the bar** reorders the project's
   top-level tabs: a CYAN vertical mark shows where it will land, and no drop preview is shown
   over the panes meanwhile. Sub-agents move with their parent. The sidebar, the tab bar and the
   presets use the same order, and it is saved with the layouts.
