@@ -1,6 +1,6 @@
 # ADR-0013 — Project layouts: split trees, presets, a tab bar, and the PTY resize on release
 
-- **Status:** Proposed
+- **Status:** Accepted (built in v0.2.0)
 - **Date:** 2026-12-11
 
 ## Context

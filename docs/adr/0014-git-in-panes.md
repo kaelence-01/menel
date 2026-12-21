@@ -1,6 +1,6 @@
 # ADR-0014 — Git in the pane header: host-run git, a branch switcher, and an extensible protocol (v4)
 
-- **Status:** Proposed
+- **Status:** Accepted (built in v0.2.0); where the code differs from this ADR is recorded in [its devlog entry](../devlog/entries/2026-12-11-feature-git.md)
 - **Date:** 2026-12-11
 
 ## Context

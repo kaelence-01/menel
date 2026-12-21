@@ -1,6 +1,6 @@
 # ADR-0018 — Restarting a finished or lost session in place
 
-- **Status:** Proposed
+- **Status:** Accepted (built in v0.3.1)
 - **Date:** 2026-12-15
 
 ## Context
