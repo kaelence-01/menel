@@ -1,6 +1,7 @@
 # ADR-0013 — Project layouts: split trees, presets, a tab bar, and the PTY resize on release
 
-- **Status:** Accepted (built in v0.2.0)
+- **Status:** Accepted (built in v0.2.0); the Main + stack preset (§2, and §3 for it) amended by
+  [ADR-0022](0022-main-stack-follows-the-focused-tree.md)
 - **Date:** 2026-12-11
 
 ## Context

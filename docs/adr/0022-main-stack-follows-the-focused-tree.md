@@ -1,6 +1,6 @@
 # ADR-0022 — Main + stack follows the focused session's tree
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-21); built on `feature/main-stack-tree`
 - **Date:** 2026-12-21
 - **Amends:** [ADR-0013](0013-project-layouts.md) §2 (the Main + stack preset) and §3 for that
   preset

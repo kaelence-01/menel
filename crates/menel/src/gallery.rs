@@ -64,6 +64,8 @@ enum SceneKind {
     SettingsFocus,
     /// The grid with its focused session finished.
     Ended,
+    /// Main + stack on the second tree of a project (ADR-0022).
+    MainStack,
     /// The Settings form with the session's Shell list open.
     SettingsSelect,
     TitleBar(TitleScene),
@@ -179,6 +181,7 @@ const SCENES: &[(&str, SceneKind)] = &[
     ("window-settings-select", SceneKind::SettingsSelect),
     ("window-settings-general", SceneKind::SettingsGeneral),
     ("window-ended", SceneKind::Ended),
+    ("window-main-stack", SceneKind::MainStack),
     ("window-settings-disabled", SceneKind::SettingsDisabled),
     ("window-settings-focus", SceneKind::SettingsFocus),
 ];
@@ -232,6 +235,7 @@ fn render_all(dir: &Path) -> Result<(), String> {
                 SceneKind::Update(which) => Some(update_scene(&cfg, w, h, &theme, which)),
                 SceneKind::SettingsUpdates => Some(settings_updates_scene(&cfg, w, h, &theme)),
                 SceneKind::Ended => Some(ended_scene(&cfg, w, h, &theme)),
+                SceneKind::MainStack => Some(main_stack_scene(&cfg, w, h, &theme)),
                 SceneKind::SettingsDisabled => Some(settings_checking_scene(&cfg, w, h, &theme)),
                 SceneKind::SettingsFocus => Some(settings_focus_scene(&cfg, w, h, &theme)),
                 SceneKind::Workspace => Some(workspace_scene(&cfg, w, h, &theme, false)),
@@ -735,6 +739,50 @@ fn grid_scene_with(
         total: resource("Total", 44.1, 1202),
         show_right_panel: right_panel,
         ..base_vm()
+    }
+}
+
+/// Main + stack with the focus on `docs`, which has `release` under it: the second tree of
+/// `acl-financiero` fills the area and the `main` tree is hidden (ADR-0022).
+fn main_stack_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
+    let mut sessions = sessions();
+    let at = |rows: &[SessionRow], id: u64| {
+        rows.iter()
+            .position(|s| s.id == SessionId(id))
+            .expect("sample session")
+    };
+    let (docs, release) = (at(&sessions, 10), at(&sessions, 11));
+    sessions[release].parent = Some(SessionId(10));
+    sessions[release].depth = 1;
+    for s in &mut sessions {
+        s.focused = s.id == SessionId(10);
+    }
+    let shown = [(docs, Screen::Colours), (release, Screen::Prompt)];
+    let ids: Vec<SessionId> = shown.iter().map(|&(i, _)| sessions[i].id).collect();
+    let tree = layout::build(Preset::MainStack, &ids, Some(SessionId(10)), ids.len());
+    let sizes = pane_sizes(
+        cfg,
+        (width, height),
+        tree.as_ref().expect("two panes"),
+        true,
+    );
+    let panes = shown
+        .iter()
+        .zip(sizes)
+        .map(|(&(i, screen), size)| {
+            sessions[i].visible = true;
+            pane(&sessions[i], pane_grid(screen, size, theme), i == docs)
+        })
+        .collect();
+    let mut bar = tab_bar("acl-financiero", &sessions);
+    bar.preset = Preset::MainStack;
+    ViewModel {
+        layout: tree,
+        tab_bar: Some(bar),
+        projects: projects(&sessions),
+        sessions,
+        panes,
+        ..grid_scene(cfg, width, height, theme)
     }
 }
 
@@ -1475,6 +1523,15 @@ mod tests {
             assert!(seen.insert(*name), "duplicate scene {name}");
             assert!(!name.ends_with(".png") && !name.contains('@'), "{name}");
         }
+    }
+
+    #[test]
+    fn main_stack_scene_shows_only_the_focused_tree() {
+        let vm = main_stack_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
+        let shown: Vec<_> = vm.layout.as_ref().map(layout::leaves).unwrap_or_default();
+        assert_eq!(shown, [SessionId(10), SessionId(11)]);
+        let bar = vm.tab_bar.expect("tab bar");
+        assert!(bar.tabs.iter().filter(|t| t.id.0 <= 3).all(|t| t.hidden));
     }
 
     #[test]

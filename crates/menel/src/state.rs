@@ -1265,12 +1265,37 @@ impl State {
     }
 
     fn preset_tree(&self, preset: Preset, tabs: &[SessionId]) -> Option<Node> {
+        let focused_tree;
+        let tabs = if preset == Preset::MainStack {
+            focused_tree = self.focused_tree(tabs);
+            &focused_tree[..]
+        } else {
+            tabs
+        };
         match self.area {
             Some((area, gap, min)) => {
                 layout::build_fitting(preset, tabs, self.focused, area, gap, min)
             }
             None => layout::build(preset, tabs, self.focused, MAX_PANES),
         }
+    }
+
+    /// The tabs of the focused session's tree, root first, for Main + stack (ADR-0022). `tabs` is
+    /// in sidebar order, so a root's descendants follow it and the filter keeps that order.
+    /// Without a focused tab among `tabs`, the first tab's tree.
+    fn focused_tree(&self, tabs: &[SessionId]) -> Vec<SessionId> {
+        let Some(root) = self
+            .focused
+            .filter(|f| tabs.contains(f))
+            .or_else(|| tabs.first().copied())
+            .and_then(|id| self.top_level_of(id))
+        else {
+            return tabs.to_vec();
+        };
+        tabs.iter()
+            .copied()
+            .filter(|id| self.top_level_of(*id) == Some(root))
+            .collect()
     }
 
     /// Sessions shown in the centre, in pane order: the panes of the active project's layout.
@@ -3020,6 +3045,81 @@ mod tests {
         assert!(st.project_tabs("g").contains(&sid(4)));
     }
 
+    /// `portal-main` (1) alone, and `terminal-session` (2) with `api` (3) and `web` (4).
+    fn two_trees() -> State {
+        let mut st = group_state(vec![
+            ginfo(1, "portal-main", Some("g")),
+            ginfo(2, "terminal-session", Some("g")),
+            child(3, "api", "g", 2),
+            child(4, "web", "g", 2),
+        ]);
+        st.set_preset(Preset::MainStack);
+        st
+    }
+
+    #[test]
+    fn main_stack_shows_the_focused_tree_with_its_root_as_the_main_pane() {
+        let mut st = two_trees();
+        for focused in [2, 3, 4] {
+            st.focus(sid(focused));
+            assert_eq!(st.visible(), [2, 3, 4].map(sid), "focus on {focused}");
+            let Some(Node::Split { children, .. }) = st.current_tree() else {
+                panic!("main and stack")
+            };
+            assert_eq!(children[0], Node::Leaf(sid(2)));
+        }
+    }
+
+    #[test]
+    fn main_stack_shows_a_root_without_children_alone() {
+        let mut st = two_trees();
+        st.focus(sid(4));
+        st.focus(sid(1));
+        assert_eq!(st.current_tree(), Some(Node::Leaf(sid(1))));
+    }
+
+    #[test]
+    fn main_stack_counts_grandchildren_and_moves_with_the_focus() {
+        let mut st = two_trees();
+        created(&mut st, child(5, "api-tests", "g", 3));
+        st.focus(sid(1));
+        assert_eq!(st.visible(), vec![sid(1)]);
+        st.focus(sid(5));
+        assert_eq!(st.visible(), [2, 3, 5, 4].map(sid));
+    }
+
+    #[test]
+    fn main_stack_children_of_a_closed_root_are_trees_of_their_own() {
+        let mut st = two_trees();
+        st.focus(sid(3));
+        st.apply(HostMsg::SessionRemoved { session: sid(2) });
+        st.focus(sid(3));
+        assert_eq!(st.current_tree(), Some(Node::Leaf(sid(3))));
+    }
+
+    #[test]
+    fn main_stack_keeps_the_focused_tab_when_the_tree_has_more_than_six() {
+        let mut sessions = vec![ginfo(1, "other", Some("g")), ginfo(2, "root", Some("g"))];
+        sessions.extend((3..=9).map(|i| child(i, &format!("c{i}"), "g", 2)));
+        let mut st = group_state(sessions);
+        st.set_preset(Preset::MainStack);
+        st.focus(sid(9));
+        let shown = st.visible();
+        assert_eq!(shown.len(), MAX_PANES);
+        assert_eq!(shown[0], sid(2));
+        assert!(shown.contains(&sid(9)) && !shown.contains(&sid(1)));
+    }
+
+    #[test]
+    fn other_presets_still_show_every_tree() {
+        let mut st = two_trees();
+        st.focus(sid(3));
+        for preset in [Preset::Columns, Preset::Grid] {
+            st.set_preset(preset);
+            assert_eq!(st.visible(), [1, 2, 3, 4].map(sid), "{preset:?}");
+        }
+    }
+
     fn custom_layout(st: &State) -> bool {
         st.layouts.values().any(|l| l.custom)
     }
@@ -3573,6 +3673,9 @@ mod tests {
         assert_eq!(st.focused, Some(sid(3)));
         st.focus_next(1);
         assert_eq!(st.focused, Some(sid(1)));
+        // Main + stack: three roots without children, so the focused one alone (ADR-0022).
+        st.cycle_preset();
+        assert_eq!(st.visible(), vec![sid(1)]);
         st.cycle_preset();
         assert_eq!(st.visible().len(), 3);
         st.toggle_right_panel();
