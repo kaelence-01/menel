@@ -75,8 +75,9 @@ Make "before and after" cheap, so every later phase is judged on the same pictur
   branch against `develop` or any ref (`target/gallery-diff/index.html`).
 - [ ] Real screenshots of the current build on the owner's monitor at 100 % and 150 % scaling,
   kept outside the repo next to the original evidence.
-- [ ] The *MENEL Feature Demo* artifact shows the current build as *Actual*, ready for the next
-  proposals.
+- [x] The *MENEL Feature Demo* artifact shows the current build as *Actual*, ready for the next
+  proposals: v0.4.2 with its tokens, the integrated title bar, the sidebar command line, Attention
+  and Resources, and Git refusing to stash; *Propuesta* is empty until V2.
 - [x] Gallery scenes for the states later phases change and that no scene shows yet: a disabled
   button (`window-settings-disabled`), keyboard focus on a field (`window-settings-focus`), an
   ended session (`window-ended`). Hover on a sidebar row has no scene: the app has no hover
