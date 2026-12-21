@@ -1,6 +1,6 @@
 # ADR-0017 — A Settings tab for workspaces and updates, with the TOML beside the form and an update chip
 
-- **Status:** Proposed
+- **Status:** Accepted (built in v0.3.0)
 - **Date:** 2026-12-14
 
 ## Context

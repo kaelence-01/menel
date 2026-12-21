@@ -1,6 +1,6 @@
 # ADR-0010 — In-app updates: a release manifest, a quiet version mark, sessions kept when possible
 
-- **Status:** Proposed; where the update state is shown superseded by [ADR-0017](0017-settings-tab.md)
+- **Status:** Accepted (built in v0.1.0); where the update state is shown superseded by [ADR-0017](0017-settings-tab.md)
 - **Date:** 2026-12-06
 
 ## Context

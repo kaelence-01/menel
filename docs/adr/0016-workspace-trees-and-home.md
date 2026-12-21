@@ -1,6 +1,6 @@
 # ADR-0016 — Workspace trees, a home for workspaces, and saving open sessions as a workspace
 
-- **Status:** Proposed
+- **Status:** Accepted (built in v0.2.2)
 - **Date:** 2026-12-14
 
 ## Context
