@@ -373,7 +373,7 @@ fn agent_status(a: AgentState) -> &'static str {
 }
 
 /// Chip label of a session without an agent.
-fn session_status(s: SessionState) -> String {
+pub(crate) fn session_status(s: SessionState) -> String {
     match s {
         SessionState::Booting | SessionState::Running => "Shell".into(),
         SessionState::Exited(Some(c)) => format!("Exited {c}"),
@@ -394,7 +394,7 @@ fn ended_actions(restart: bool) -> &'static str {
 
 /// Text drawn in a pane that has no screen yet, from what the UI knows about the session.
 /// `restart`: the host has the `"restart"` feature.
-fn pane_note(s: SessionState, restart: bool) -> String {
+pub(crate) fn pane_note(s: SessionState, restart: bool) -> String {
     let act = ended_actions(restart);
     match s {
         SessionState::Booting | SessionState::Running => "Attaching…".into(),
@@ -408,7 +408,7 @@ fn pane_note(s: SessionState, restart: bool) -> String {
 }
 
 /// Status-line text for typing into a finished session; `None` while it runs.
-fn ended_note(s: SessionState, restart: bool) -> Option<String> {
+pub(crate) fn ended_note(s: SessionState, restart: bool) -> Option<String> {
     match s {
         SessionState::Booting | SessionState::Running => None,
         // Unlike in `pane_note`, the screen may still be there: a guest that died leaves it.

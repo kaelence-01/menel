@@ -8,12 +8,13 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use menel_core::{AlacrittyEngine, TerminalEngine, Theme};
-use menel_ipc::msg::{AttentionId, AttentionKind, ProjectColor, SessionId};
+use menel_ipc::msg::{AttentionId, AttentionKind, ProjectColor, SessionId, SessionState};
 use menel_render::{GridSnapshot, OffscreenRenderer, RenderError, icons};
 
 use crate::layout::{self, Node, Preset};
 use crate::palette::Palette;
 use crate::settings::session_block_lines;
+use crate::state;
 use crate::view::vm::{
     AttentionRow, CPU_HISTORY, CaptionKind, ChoiceView, Dot, DropdownView, EditorField, EditorView,
     FieldProblem, GeneralField, GeneralState, GeneralView, GitChip, HostStatus, PaletteItem,
@@ -57,6 +58,12 @@ enum SceneKind {
     SettingsDrag,
     SettingsGeneral,
     SettingsUpdates,
+    /// Settings › Updates while a check runs, so *Check now* is disabled.
+    SettingsDisabled,
+    /// The workspace editor with the keyboard on a text field.
+    SettingsFocus,
+    /// The grid with its focused session finished.
+    Ended,
     /// The Settings form with the session's Shell list open.
     SettingsSelect,
     TitleBar(TitleScene),
@@ -125,150 +132,149 @@ pub fn run(dir: &Path) -> ExitCode {
     }
 }
 
+/// Every scene by base name; each is rendered at [`SCALES`].
+const SCENES: &[(&str, SceneKind)] = &[
+    ("window-grid", SceneKind::Grid),
+    ("window-focus-palette", SceneKind::FocusPalette),
+    ("window-switcher", SceneKind::Switcher),
+    ("window-switcher-error", SceneKind::SwitcherError),
+    ("window-empty", SceneKind::Empty),
+    ("catalogue", SceneKind::Catalogue),
+    ("window-compact", SceneKind::Compact),
+    (
+        "window-update-available",
+        SceneKind::Update(UpdateScene::Available),
+    ),
+    (
+        "window-update-restarts",
+        SceneKind::Update(UpdateScene::Restarts),
+    ),
+    (
+        "window-update-downloading",
+        SceneKind::Update(UpdateScene::Downloading),
+    ),
+    (
+        "window-update-failed",
+        SceneKind::Update(UpdateScene::Failed),
+    ),
+    ("window-titlebar", SceneKind::TitleBar(TitleScene::Windows)),
+    (
+        "window-titlebar-narrow",
+        SceneKind::TitleBar(TitleScene::Narrow),
+    ),
+    (
+        "window-titlebar-macos",
+        SceneKind::TitleBar(TitleScene::Macos),
+    ),
+    (
+        "window-titlebar-hover",
+        SceneKind::TitleBar(TitleScene::Hover),
+    ),
+    ("window-settings-updates", SceneKind::SettingsUpdates),
+    ("window-workspace", SceneKind::Workspace),
+    ("window-workspace-error", SceneKind::WorkspaceError),
+    ("window-settings", SceneKind::Settings),
+    ("window-settings-narrow", SceneKind::SettingsNarrow),
+    ("window-settings-drag", SceneKind::SettingsDrag),
+    ("window-settings-select", SceneKind::SettingsSelect),
+    ("window-settings-general", SceneKind::SettingsGeneral),
+    ("window-ended", SceneKind::Ended),
+    ("window-settings-disabled", SceneKind::SettingsDisabled),
+    ("window-settings-focus", SceneKind::SettingsFocus),
+];
+
+/// Scale and file-name suffix of each rendering of a scene.
+const SCALES: [(f32, &str); 2] = [(1.0, ""), (1.5, "@1.5")];
+
 fn render_all(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let theme = Theme::menel();
 
-    for (name, scale, kind) in [
-        ("window-grid.png", 1.0, SceneKind::Grid),
-        ("window-focus-palette.png", 1.0, SceneKind::FocusPalette),
-        ("window-switcher.png", 1.0, SceneKind::Switcher),
-        ("window-switcher-error.png", 1.0, SceneKind::SwitcherError),
-        ("window-empty.png", 1.0, SceneKind::Empty),
-        ("catalogue.png", 1.0, SceneKind::Catalogue),
-        ("window-grid@1.5.png", 1.5, SceneKind::Grid),
-        ("window-compact.png", 1.0, SceneKind::Compact),
-        (
-            "window-update-available.png",
-            1.0,
-            SceneKind::Update(UpdateScene::Available),
-        ),
-        (
-            "window-update-restarts.png",
-            1.0,
-            SceneKind::Update(UpdateScene::Restarts),
-        ),
-        (
-            "window-update-downloading.png",
-            1.0,
-            SceneKind::Update(UpdateScene::Downloading),
-        ),
-        (
-            "window-update-failed.png",
-            1.0,
-            SceneKind::Update(UpdateScene::Failed),
-        ),
-        (
-            "window-titlebar.png",
-            1.0,
-            SceneKind::TitleBar(TitleScene::Windows),
-        ),
-        (
-            "window-titlebar-narrow.png",
-            1.0,
-            SceneKind::TitleBar(TitleScene::Narrow),
-        ),
-        (
-            "window-titlebar-macos.png",
-            1.0,
-            SceneKind::TitleBar(TitleScene::Macos),
-        ),
-        (
-            "window-titlebar-hover.png",
-            1.0,
-            SceneKind::TitleBar(TitleScene::Hover),
-        ),
-        (
-            "window-settings-updates.png",
-            1.0,
-            SceneKind::SettingsUpdates,
-        ),
-        ("window-workspace.png", 1.0, SceneKind::Workspace),
-        ("window-workspace-error.png", 1.0, SceneKind::WorkspaceError),
-        ("window-settings.png", 1.0, SceneKind::Settings),
-        ("window-settings-narrow.png", 1.5, SceneKind::SettingsNarrow),
-        ("window-settings-drag.png", 1.0, SceneKind::SettingsDrag),
-        ("window-settings-select.png", 1.0, SceneKind::SettingsSelect),
-        (
-            "window-settings-general.png",
-            1.0,
-            SceneKind::SettingsGeneral,
-        ),
-    ] {
-        let height = if kind == SceneKind::Catalogue {
-            CATALOGUE_HEIGHT
-        } else {
-            HEIGHT
-        };
-        let width = match kind {
-            SceneKind::TitleBar(t) => t.width(),
-            _ => WIDTH,
-        };
-        let (w_px, h_px) = ((width * scale) as u32, (height * scale) as u32);
-        let (w, h) = (w_px as f32, h_px as f32);
-        let mut r = OffscreenRenderer::new(w_px, h_px).map_err(|e| match e {
-            RenderError::NoAdapter(m) => format!("no GPU adapter ({m})"),
-            e => e.to_string(),
-        })?;
-        // The cell size comes from the renderer, so the scene is built after it exists.
-        let cfg = ViewConfig {
-            scale,
-            term_font_px: FONT_PX * scale,
-            cell: r.cell_size(FONT_PX * scale),
-            title_bar: match kind {
-                SceneKind::TitleBar(t) => t.title_bar(),
-                _ => TitleBarView::NATIVE,
-            },
-            sidebar_compact: matches!(kind, SceneKind::Compact),
-        };
-        let vm = match kind {
-            SceneKind::Grid => Some(grid_scene(&cfg, w, h, &theme)),
-            SceneKind::Compact => {
-                let mut vm = grid_scene(&cfg, w, h, &theme);
-                vm.banner = Some("Session lost (WSL stopped or the host restarted)".into());
-                Some(vm)
-            }
-            SceneKind::FocusPalette => Some(focus_palette_scene(&cfg, w, h, &theme)),
-            SceneKind::Switcher => Some(switcher_scene(&cfg, w, h, &theme, false)),
-            SceneKind::SwitcherError => Some(switcher_scene(&cfg, w, h, &theme, true)),
-            SceneKind::Empty => Some(empty_scene()),
-            SceneKind::Update(which) => Some(update_scene(&cfg, w, h, &theme, which)),
-            SceneKind::SettingsUpdates => Some(settings_updates_scene(&cfg, w, h, &theme)),
-            SceneKind::Workspace => Some(workspace_scene(&cfg, w, h, &theme, false)),
-            SceneKind::WorkspaceError => Some(workspace_scene(&cfg, w, h, &theme, true)),
-            SceneKind::Settings => Some(settings_workspaces_scene(&cfg, w, h, &theme, true, None)),
-            SceneKind::SettingsNarrow => {
-                Some(settings_workspaces_scene(&cfg, w, h, &theme, false, None))
-            }
-            SceneKind::SettingsSelect => Some(settings_select_scene(&cfg, w, h, &theme)),
-            SceneKind::SettingsDrag => {
-                let drag = TreeDrag {
-                    session: 2,
-                    target: Some((0, TreeZone::Into)),
-                };
-                Some(settings_workspaces_scene(
-                    &cfg,
-                    w,
-                    h,
-                    &theme,
-                    true,
-                    Some(drag),
-                ))
-            }
-            SceneKind::SettingsGeneral => Some(settings_general_scene(&cfg, w, h, &theme)),
-            SceneKind::TitleBar(t) => Some(title_bar_scene(&cfg, w, h, &theme, t.right_panel())),
-            SceneKind::Catalogue => None,
-        };
-        let mut measure = |t: &str, s, role, wt, tr| r.measure(t, s, role, wt, tr);
-        let frame = match &vm {
-            Some(vm) => view::build(vm, w, h, &cfg, &mut measure).0,
-            None => view::build_catalogue(w, h, scale, &mut measure),
-        };
-        let rgba = r.render_to_rgba(&frame).map_err(|e| e.to_string())?;
-        let png = icons::encode_png(&rgba, w_px, h_px)?;
-        let path: PathBuf = dir.join(name);
-        std::fs::write(&path, png).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        println!("{}", path.display());
+    for &(name, kind) in SCENES {
+        for (scale, suffix) in SCALES {
+            let height = if kind == SceneKind::Catalogue {
+                CATALOGUE_HEIGHT
+            } else {
+                HEIGHT
+            };
+            let width = match kind {
+                SceneKind::TitleBar(t) => t.width(),
+                _ => WIDTH,
+            };
+            let (w_px, h_px) = ((width * scale) as u32, (height * scale) as u32);
+            let (w, h) = (w_px as f32, h_px as f32);
+            let mut r = OffscreenRenderer::new(w_px, h_px).map_err(|e| match e {
+                RenderError::NoAdapter(m) => format!("no GPU adapter ({m})"),
+                e => e.to_string(),
+            })?;
+            // The cell size comes from the renderer, so the scene is built after it exists.
+            let cfg = ViewConfig {
+                scale,
+                term_font_px: FONT_PX * scale,
+                cell: r.cell_size(FONT_PX * scale),
+                title_bar: match kind {
+                    SceneKind::TitleBar(t) => t.title_bar(),
+                    _ => TitleBarView::NATIVE,
+                },
+                sidebar_compact: matches!(kind, SceneKind::Compact),
+            };
+            let vm = match kind {
+                SceneKind::Grid => Some(grid_scene(&cfg, w, h, &theme)),
+                SceneKind::Compact => {
+                    let mut vm = grid_scene(&cfg, w, h, &theme);
+                    vm.banner = Some("Session lost (WSL stopped or the host restarted)".into());
+                    Some(vm)
+                }
+                SceneKind::FocusPalette => Some(focus_palette_scene(&cfg, w, h, &theme)),
+                SceneKind::Switcher => Some(switcher_scene(&cfg, w, h, &theme, false)),
+                SceneKind::SwitcherError => Some(switcher_scene(&cfg, w, h, &theme, true)),
+                SceneKind::Empty => Some(empty_scene()),
+                SceneKind::Update(which) => Some(update_scene(&cfg, w, h, &theme, which)),
+                SceneKind::SettingsUpdates => Some(settings_updates_scene(&cfg, w, h, &theme)),
+                SceneKind::Ended => Some(ended_scene(&cfg, w, h, &theme)),
+                SceneKind::SettingsDisabled => Some(settings_checking_scene(&cfg, w, h, &theme)),
+                SceneKind::SettingsFocus => Some(settings_focus_scene(&cfg, w, h, &theme)),
+                SceneKind::Workspace => Some(workspace_scene(&cfg, w, h, &theme, false)),
+                SceneKind::WorkspaceError => Some(workspace_scene(&cfg, w, h, &theme, true)),
+                SceneKind::Settings => {
+                    Some(settings_workspaces_scene(&cfg, w, h, &theme, true, None))
+                }
+                SceneKind::SettingsNarrow => {
+                    Some(settings_workspaces_scene(&cfg, w, h, &theme, false, None))
+                }
+                SceneKind::SettingsSelect => Some(settings_select_scene(&cfg, w, h, &theme)),
+                SceneKind::SettingsDrag => {
+                    let drag = TreeDrag {
+                        session: 2,
+                        target: Some((0, TreeZone::Into)),
+                    };
+                    Some(settings_workspaces_scene(
+                        &cfg,
+                        w,
+                        h,
+                        &theme,
+                        true,
+                        Some(drag),
+                    ))
+                }
+                SceneKind::SettingsGeneral => Some(settings_general_scene(&cfg, w, h, &theme)),
+                SceneKind::TitleBar(t) => {
+                    Some(title_bar_scene(&cfg, w, h, &theme, t.right_panel()))
+                }
+                SceneKind::Catalogue => None,
+            };
+            let mut measure = |t: &str, s, role, wt, tr| r.measure(t, s, role, wt, tr);
+            let frame = match &vm {
+                Some(vm) => view::build(vm, w, h, &cfg, &mut measure).0,
+                None => view::build_catalogue(w, h, scale, &mut measure),
+            };
+            let rgba = r.render_to_rgba(&frame).map_err(|e| e.to_string())?;
+            let png = icons::encode_png(&rgba, w_px, h_px)?;
+            let path: PathBuf = dir.join(format!("{name}{suffix}.png"));
+            std::fs::write(&path, png)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            println!("{}", path.display());
+        }
     }
     Ok(())
 }
@@ -802,6 +808,21 @@ fn update_scene(
 
 /// Settings › Updates with a release that keeps the sessions running.
 fn settings_updates_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
+    updates_scene(cfg, width, height, theme, true)
+}
+
+/// Settings › Updates while a check runs: *Check now* is disabled.
+fn settings_checking_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
+    updates_scene(cfg, width, height, theme, false)
+}
+
+fn updates_scene(
+    cfg: &ViewConfig,
+    width: f32,
+    height: f32,
+    theme: &Theme,
+    check_enabled: bool,
+) -> ViewModel {
     let mut update = update_view_of(UpdateScene::Available);
     update.popover = false;
     let mut settings = settings_of(
@@ -823,7 +844,7 @@ fn settings_updates_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &The
     settings.updates = UpdatesView {
         update: update.clone(),
         checked_minutes: Some(3),
-        check_enabled: true,
+        check_enabled,
         focus: Some(UpdatesFocus::UpdateNow),
         error: None,
     };
@@ -1051,6 +1072,47 @@ fn workspace_scene(
         false,
         settings_of(SettingsSection::Workspaces, workspaces),
     )
+}
+
+/// The workspace editor with the caret in the selected session's name, not on a button.
+fn settings_focus_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
+    let mut vm = workspace_scene(cfg, width, height, theme, false);
+    if let Some(e) = vm
+        .settings
+        .as_mut()
+        .and_then(|s| s.workspaces.editor.as_mut())
+    {
+        e.focus = EditorField::SessionName;
+        e.caret = 3;
+    }
+    vm
+}
+
+/// The grid with the focused session finished, as the app shows it: the pane note, and the
+/// status line a key press into it raises.
+fn ended_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
+    let mut vm = grid_scene(cfg, width, height, theme);
+    let exited = SessionState::Exited(Some(1));
+    for (id, state) in [(1, exited), (9, SessionState::Lost)] {
+        let status = state::session_status(state);
+        for s in vm.sessions.iter_mut().filter(|s| s.id == SessionId(id)) {
+            s.dot = Dot::Ended;
+            s.status = status.clone();
+            s.cpu_pct = None;
+            s.cpu_history.clear();
+            s.agent = None;
+        }
+        for p in vm.panes.iter_mut().filter(|p| p.session == SessionId(id)) {
+            p.dot = Dot::Ended;
+            p.status = status.clone();
+            p.agent = None;
+            p.cpu_pct = None;
+            p.grid = None;
+            p.note = state::pane_note(state, true);
+        }
+    }
+    vm.banner = state::ended_note(exited, true);
+    vm
 }
 
 /// The Workspaces section on `echo`: a root session with two children, one of them selected, and
@@ -1404,6 +1466,27 @@ mod tests {
             st.updates.update.state,
             UpdateState::Available { .. }
         ));
+    }
+
+    #[test]
+    fn scene_names_are_unique_bare_base_names() {
+        let mut seen = std::collections::HashSet::new();
+        for (name, _) in SCENES {
+            assert!(seen.insert(*name), "duplicate scene {name}");
+            assert!(!name.ends_with(".png") && !name.contains('@'), "{name}");
+        }
+    }
+
+    #[test]
+    fn ended_scene_finishes_the_focused_session() {
+        let vm = ended_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel());
+        let p = vm.panes.iter().find(|p| p.focused).expect("focused pane");
+        assert!(p.grid.is_none() && p.note.starts_with("Session ended (exit code 1)"));
+        assert!(vm.banner.is_some());
+        assert_eq!(
+            vm.sessions.iter().filter(|s| s.dot == Dot::Ended).count(),
+            2
+        );
     }
 
     #[test]
