@@ -28,6 +28,7 @@ it. Accepted ADRs are not rewritten; a later ADR supersedes them.
 | [0020](0020-integrated-title-bar.md) | Integrated title bar: dark native caption, then tabs in the title bar (amends 0006) | Accepted | UI (after phase 2 of 0019) |
 | [0021](0021-sidebar-command-line.md) | The command line moves into the sidebar; compact sidebar; icon-only presets | Proposed | UI (visual roadmap V4) |
 | [0022](0022-main-stack-follows-the-focused-tree.md) | Main + stack follows the focused session's tree (amends 0013) | Accepted | Session groups (follow-up) |
+| [0023](0023-agent-runs.md) | Agent runs: `run`, `wait`, `screen`, launch templates, run worktrees | Accepted | M5 |
 
 ## Template
 

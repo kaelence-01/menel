@@ -13,4 +13,5 @@ pub mod commands;
 pub mod format;
 mod setup;
 mod update;
+mod wait;
 pub mod workspace;

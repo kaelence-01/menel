@@ -9,6 +9,10 @@ pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 /// Exit code: the host is not running (connect failed).
 pub const EXIT_NO_HOST: i32 = 3;
+/// Exit code: `wait` ran out of `--timeout`.
+pub const EXIT_TIMEOUT: i32 = 4;
+/// Exit code: a session `wait` was watching is unknown, removed or lost.
+pub const EXIT_GONE: i32 = 5;
 
 /// A failure carrying the process exit code it maps to.
 #[derive(Debug, Clone, PartialEq, Eq)]
