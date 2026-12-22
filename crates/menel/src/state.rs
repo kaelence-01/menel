@@ -494,6 +494,10 @@ impl State {
                 self.restart_enabled = features.iter().any(|f| f == FEATURE_RESTART);
             }
             HostMsg::Sessions(list) => {
+                let successors = self
+                    .focused
+                    .map(|f| self.focus_successors(f))
+                    .unwrap_or_default();
                 let mut old = std::mem::take(&mut self.sessions);
                 for info in list {
                     let id = info.id;
@@ -508,6 +512,14 @@ impl State {
                 }
                 self.forgotten.extend(old.keys().map(|id| id.0));
                 self.restore_saved_layouts();
+                if self
+                    .focused
+                    .is_some_and(|f| !self.sessions.contains_key(&f))
+                {
+                    self.focused = successors
+                        .into_iter()
+                        .find(|t| self.sessions.contains_key(t));
+                }
                 self.fix_focus();
                 self.focus_workspace_session(true);
             }
@@ -785,7 +797,23 @@ impl State {
         }
     }
 
+    /// The other sessions of `id`'s project, in the order they should inherit its focus: those
+    /// after it in the sidebar, then those before it, nearest first. Call it before removing `id`.
+    fn focus_successors(&self, id: SessionId) -> Vec<SessionId> {
+        let Some(s) = self.sessions.get(&id) else {
+            return Vec::new();
+        };
+        let mut before = self.project_tabs(s.info.group.as_deref().unwrap_or_default());
+        let Some(at) = before.iter().position(|t| *t == id) else {
+            return Vec::new();
+        };
+        let after = before.split_off(at + 1);
+        before.pop();
+        after.into_iter().chain(before.into_iter().rev()).collect()
+    }
+
     fn remove_session(&mut self, id: SessionId) {
+        let successor = self.focus_successors(id).first().copied();
         if self.sessions.remove(&id).is_none() {
             return;
         }
@@ -813,11 +841,12 @@ impl State {
         self.layouts_changed += 1;
         let prev = self.focused;
         if self.focused == Some(id) {
-            self.focused = self
-                .sessions
-                .range((Bound::Excluded(id), Bound::Unbounded))
-                .next()
-                .map(|(k, _)| *k);
+            self.focused = successor.or_else(|| {
+                self.sessions
+                    .range((Bound::Excluded(id), Bound::Unbounded))
+                    .next()
+                    .map(|(k, _)| *k)
+            });
         }
         self.fix_focus();
         self.place_focus(prev);
@@ -3379,6 +3408,88 @@ mod tests {
         st.apply(HostMsg::SessionRemoved { session: sid(1) });
         assert_eq!(st.focused, None);
         assert!(st.visible().is_empty());
+    }
+
+    fn three_and_two() -> State {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "a1", Some("a")),
+            ginfo(2, "a2", Some("a")),
+            ginfo(3, "a3", Some("a")),
+            ginfo(4, "b1", Some("b")),
+            ginfo(5, "b2", Some("b")),
+        ]));
+        st
+    }
+
+    #[test]
+    fn closing_the_focused_tab_stays_in_its_project() {
+        let mut st = three_and_two();
+        st.focus(sid(2));
+        st.apply(HostMsg::SessionRemoved { session: sid(2) });
+        assert_eq!(st.focused, Some(sid(3)));
+        st.apply(HostMsg::SessionRemoved { session: sid(3) });
+        assert_eq!(st.focused, Some(sid(1)));
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        assert_eq!(st.focused, Some(sid(4)));
+    }
+
+    #[test]
+    fn the_next_tab_follows_the_sidebar_order_not_the_ids() {
+        let mut st = three_and_two();
+        st.focus(sid(3));
+        st.move_tab(sid(3), Some(sid(1)));
+        st.apply(HostMsg::SessionRemoved { session: sid(3) });
+        assert_eq!(st.focused, Some(sid(1)));
+    }
+
+    #[test]
+    fn closing_a_focused_parent_focuses_its_child() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "p", Some("a")),
+            ginfo(2, "other", Some("b")),
+            ginfo(3, "tab", Some("a")),
+            child(4, "sub", "a", 1),
+        ]));
+        st.focus(sid(1));
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        assert_eq!(st.focused, Some(sid(4)));
+    }
+
+    #[test]
+    fn ungrouped_sessions_keep_the_focus_among_themselves() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            info(1, "s1"),
+            ginfo(2, "g", Some("a")),
+            info(3, "s3"),
+            ginfo(4, "g2", Some("a")),
+        ]));
+        st.focus(sid(1));
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        assert_eq!(st.focused, Some(sid(3)));
+    }
+
+    #[test]
+    fn closing_an_unfocused_tab_keeps_the_focus() {
+        let mut st = three_and_two();
+        st.focus(sid(2));
+        st.apply(HostMsg::SessionRemoved { session: sid(3) });
+        st.apply(HostMsg::SessionRemoved { session: sid(4) });
+        assert_eq!(st.focused, Some(sid(2)));
+    }
+
+    #[test]
+    fn a_session_list_without_the_focused_tab_stays_in_its_project() {
+        let mut st = three_and_two();
+        st.focus(sid(2));
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "a1", Some("a")),
+            ginfo(4, "b1", Some("b")),
+            ginfo(5, "b2", Some("b")),
+        ]));
+        assert_eq!(st.focused, Some(sid(1)));
     }
 
     #[test]

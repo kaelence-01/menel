@@ -98,7 +98,9 @@ system's bar. See *The title bar* below ([ADR-0020](../adr/0020-integrated-title
   TITLE; *Sessions* without colour for the ungrouped project) and one **tab** per session of the
   project: status mark, name, `↳` before a sub-agent, STAR text and a CYAN underline when focused,
   SILVER otherwise. A tab that is not in the layout (hidden) is drawn in DIM, and keeps its status
-  shape. The focused tab also shows `×`, which closes it like `Ctrl+Shift+W`. After the session
+  shape. The focused tab also shows `×`, which closes it like `Ctrl+Shift+W`. Closing the focused tab moves the
+  focus to the next tab of the same project in sidebar order, else the previous one; another
+  project takes it only when the closed tab was the last of its own. After the session
   tabs, the **Settings tab** (`⚙ Settings`, when open) is a view tab with no session (see
   [The Settings tab](#the-settings-tab)); a `+` after it opens a new tab in the project. On the
   right, the **preset switcher** (Focus, Main + stack,
