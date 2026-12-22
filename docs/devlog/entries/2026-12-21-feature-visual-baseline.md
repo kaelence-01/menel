@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude:orchestrator,claude-sonnet:T1
 pr: pending
-version: unreleased
+version: v0.5.0
 ---
 
 # Visual baseline: gallery at two scales and before/after compare

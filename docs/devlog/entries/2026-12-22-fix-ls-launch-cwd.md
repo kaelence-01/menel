@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude:orchestrator, claude-sonnet:implementer
 pr: pending
-version: unreleased
+version: v0.5.0
 ---
 
 # `ls` shows the launch folder (R3)
