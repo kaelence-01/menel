@@ -17,7 +17,8 @@ pub use git::{GitBranch, GitError, GitErrorKind, GitInfo, GitWorktree};
 /// (ADR-0012).
 /// Version 4 made decoding tolerant and added `HostMsg::Hello::features` (ADR-0014). Later
 /// additions are gated by a feature instead of a new version: [`FEATURE_GIT`],
-/// [`FEATURE_ADOPT`] (ADR-0016) and [`FEATURE_RESTART`] (ADR-0018).
+/// [`FEATURE_ADOPT`] (ADR-0016), [`FEATURE_RESTART`] (ADR-0018) and [`FEATURE_SCREEN`]
+/// (ADR-0023).
 pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Host feature: it answers the Git requests of ADR-0014 (`GitStatus`, `GitBranches`,
@@ -31,6 +32,12 @@ pub const FEATURE_ADOPT: &str = "adopt";
 /// Host feature: it answers `ClientMsg::Restart` and announces the new session with
 /// `HostMsg::SessionReplaced` (ADR-0018).
 pub const FEATURE_RESTART: &str = "restart";
+
+/// Host feature: it answers `ClientMsg::ScreenText` with `HostMsg::ScreenText` (ADR-0023).
+pub const FEATURE_SCREEN: &str = "screen";
+
+/// Most lines a `ClientMsg::ScreenText` gets back; the host clamps larger requests.
+pub const MAX_SCREEN_LINES: u32 = 2_000;
 
 /// Identifier of a terminal session, unique within a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -423,6 +430,10 @@ pub enum ClientMsg {
     /// the old one; a failed spawn leaves the old one and answers `SpawnFailed`. Feature
     /// [`FEATURE_RESTART`].
     Restart { session: SessionId },
+    /// Ask for a session's screen as plain text. `lines = 0` means the visible screen; `lines =
+    /// N` the last N rows, scrollback included, ending at the bottom row of the screen, at most
+    /// [`MAX_SCREEN_LINES`]. Answered by `HostMsg::ScreenText`. Feature [`FEATURE_SCREEN`].
+    ScreenText { session: SessionId, lines: u32 },
 }
 
 /// Error category in [`HostMsg::Error`].
@@ -560,6 +571,16 @@ pub enum HostMsg {
     /// `new` was started by `Restart` of `old` and takes its place. Sent after
     /// `SessionCreated(new)` and before `SessionRemoved { old }`. Older clients skip it.
     SessionReplaced { old: SessionId, new: SessionId },
+    /// Answer to `ClientMsg::ScreenText`: one string per terminal row (soft wraps not joined),
+    /// no escape codes, trailing spaces trimmed. `seq` is the last output chunk the text
+    /// includes. Feature [`FEATURE_SCREEN`].
+    ScreenText {
+        session: SessionId,
+        seq: u64,
+        cols: u16,
+        rows: u16,
+        lines: Vec<String>,
+    },
 }
 
 /// Shortest time between two [`HostMsg::Bell`] of the same session, in milliseconds.
@@ -1039,6 +1060,30 @@ mod tests {
         assert_eq!(
             bytes[0], 22,
             "SessionReplaced stays appended after SessionUpdated"
+        );
+    }
+
+    #[test]
+    fn screen_messages_round_trip_and_are_appended() {
+        let m = ClientMsg::ScreenText {
+            session: SessionId(7),
+            lines: 40,
+        };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(postcard::from_bytes::<ClientMsg>(&bytes).unwrap(), m);
+        assert_eq!(bytes[0], 19, "ScreenText stays appended after Restart");
+        let m = HostMsg::ScreenText {
+            session: SessionId(7),
+            seq: 3,
+            cols: 80,
+            rows: 24,
+            lines: vec!["$ ls".into(), String::new()],
+        };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+        assert_eq!(
+            bytes[0], 23,
+            "ScreenText stays appended after SessionReplaced"
         );
     }
 }

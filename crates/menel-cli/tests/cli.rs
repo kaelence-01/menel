@@ -369,6 +369,7 @@ fn help_and_version() {
         "spawn",
         "attach",
         "dump",
+        "screen",
         "send",
         "kill",
         "forget",
@@ -458,6 +459,62 @@ fn ls_rows(host: &Host) -> Vec<serde_json::Value> {
         .as_array()
         .unwrap()
         .clone()
+}
+
+/// A row printed by `echo`, possibly after a prompt, as opposed to the echo of the typed command.
+fn is_output(line: &str, text: &str) -> bool {
+    line.ends_with(text) && !line.contains("echo")
+}
+
+#[test]
+fn screen_prints_plain_lines() {
+    let host = Host::start("screen");
+    let id = host.spawn_shell();
+    for i in 0..40 {
+        let o = host.cli(&["send", &id, &format!("echo cli-line-{i}\\r")]);
+        assert_eq!(o.code, 0, "{}", o.err);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let o = host.cli(&["screen", &id]);
+        assert_eq!(o.code, 0, "{}", o.err);
+        if o.text().lines().any(|l| is_output(l, "cli-line-39")) {
+            assert!(!o.text().contains('\x1b'), "{:?}", o.text());
+            break;
+        }
+        assert!(Instant::now() < deadline, "screen was {:?}", o.text());
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let o = host.cli(&["screen", &id, "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v: serde_json::Value = serde_json::from_slice(&o.out).expect("screen --json is JSON");
+    assert_eq!(v["session"].to_string(), id);
+    assert!(v["seq"].as_u64().unwrap() > 0);
+    let lines = v["lines"].as_array().unwrap();
+    assert_eq!(lines.len() as u64, v["rows"].as_u64().unwrap());
+    assert!(
+        lines
+            .iter()
+            .any(|l| is_output(l.as_str().unwrap(), "cli-line-39")),
+        "{v}"
+    );
+
+    let o = host.cli(&["screen", &id, "--lines", "3"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(o.text().lines().count(), 3, "{:?}", o.text());
+    let o = host.cli(&["screen", &id, "--lines", "500"]);
+    assert!(
+        o.text().lines().any(|l| is_output(l, "cli-line-0")),
+        "{:?}",
+        o.text()
+    );
+
+    let o = host.cli(&["screen", "999999"]);
+    assert_eq!(o.code, 1);
+    assert!(o.err.contains("no session 999999"), "{}", o.err);
+    assert_eq!(host.cli(&["screen", &id, "--lines", "x"]).code, 2);
 }
 
 #[test]

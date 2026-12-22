@@ -549,6 +549,8 @@ impl State {
             }
             HostMsg::SessionRemoved { session } => self.remove_session(session),
             HostMsg::SessionReplaced { old, new } => self.replace_session(old, new),
+            // Only `menel-cli screen` asks for it.
+            HostMsg::ScreenText { .. } => {}
             HostMsg::SessionRenamed { session, name } => {
                 if let Some(s) = self.sessions.get_mut(&session) {
                     s.info.name = name;

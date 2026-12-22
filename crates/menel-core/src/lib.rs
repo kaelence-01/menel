@@ -100,6 +100,12 @@ pub trait TerminalEngine {
     /// Visible rows as text, one string per row, trailing spaces trimmed.
     fn snapshot_text(&self) -> Vec<String>;
 
+    /// The last `max` rows of the scrollback and the live screen, oldest first, ending at the
+    /// bottom row of the screen whatever the view's scroll position. One string per row (soft
+    /// wraps are not joined), trailing spaces trimmed, tabs as spaces. Fewer than `max` when
+    /// there are not that many rows. The alternate screen has no scrollback.
+    fn tail_text(&self, max: usize) -> Vec<String>;
+
     /// VT bytes that, fed into a fresh engine of the same size, reproduce the visible screen
     /// (including cell attributes, cursor and alternate-screen state). Scrollback is not included.
     fn snapshot_vt(&self) -> Vec<u8>;

@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use menel_client::{HostLaunch, ensure_host};
 use menel_ipc::SeqTracker;
 use menel_ipc::msg::{
-    AgentId, AgentInfo, AttentionId, AttentionItem, ClientMsg, FEATURE_GIT, HostMsg, Metrics,
-    MetricsScope, SeqCheck, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
-    check_group_name,
+    AgentId, AgentInfo, AttentionId, AttentionItem, ClientMsg, FEATURE_GIT, FEATURE_SCREEN,
+    HostMsg, Metrics, MetricsScope, SeqCheck, SessionId, SessionInfo, SessionKind, SessionSpec,
+    SessionState, Size, check_group_name,
 };
 use menel_ipc::transport::Connection;
 use serde_json::{Value, json};
@@ -41,6 +41,7 @@ Commands:
   attach ID                        interactive attach (detach: Ctrl+] then d)
   dump ID [--seconds S] [--from-seq N]
                                    write a session's output to stdout for S seconds
+  screen ID [--lines N] [--json]   print a session's screen as plain text
   send ID TEXT                     send input; escapes \\r \\n \\t \\\\ \\xHH
   kill ID                          kill a session
   forget ID                        remove a finished session from the host
@@ -90,6 +91,9 @@ fn command_help(cmd: &str) -> Option<&'static str> {
         }
         "dump" => {
             "Usage: menel-cli dump ID [--seconds S] [--from-seq N]\n\nNon-interactive attach for scripts: writes the snapshot (if any) and the output bytes to\nstdout for S seconds (default 2) or until the session exits, then one stats line on stderr:\n  dump session=<id> snapshot=<yes|no> chunks=<n> bytes=<b> first_seq=<n|-> last_seq=<n|-> gaps=<n> exited=<code|no>\nchunks/bytes/first_seq/last_seq count Output chunks only (not the snapshot); gaps counts\ndetected sequence gaps. exited is the exit code, or killed/lost/unknown, or no.\n"
+        }
+        "screen" => {
+            "Usage: menel-cli screen ID [--lines N] [--json]\n\nPrints the screen of session ID as plain text, one line per terminal row, without escape\ncodes. --lines N prints the last N rows instead, scrollback included, up to 2000 (0, the\ndefault, is the visible screen). --json prints {\"session\",\"seq\",\"cols\",\"rows\",\"lines\"}.\n"
         }
         "send" => {
             "Usage: menel-cli send ID TEXT\n\nSends TEXT as input. Escapes: \\r \\n \\t \\\\ \\xHH. No newline is added: send 3 \"y\\r\".\n"
@@ -342,6 +346,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
             crate::attach::attach(&host, session_id(&p.pos[0])?, io.err)
         }
         "dump" => cmd_dump(&host, rest, io),
+        "screen" => cmd_screen(&host, rest, io),
         "send" => cmd_send(&host, rest),
         "kill" => {
             let p = parse(name, rest, &[], &[])?;
@@ -817,6 +822,57 @@ fn cmd_dump(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
         n(last),
     );
     Ok(())
+}
+
+/// How long to wait for the host's `ScreenText` answer.
+const SCREEN_WAIT: Duration = Duration::from_secs(5);
+
+fn cmd_screen(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
+    let p = parse("screen", args, &["json"], &["lines"])?;
+    p.exact("screen", 1)?;
+    let session = session_id(&p.pos[0])?;
+    let lines: u32 = p.num("lines")?.unwrap_or(0);
+    let mut c = Client::connect(host, "menel-cli")?;
+    if !c.features().iter().any(|f| f == FEATURE_SCREEN) {
+        return Err(CliError::error("the host is too old for screen"));
+    }
+    c.send(ClientMsg::ScreenText { session, lines })?;
+    let deadline = Instant::now() + SCREEN_WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match c.recv(left) {
+            Recv::Msg((
+                _,
+                HostMsg::ScreenText {
+                    session: s,
+                    seq,
+                    cols,
+                    rows,
+                    lines,
+                },
+            )) if s == session => {
+                let out = if p.flag("json") {
+                    let v = json!({
+                        "session": s.0,
+                        "seq": seq,
+                        "cols": cols,
+                        "rows": rows,
+                        "lines": lines,
+                    });
+                    format!("{v}\n")
+                } else {
+                    lines.iter().map(|l| format!("{l}\n")).collect()
+                };
+                return put(io.out, &out);
+            }
+            Recv::Msg((_, HostMsg::Error { code, message })) => {
+                return Err(host_error(code, &message));
+            }
+            Recv::Msg(_) => {}
+            Recv::Timeout => return Err(CliError::error("the host did not answer in time")),
+            Recv::Closed => return Err(CliError::error("the host closed the connection")),
+        }
+    }
 }
 
 fn cmd_send(host: &str, args: &[String]) -> Result<(), CliError> {

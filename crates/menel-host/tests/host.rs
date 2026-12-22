@@ -18,8 +18,9 @@ use menel_ipc::SeqTracker;
 use menel_ipc::codec::{read_frame, write_frame};
 use menel_ipc::msg::git::{GitErrorKind, GitInfo};
 use menel_ipc::msg::{
-    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART, HostMsg, PROTOCOL_VERSION,
-    ProjectColor, SeqCheck, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART, FEATURE_SCREEN, HostMsg,
+    PROTOCOL_VERSION, ProjectColor, SeqCheck, SessionId, SessionInfo, SessionKind, SessionSpec,
+    SessionState, Size,
 };
 use menel_ipc::transport::Connection;
 
@@ -305,7 +306,10 @@ fn hello_and_version_mismatch() {
             features,
         } => {
             assert_eq!(version, PROTOCOL_VERSION);
-            assert_eq!(features, [FEATURE_GIT, FEATURE_ADOPT, FEATURE_RESTART]);
+            assert_eq!(
+                features,
+                [FEATURE_GIT, FEATURE_ADOPT, FEATURE_RESTART, FEATURE_SCREEN]
+            );
             assert_eq!(host_pid, std::process::id());
         }
         m => panic!("unexpected {m:?}"),
@@ -771,6 +775,73 @@ fn attach_without_seq_sends_a_snapshot_of_the_screen() {
         screen.contains("menel-host-ok"),
         "snapshot screen was:\n{screen}"
     );
+}
+
+fn screen_text(c: &mut Client, session: SessionId, lines: u32) -> (u64, Vec<String>) {
+    c.send(ClientMsg::ScreenText { session, lines });
+    c.expect(|m| match m {
+        HostMsg::ScreenText {
+            session: s,
+            seq,
+            cols,
+            rows,
+            lines,
+        } if *s == session => {
+            assert_eq!((*cols, *rows), (80, 24));
+            Some((*seq, lines.clone()))
+        }
+        HostMsg::Error { message, .. } => panic!("screen failed: {message}"),
+        _ => None,
+    })
+}
+
+/// A row printed by `echo`, possibly after a prompt, as opposed to the echo of the typed command.
+fn is_output(line: &str, text: &str) -> bool {
+    line.ends_with(text) && !line.contains("echo")
+}
+
+#[test]
+fn screen_text_returns_the_screen_and_the_scrollback() {
+    let host = Host::start("screen");
+    let mut c = host.client("test");
+    let info = c.spawn_shell("screen");
+    c.send(ClientMsg::Attach {
+        session: info.id,
+        from_seq: None,
+    });
+    for i in 0..40 {
+        c.input(info.id, &echo_cmd(&format!("screen-line-{i}")));
+    }
+    c.input(info.id, &echo_cmd("screen-done"));
+
+    let deadline = Instant::now() + WAIT;
+    let (seq, visible) = loop {
+        let (seq, lines) = screen_text(&mut c, info.id, 0);
+        if lines.iter().any(|l| is_output(l, "screen-done")) {
+            break (seq, lines);
+        }
+        assert!(Instant::now() < deadline, "screen was {lines:?}");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(seq > 0);
+    assert_eq!(visible.len(), 24);
+    assert!(
+        visible
+            .iter()
+            .all(|l| !l.contains('\x1b') && !l.ends_with(' ')),
+        "{visible:?}"
+    );
+
+    assert_eq!(screen_text(&mut c, info.id, 5).1.len(), 5);
+    let (_, all) = screen_text(&mut c, info.id, u32::MAX);
+    assert!(all.len() > 40, "{}", all.len());
+    assert!(all.iter().any(|l| is_output(l, "screen-line-0")), "{all:?}");
+
+    c.send(ClientMsg::ScreenText {
+        session: SessionId(999),
+        lines: 0,
+    });
+    assert_eq!(expect_error(&mut c), ErrorCode::UnknownSession);
 }
 
 #[test]
