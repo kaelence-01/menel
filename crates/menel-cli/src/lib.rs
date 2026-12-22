@@ -15,3 +15,4 @@ mod setup;
 mod update;
 mod wait;
 pub mod workspace;
+mod worktree;

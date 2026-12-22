@@ -18,9 +18,9 @@ use menel_ipc::SeqTracker;
 use menel_ipc::codec::{read_frame, write_frame};
 use menel_ipc::msg::git::{GitErrorKind, GitInfo};
 use menel_ipc::msg::{
-    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART, FEATURE_SCREEN, HostMsg,
-    PROTOCOL_VERSION, ProjectColor, SeqCheck, SessionId, SessionInfo, SessionKind, SessionSpec,
-    SessionState, Size,
+    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART, FEATURE_SCREEN,
+    FEATURE_WORKTREE_ADD, HostMsg, PROTOCOL_VERSION, ProjectColor, SeqCheck, SessionId,
+    SessionInfo, SessionKind, SessionSpec, SessionState, Size,
 };
 use menel_ipc::transport::Connection;
 
@@ -308,7 +308,13 @@ fn hello_and_version_mismatch() {
             assert_eq!(version, PROTOCOL_VERSION);
             assert_eq!(
                 features,
-                [FEATURE_GIT, FEATURE_ADOPT, FEATURE_RESTART, FEATURE_SCREEN]
+                [
+                    FEATURE_GIT,
+                    FEATURE_ADOPT,
+                    FEATURE_RESTART,
+                    FEATURE_SCREEN,
+                    FEATURE_WORKTREE_ADD
+                ]
             );
             assert_eq!(host_pid, std::process::id());
         }
@@ -559,6 +565,62 @@ fn git_on_a_native_session_end_to_end() {
         branch: "nope".into(),
     });
     assert_eq!(c.git_done(s).unwrap_err().kind, GitErrorKind::NotFound);
+    kill_and_forget(&mut c, s);
+}
+
+#[test]
+fn git_worktree_add_creates_reuses_and_refuses() {
+    let Some(repo) = Repo::new() else { return };
+    let host = Host::start("git-worktree-add");
+    let mut c = host.client("test");
+    let s = c.spawn_in(SessionKind::Native, Some(repo.path()));
+    let add = |c: &mut Client, branch: &str, base: Option<&str>, reuse: bool| {
+        c.send(ClientMsg::GitWorktreeAdd {
+            session: s,
+            branch: branch.into(),
+            base: base.map(str::to_owned),
+            reuse,
+        });
+        c.git_done(s)
+    };
+    let trees = repo.base.join("repo.worktrees");
+
+    let path = add(&mut c, "feat/new", Some("dev"), false).unwrap();
+    assert!(same_path(&path, &trees.join("feat-new")), "{path}");
+    assert_eq!(
+        repo.git(&["rev-parse", "feat/new"]),
+        repo.git(&["rev-parse", "dev"])
+    );
+    let e = add(&mut c, "feat/new", Some("dev"), false).unwrap_err();
+    assert_eq!(e.kind, GitErrorKind::BranchExists);
+    let again = add(&mut c, "feat/new", None, true).unwrap();
+    assert!(same_path(&again, &trees.join("feat-new")), "{again}");
+
+    let e = add(&mut c, "dev", None, false).unwrap_err();
+    assert_eq!(e.kind, GitErrorKind::BranchExists);
+    let path = add(&mut c, "dev", None, true).unwrap();
+    assert!(same_path(&path, &trees.join("dev")), "{path}");
+
+    let taken = trees.join("taken");
+    std::fs::create_dir_all(&taken).unwrap();
+    std::fs::write(taken.join("keep.txt"), "x").unwrap();
+    match add(&mut c, "taken", Some("main"), false).unwrap_err().kind {
+        GitErrorKind::PathExists { path } => assert!(same_path(&path, &taken), "{path}"),
+        k => panic!("unexpected {k:?}"),
+    }
+    assert!(taken.join("keep.txt").is_file());
+    // git would create the branch before finding the folder taken; the host checks first.
+    assert_eq!(repo.git(&["branch", "--list", "taken"]), "");
+    let empty = trees.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(matches!(
+        add(&mut c, "empty", Some("main"), false).unwrap_err().kind,
+        GitErrorKind::PathExists { .. }
+    ));
+
+    let e = add(&mut c, "other", Some("nope"), false).unwrap_err();
+    assert_eq!(e.kind, GitErrorKind::NotFound);
+    assert_eq!(e.message, "base nope not found");
     kill_and_forget(&mut c, s);
 }
 

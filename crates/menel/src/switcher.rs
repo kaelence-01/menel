@@ -437,6 +437,8 @@ impl Switcher {
             _ if !error.message.trim().is_empty() => error.message.trim().to_owned(),
             GitErrorKind::NotFound => format!("{} was not found.", request.branch()),
             GitErrorKind::Timeout => "Git did not answer in time.".to_owned(),
+            GitErrorKind::BranchExists => format!("{} already exists.", request.branch()),
+            GitErrorKind::PathExists { path } => format!("{} already exists.", shown(path)),
             _ => "Git failed.".to_owned(),
         }
     }

@@ -84,6 +84,28 @@ pub fn worktree_add_argv(path: &str, branch: &str) -> Vec<String> {
     v
 }
 
+/// Creates `branch` at `base`. Neither `branch` nor `base` may start with `-`.
+pub fn worktree_add_new_argv(path: &str, branch: &str, base: &str) -> Vec<String> {
+    let mut v = argv(&["worktree", "add", "-b"]);
+    v.extend([branch, path, base].map(str::to_owned));
+    v
+}
+
+/// Fails with "No such file or directory" when nothing is at `path`; any other answer means
+/// something is there.
+pub fn path_probe_argv(path: &str) -> Vec<String> {
+    let mut v = argv(&["-C"]);
+    v.extend([path, "rev-parse", "--git-dir"].map(str::to_owned));
+    v
+}
+
+/// Fails quietly unless `rev` names a commit. `rev` may not start with `-`.
+pub fn verify_commit_argv(rev: &str) -> Vec<String> {
+    let mut v = argv(&["rev-parse", "--verify", "--quiet"]);
+    v.push(format!("{rev}^{{commit}}"));
+    v
+}
+
 fn argv(args: &[&str]) -> Vec<String> {
     std::iter::once("git")
         .chain(args.iter().copied())
@@ -146,6 +168,9 @@ mod tests {
             check_ref_argv("x"),
             switch_argv("x", None),
             worktree_add_argv("/p", "x"),
+            worktree_add_new_argv("/p", "x", "main"),
+            verify_commit_argv("main"),
+            path_probe_argv("/p"),
         ] {
             assert_eq!(v[0], "git");
         }
@@ -186,6 +211,26 @@ mod tests {
         assert_eq!(
             worktree_add_argv("/r.worktrees/a-b", "a/b"),
             ["git", "worktree", "add", "/r.worktrees/a-b", "a/b"]
+        );
+    }
+
+    #[test]
+    fn worktree_add_new_keeps_every_argument_separate() {
+        assert_eq!(
+            worktree_add_new_argv("/r.worktrees/a-b", "a/b", "origin/main"),
+            [
+                "git",
+                "worktree",
+                "add",
+                "-b",
+                "a/b",
+                "/r.worktrees/a-b",
+                "origin/main"
+            ]
+        );
+        assert_eq!(
+            verify_commit_argv("v1"),
+            ["git", "rev-parse", "--verify", "--quiet", "v1^{commit}"]
         );
     }
 

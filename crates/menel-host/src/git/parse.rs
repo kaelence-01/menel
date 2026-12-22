@@ -187,7 +187,8 @@ impl Block {
 
 /// Maps the stderr of a failed `git switch` or `git worktree add` (English, `LC_ALL=C`) to what
 /// the UI can act on. `Uncommitted` carries `changed: 0`: git does not say how many files, so
-/// the caller fills it from its own status.
+/// the caller fills it from its own status. `BranchExists` and `PathExists` may only be sent in
+/// answer to `GitWorktreeAdd`: other callers must replace them.
 pub fn classify_failure(stderr: &str) -> GitErrorKind {
     for line in stderr.lines() {
         for marker in [
@@ -200,6 +201,19 @@ pub fn classify_failure(stderr: &str) -> GitErrorKind {
                     path: path.to_owned(),
                 };
             }
+        }
+    }
+    for line in stderr.lines() {
+        if line.starts_with("fatal: a branch named '") && line.ends_with("' already exists") {
+            return GitErrorKind::BranchExists;
+        }
+        if let Some(path) = line
+            .strip_prefix("fatal: '")
+            .and_then(|l| l.strip_suffix("' already exists"))
+        {
+            return GitErrorKind::PathExists {
+                path: path.to_owned(),
+            };
         }
     }
     let has = |s: &str| stderr.contains(s);
@@ -510,11 +524,23 @@ mod tests {
     }
 
     #[test]
-    fn failure_other() {
+    fn failure_already_exists() {
         assert_eq!(
-            classify_failure("fatal: '../work.worktrees/det' already exists\n"),
-            GitErrorKind::Failed
+            classify_failure(
+                "Preparing worktree (new branch 'x')\nfatal: '../work.worktrees/det' already exists\n"
+            ),
+            GitErrorKind::PathExists {
+                path: "../work.worktrees/det".into()
+            }
         );
+        assert_eq!(
+            classify_failure("fatal: a branch named 'dev' already exists\n"),
+            GitErrorKind::BranchExists
+        );
+    }
+
+    #[test]
+    fn failure_other() {
         assert_eq!(classify_failure(""), GitErrorKind::Failed);
     }
 }

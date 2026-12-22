@@ -22,6 +22,9 @@ pub const FEATURE_RESTART: &str = "restart";
 /// Host feature: it answers `ClientMsg::ScreenText` with `HostMsg::ScreenText` (ADR-0023).
 pub const FEATURE_SCREEN: &str = "screen";
 
+/// Host feature: it answers `ClientMsg::GitWorktreeAdd` with `HostMsg::GitDone` (ADR-0023).
+pub const FEATURE_WORKTREE_ADD: &str = "worktree-add";
+
 /// Most lines a `ClientMsg::ScreenText` gets back; the host clamps larger requests.
 pub const MAX_SCREEN_LINES: u32 = 2_000;
 
@@ -326,6 +329,14 @@ pub enum ClientMsg {
     ScreenText {
         session: SessionId,
         lines: u32,
+    },
+    /// Adds a worktree for `branch`, creating the branch from `base` when it does not exist.
+    /// `reuse` accepts a branch that already exists, and its worktree if it has one.
+    GitWorktreeAdd {
+        session: SessionId,
+        branch: String,
+        base: Option<String>,
+        reuse: bool,
     },
 }
 
@@ -927,5 +938,34 @@ mod tests {
             bytes[0], 23,
             "ScreenText stays appended after SessionReplaced"
         );
+    }
+
+    #[test]
+    fn worktree_add_is_appended_and_new_error_kinds_go_last() {
+        let m = ClientMsg::GitWorktreeAdd {
+            session: SessionId(7),
+            branch: "feature/x".into(),
+            base: Some("develop".into()),
+            reuse: true,
+        };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(postcard::from_bytes::<ClientMsg>(&bytes).unwrap(), m);
+        assert_eq!(
+            bytes[0], 20,
+            "GitWorktreeAdd stays appended after ScreenText"
+        );
+        for (kind, index) in [
+            (GitErrorKind::Uncommitted { changed: 1 }, 0),
+            (GitErrorKind::CheckedOutElsewhere { path: "/w".into() }, 1),
+            (GitErrorKind::NotFound, 2),
+            (GitErrorKind::Timeout, 3),
+            (GitErrorKind::Failed, 4),
+            (GitErrorKind::BranchExists, 5),
+            (GitErrorKind::PathExists { path: "/w".into() }, 6),
+        ] {
+            let bytes = postcard::to_stdvec(&kind).unwrap();
+            assert_eq!(bytes[0], index, "{kind:?}");
+            assert_eq!(postcard::from_bytes::<GitErrorKind>(&bytes).unwrap(), kind);
+        }
     }
 }

@@ -29,6 +29,12 @@ pub(crate) enum Job {
         client: ClientId,
         branch: String,
     },
+    WorktreeAdd {
+        client: ClientId,
+        branch: String,
+        base: Option<String>,
+        reuse: bool,
+    },
 }
 
 pub(crate) enum Outcome {
@@ -38,7 +44,7 @@ pub(crate) enum Outcome {
         remote: Vec<String>,
         worktrees: Vec<GitWorktree>,
     },
-    /// Result of a switch or a worktree.
+    /// Result of a switch, a worktree or a worktree add.
     Done(Result<String, GitError>),
 }
 
@@ -64,6 +70,12 @@ pub(crate) fn execute(handle: &dyn SessionHandle, cwd: &str, job: &Job) -> Outco
         }
         Job::Switch { branch, .. } => Outcome::Done(run::switch(&exec, branch)),
         Job::Worktree { branch, .. } => Outcome::Done(run::worktree(&exec, branch)),
+        Job::WorktreeAdd {
+            branch,
+            base,
+            reuse,
+            ..
+        } => Outcome::Done(run::worktree_add(&exec, branch, base.as_deref(), *reuse)),
     }
 }
 

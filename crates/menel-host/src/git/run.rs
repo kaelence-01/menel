@@ -12,8 +12,9 @@ use menel_proc::ExecOutput;
 
 use super::{
     branches_argv, check_branch_name, check_ref_argv, classify_failure, git_info, parse_branches,
-    parse_status, parse_toplevel, parse_worktrees, split_remote, status_argv, switch_argv,
-    toplevel_argv, worktree_add_argv, worktree_path, worktrees_argv,
+    parse_status, parse_toplevel, parse_worktrees, path_probe_argv, split_remote, status_argv,
+    switch_argv, toplevel_argv, verify_commit_argv, worktree_add_argv, worktree_add_new_argv,
+    worktree_path, worktrees_argv,
 };
 
 pub type Exec<'a> = &'a dyn Fn(Vec<String>, Duration) -> io::Result<ExecOutput>;
@@ -114,6 +115,8 @@ fn classify(stderr: String, changed: u32) -> GitError {
         GitErrorKind::Uncommitted { .. } => GitErrorKind::Uncommitted {
             changed: changed.max(1),
         },
+        // Clients of `GitSwitch` and `GitWorktree` may predate these kinds and cannot decode them.
+        GitErrorKind::BranchExists | GitErrorKind::PathExists { .. } => GitErrorKind::Failed,
         other => other,
     };
     fail(kind, stderr)
@@ -170,6 +173,15 @@ pub fn switch(exec: Exec, branch: &str) -> Result<String, GitError> {
     }
 }
 
+/// The main worktree's folder, so that a session inside a linked one does not nest a new folder
+/// under that one's name.
+fn main_root<'a>(trees: &'a [GitWorktree], info: &'a GitInfo) -> &'a str {
+    trees
+        .iter()
+        .find(|w| w.main)
+        .map_or(info.root.as_str(), |w| w.path.as_str())
+}
+
 /// Finds or creates the worktree of `branch`; `Ok` is its path. A remote branch gets a local
 /// one of the same name, which git creates and sets to track the remote.
 pub fn worktree(exec: Exec, branch: &str) -> Result<String, GitError> {
@@ -180,18 +192,98 @@ pub fn worktree(exec: Exec, branch: &str) -> Result<String, GitError> {
     if let Some(wt) = trees.iter().find(|w| w.branch.as_deref() == Some(local)) {
         return Ok(wt.path.clone());
     }
-    // From the main worktree, so a session inside a linked one does not nest the new folder
-    // under that one's name.
-    let root = trees
-        .iter()
-        .find(|w| w.main)
-        .map_or(info.root.as_str(), |w| w.path.as_str());
-    let path = worktree_path(root, local);
+    let path = worktree_path(main_root(&trees, &info), local);
     let out = run(exec, worktree_add_argv(&path, local), CHANGE_TIMEOUT)?;
     if succeeded(&out) {
         Ok(path)
     } else {
         Err(classify(stderr_of(&out), 0))
+    }
+}
+
+/// Adds a worktree for `branch`, creating it from `base` if no local or remote branch has that
+/// name (ADR-0023 §4). `Ok` is the worktree's path. An existing branch is only accepted with
+/// `reuse`, and then `base` is ignored. Nothing is forced, reset or deleted.
+pub fn worktree_add(
+    exec: Exec,
+    branch: &str,
+    base: Option<&str>,
+    reuse: bool,
+) -> Result<String, GitError> {
+    check_name(exec, branch)?;
+    let info = status(exec)?.ok_or_else(not_a_repository)?;
+    let (locals, remote, trees) = branches(exec);
+    let local = split_remote(branch, &remote).map_or(branch, |(_, name)| name);
+    let exists = || {
+        fail(
+            GitErrorKind::BranchExists,
+            format!("branch {local} already exists"),
+        )
+    };
+    if let Some(wt) = trees.iter().find(|w| w.branch.as_deref() == Some(local)) {
+        return if reuse {
+            Ok(wt.path.clone())
+        } else {
+            Err(exists())
+        };
+    }
+    let path = worktree_path(main_root(&trees, &info), local);
+    // A remote-only branch counts too: `-b` would start a diverging local one.
+    let known = locals.iter().any(|b| b.name == local)
+        || remote
+            .iter()
+            .any(|r| r.split_once('/').is_some_and(|(_, name)| name == local));
+    let argv = if known {
+        if !reuse {
+            return Err(exists());
+        }
+        worktree_add_argv(&path, local)
+    } else {
+        let Some(base) = base else {
+            return Err(fail(
+                GitErrorKind::NotFound,
+                format!("branch {local} not found"),
+            ));
+        };
+        check_base(exec, base)?;
+        worktree_add_new_argv(&path, local, base)
+    };
+    check_free(exec, &path)?;
+    let out = run(exec, argv, CHANGE_TIMEOUT)?;
+    if succeeded(&out) {
+        return Ok(path);
+    }
+    let stderr = stderr_of(&out);
+    Err(fail(classify_failure(&stderr), stderr))
+}
+
+/// Refuses a `path` that already exists, an empty folder included. `git worktree add -b` creates
+/// the branch before it looks at the folder, so letting git find it taken would leave the new
+/// branch behind (git 2.43). The check runs through git because the folder may be in WSL.
+fn check_free(exec: Exec, path: &str) -> Result<(), GitError> {
+    let out = run(exec, path_probe_argv(path), STATUS_TIMEOUT)?;
+    if !succeeded(&out) && stderr_of(&out).contains("No such file or directory") {
+        return Ok(());
+    }
+    Err(fail(
+        GitErrorKind::PathExists {
+            path: path.to_owned(),
+        },
+        format!("folder {path} already exists"),
+    ))
+}
+
+fn check_base(exec: Exec, base: &str) -> Result<(), GitError> {
+    if base.starts_with('-') {
+        return Err(fail(GitErrorKind::Failed, "a base cannot start with `-`"));
+    }
+    if succeeded(&run(exec, verify_commit_argv(base), STATUS_TIMEOUT)?) {
+        Ok(())
+    } else {
+        Err(fail(
+            GitErrorKind::NotFound,
+            format!("base {base} not found"),
+        ))
     }
 }
 
@@ -237,6 +329,8 @@ mod tests {
         switch: Option<ExecOutput>,
         add: Option<ExecOutput>,
         ref_ok: bool,
+        base_ok: bool,
+        path_free: bool,
         toplevel_ok: bool,
         ran: RefCell<Vec<Vec<String>>>,
     }
@@ -257,6 +351,8 @@ mod tests {
                 switch: None,
                 add: None,
                 ref_ok: true,
+                base_ok: true,
+                path_free: true,
                 toplevel_ok: true,
                 ran: RefCell::new(Vec::new()),
             }
@@ -272,6 +368,14 @@ mod tests {
         fn call(&self, argv: Vec<String>, _t: Duration) -> io::Result<ExecOutput> {
             self.ran.borrow_mut().push(argv.clone());
             Ok(match argv[1].as_str() {
+                "-C" if self.path_free => {
+                    failed("fatal: cannot change to 'x': No such file or directory")
+                }
+                "-C" => {
+                    failed("fatal: not a git repository (or any of the parent directories): .git")
+                }
+                "rev-parse" if argv[2] == "--verify" && self.base_ok => ok(""),
+                "rev-parse" if argv[2] == "--verify" => failed(""),
                 "rev-parse" if self.toplevel_ok => {
                     ok(&format!("{ROOT}\n{ROOT}/.git\n{ROOT}/.git\n"))
                 }
@@ -494,5 +598,102 @@ mod tests {
             }
         };
         assert_eq!(worktree(&exec, "dev").unwrap(), "/w/repo.worktrees/dev");
+    }
+
+    #[test]
+    fn worktree_add_creates_a_new_branch_from_its_base() {
+        let f = Fake::clean();
+        assert_eq!(
+            with(&f, |x| worktree_add(x, "feat/new", Some("dev"), false)).unwrap(),
+            "/w/repo.worktrees/feat-new"
+        );
+        assert_eq!(
+            f.ran.borrow().last().unwrap(),
+            &[
+                "git",
+                "worktree",
+                "add",
+                "-b",
+                "feat/new",
+                "/w/repo.worktrees/feat-new",
+                "dev"
+            ]
+        );
+    }
+
+    #[test]
+    fn worktree_add_takes_an_existing_branch_only_with_reuse() {
+        for branch in ["busy", "dev", "feat/x", "origin/feat/x"] {
+            let f = Fake::clean();
+            let e = with(&f, |x| worktree_add(x, branch, Some("main"), false)).unwrap_err();
+            assert_eq!(e.kind, GitErrorKind::BranchExists, "{branch}");
+            assert!(
+                !f.ran
+                    .borrow()
+                    .iter()
+                    .any(|a| a[1] == "worktree" && a[2] == "add")
+            );
+        }
+        let f = Fake::clean();
+        assert_eq!(
+            with(&f, |x| worktree_add(x, "busy", None, true)).unwrap(),
+            "/w/repo.worktrees/busy"
+        );
+        assert_eq!(
+            with(&f, |x| worktree_add(x, "origin/feat/x", Some("nope"), true)).unwrap(),
+            "/w/repo.worktrees/feat-x"
+        );
+        assert_eq!(
+            f.ran.borrow().last().unwrap(),
+            &[
+                "git",
+                "worktree",
+                "add",
+                "/w/repo.worktrees/feat-x",
+                "feat/x"
+            ]
+        );
+    }
+
+    #[test]
+    fn worktree_add_refuses_a_missing_or_option_like_base() {
+        let mut f = Fake::clean();
+        f.base_ok = false;
+        let e = with(&f, |x| worktree_add(x, "new", Some("nope"), false)).unwrap_err();
+        assert_eq!(e.kind, GitErrorKind::NotFound);
+        assert_eq!(e.message, "base nope not found");
+        let e = with(&f, |x| worktree_add(x, "new", None, true)).unwrap_err();
+        assert_eq!(e.kind, GitErrorKind::NotFound);
+        let e = with(&f, |x| worktree_add(x, "new", Some("--force"), false)).unwrap_err();
+        assert_eq!(e.kind, GitErrorKind::Failed);
+        assert!(
+            !f.ran
+                .borrow()
+                .iter()
+                .any(|a| a[1] == "worktree" && a[2] == "add")
+        );
+    }
+
+    #[test]
+    fn worktree_add_reports_a_taken_folder() {
+        let taken = GitErrorKind::PathExists {
+            path: "/w/repo.worktrees/new".into(),
+        };
+        // Found before git creates the branch.
+        let mut f = Fake::clean();
+        f.path_free = false;
+        let e = with(&f, |x| worktree_add(x, "new", Some("main"), false)).unwrap_err();
+        assert_eq!(e.kind, taken);
+        assert!(
+            !f.ran
+                .borrow()
+                .iter()
+                .any(|a| a[1] == "worktree" && a[2] == "add")
+        );
+        // Taken between the check and `worktree add`.
+        let mut f = Fake::clean();
+        f.add = Some(failed("fatal: '/w/repo.worktrees/new' already exists"));
+        let e = with(&f, |x| worktree_add(x, "new", Some("main"), false)).unwrap_err();
+        assert_eq!(e.kind, taken);
     }
 }
