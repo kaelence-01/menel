@@ -1291,7 +1291,7 @@ impl App {
             .map_or(default, |h| h.shell)
     }
 
-    /// The root folder of a new home workspace: the focused tab's folder, when it has reported one.
+    /// The root folder of a new home workspace: the focused tab's folder, reported or launched in.
     fn new_workspace_root(&self) -> Option<String> {
         let env_shell = std::env::var("SHELL").ok();
         self.state

@@ -424,6 +424,26 @@ impl TerminalEngine for AlacrittyEngine {
             .collect()
     }
 
+    fn tail_text(&self, max: usize) -> Vec<String> {
+        let grid = self.term.grid();
+        let rows = usize::from(self.rows);
+        let total = grid.history_size() + rows;
+        let first = rows as i64 - max.min(total) as i64;
+        (first..rows as i64)
+            .map(|line| {
+                let row = &grid[Line(line as i32)];
+                let mut text = String::new();
+                for col in 0..usize::from(self.cols) {
+                    push_cell_text(&mut text, &row[Column(col)]);
+                }
+                // A tab is kept in its first cell; the cells it jumped over are already blank.
+                let mut text = text.replace('\t', " ");
+                text.truncate(text.trim_end_matches(' ').len());
+                text
+            })
+            .collect()
+    }
+
     fn snapshot_vt(&self) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
         let alt = self.alt_screen();

@@ -18,8 +18,9 @@ use menel_ipc::SeqTracker;
 use menel_ipc::codec::{read_frame, write_frame};
 use menel_ipc::msg::git::{GitErrorKind, GitInfo};
 use menel_ipc::msg::{
-    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART, HostMsg, PROTOCOL_VERSION,
-    ProjectColor, SeqCheck, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size,
+    ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART, FEATURE_SCREEN,
+    FEATURE_WORKTREE_ADD, HostMsg, PROTOCOL_VERSION, ProjectColor, SeqCheck, SessionId,
+    SessionInfo, SessionKind, SessionSpec, SessionState, Size,
 };
 use menel_ipc::transport::Connection;
 
@@ -305,7 +306,16 @@ fn hello_and_version_mismatch() {
             features,
         } => {
             assert_eq!(version, PROTOCOL_VERSION);
-            assert_eq!(features, [FEATURE_GIT, FEATURE_ADOPT, FEATURE_RESTART]);
+            assert_eq!(
+                features,
+                [
+                    FEATURE_GIT,
+                    FEATURE_ADOPT,
+                    FEATURE_RESTART,
+                    FEATURE_SCREEN,
+                    FEATURE_WORKTREE_ADD
+                ]
+            );
             assert_eq!(host_pid, std::process::id());
         }
         m => panic!("unexpected {m:?}"),
@@ -559,6 +569,62 @@ fn git_on_a_native_session_end_to_end() {
 }
 
 #[test]
+fn git_worktree_add_creates_reuses_and_refuses() {
+    let Some(repo) = Repo::new() else { return };
+    let host = Host::start("git-worktree-add");
+    let mut c = host.client("test");
+    let s = c.spawn_in(SessionKind::Native, Some(repo.path()));
+    let add = |c: &mut Client, branch: &str, base: Option<&str>, reuse: bool| {
+        c.send(ClientMsg::GitWorktreeAdd {
+            session: s,
+            branch: branch.into(),
+            base: base.map(str::to_owned),
+            reuse,
+        });
+        c.git_done(s)
+    };
+    let trees = repo.base.join("repo.worktrees");
+
+    let path = add(&mut c, "feat/new", Some("dev"), false).unwrap();
+    assert!(same_path(&path, &trees.join("feat-new")), "{path}");
+    assert_eq!(
+        repo.git(&["rev-parse", "feat/new"]),
+        repo.git(&["rev-parse", "dev"])
+    );
+    let e = add(&mut c, "feat/new", Some("dev"), false).unwrap_err();
+    assert_eq!(e.kind, GitErrorKind::BranchExists);
+    let again = add(&mut c, "feat/new", None, true).unwrap();
+    assert!(same_path(&again, &trees.join("feat-new")), "{again}");
+
+    let e = add(&mut c, "dev", None, false).unwrap_err();
+    assert_eq!(e.kind, GitErrorKind::BranchExists);
+    let path = add(&mut c, "dev", None, true).unwrap();
+    assert!(same_path(&path, &trees.join("dev")), "{path}");
+
+    let taken = trees.join("taken");
+    std::fs::create_dir_all(&taken).unwrap();
+    std::fs::write(taken.join("keep.txt"), "x").unwrap();
+    match add(&mut c, "taken", Some("main"), false).unwrap_err().kind {
+        GitErrorKind::PathExists { path } => assert!(same_path(&path, &taken), "{path}"),
+        k => panic!("unexpected {k:?}"),
+    }
+    assert!(taken.join("keep.txt").is_file());
+    // git would create the branch before finding the folder taken; the host checks first.
+    assert_eq!(repo.git(&["branch", "--list", "taken"]), "");
+    let empty = trees.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(matches!(
+        add(&mut c, "empty", Some("main"), false).unwrap_err().kind,
+        GitErrorKind::PathExists { .. }
+    ));
+
+    let e = add(&mut c, "other", Some("nope"), false).unwrap_err();
+    assert_eq!(e.kind, GitErrorKind::NotFound);
+    assert_eq!(e.message, "base nope not found");
+    kill_and_forget(&mut c, s);
+}
+
+#[test]
 fn git_outside_a_repository_and_without_a_folder() {
     let plain = std::env::temp_dir().join(unique("plain"));
     std::fs::create_dir_all(&plain).unwrap();
@@ -771,6 +837,82 @@ fn attach_without_seq_sends_a_snapshot_of_the_screen() {
         screen.contains("menel-host-ok"),
         "snapshot screen was:\n{screen}"
     );
+}
+
+fn screen_text(c: &mut Client, session: SessionId, lines: u32) -> (u64, Vec<String>) {
+    c.send(ClientMsg::ScreenText { session, lines });
+    c.expect(|m| match m {
+        HostMsg::ScreenText {
+            session: s,
+            seq,
+            cols,
+            rows,
+            lines,
+        } if *s == session => {
+            assert_eq!((*cols, *rows), (80, 24));
+            Some((*seq, lines.clone()))
+        }
+        HostMsg::Error { message, .. } => panic!("screen failed: {message}"),
+        _ => None,
+    })
+}
+
+/// A row printed by `echo`, possibly after a prompt, as opposed to the echo of the typed command.
+fn is_output(line: &str, text: &str) -> bool {
+    line.ends_with(text) && !line.contains("echo")
+}
+
+/// Polls the visible screen until a line holds `text` as output; returns that screen.
+fn wait_screen(c: &mut Client, session: SessionId, text: &str) -> (u64, Vec<String>) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (seq, lines) = screen_text(c, session, 0);
+        if lines.iter().any(|l| is_output(l, text)) {
+            return (seq, lines);
+        }
+        assert!(Instant::now() < deadline, "screen was {lines:?}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn screen_text_returns_the_screen_and_the_scrollback() {
+    let host = Host::start("screen");
+    let mut c = host.client("test");
+    let info = c.spawn_shell("screen");
+    c.send(ClientMsg::Attach {
+        session: info.id,
+        from_seq: None,
+    });
+    // The first output must not race the tty echo of the commands typed after it, or it shares
+    // a line with them; so the rest is typed once it is on screen.
+    c.input(info.id, &echo_cmd("screen-line-0"));
+    wait_screen(&mut c, info.id, "screen-line-0");
+    for i in 1..40 {
+        c.input(info.id, &echo_cmd(&format!("screen-line-{i}")));
+    }
+    c.input(info.id, &echo_cmd("screen-done"));
+
+    let (seq, visible) = wait_screen(&mut c, info.id, "screen-done");
+    assert!(seq > 0);
+    assert_eq!(visible.len(), 24);
+    assert!(
+        visible
+            .iter()
+            .all(|l| !l.contains('\x1b') && !l.ends_with(' ')),
+        "{visible:?}"
+    );
+
+    assert_eq!(screen_text(&mut c, info.id, 5).1.len(), 5);
+    let (_, all) = screen_text(&mut c, info.id, u32::MAX);
+    assert!(all.len() > 40, "{}", all.len());
+    assert!(all.iter().any(|l| is_output(l, "screen-line-0")), "{all:?}");
+
+    c.send(ClientMsg::ScreenText {
+        session: SessionId(999),
+        lines: 0,
+    });
+    assert_eq!(expect_error(&mut c), ErrorCode::UnknownSession);
 }
 
 #[test]
@@ -1249,7 +1391,7 @@ fn working_dir_reports_broadcast_only_on_change() {
     let host = Host::start("cwd");
     let mut a = host.client("a");
     // The pause lets `SessionCreated` go out before the first report: under load the host could
-    // otherwise read the OSC 7 first and create the session with a cwd already set.
+    // otherwise read the OSC 7 first and create the session with the reported cwd.
     let script = concat!(
         "sleep 1; ",
         r"printf '\033]7;file://h/tmp/a%%20b\007'; ",
@@ -1266,7 +1408,7 @@ fn working_dir_reports_broadcast_only_on_change() {
         HostMsg::Error { message, .. } => panic!("spawn failed: {message}"),
         _ => None,
     });
-    assert_eq!(info.cwd, None);
+    assert_eq!(info.cwd.as_deref(), Some("/"));
     let next_cwd = |a: &Client| {
         a.expect(|m| match m {
             HostMsg::SessionCwd { session, cwd } if *session == info.id => Some(cwd.clone()),
@@ -1278,6 +1420,22 @@ fn working_dir_reports_broadcast_only_on_change() {
     let listed = a.list();
     let s = listed.iter().find(|s| s.id == info.id).unwrap();
     assert_eq!(s.cwd.as_deref(), Some("/tmp/c"));
+}
+
+#[test]
+fn session_cwd_is_the_absolute_launch_folder_until_reported() {
+    let host = Host::start("launch-cwd");
+    let mut a = host.client("a");
+    let absolute = std::env::temp_dir().to_string_lossy().into_owned();
+    for (cwd, shown) in [(absolute.as_str(), Some(absolute.as_str())), (".", None)] {
+        let mut spec = shell_spec("launch-cwd");
+        spec.cwd = Some(cwd.into());
+        let info = a.try_spawn(spec).expect("spawn");
+        assert_eq!(info.cwd.as_deref(), shown);
+        let listed = a.list();
+        let s = listed.iter().find(|s| s.id == info.id).unwrap();
+        assert_eq!(s.cwd.as_deref(), shown);
+    }
 }
 
 #[test]

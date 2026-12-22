@@ -108,3 +108,13 @@ Agents still run in it as ordinary programs, and the calibration tooling stays i
 ## M5 checklist
 
 - [ ] Calibrate detection with the owner's traces (templates, prompt hints, windows, CPU as activity) and keep them as regression fixtures ([calibration guide](guide/calibration.md))
+- [ ] Agent runs ([ADR-0023](adr/0023-agent-runs.md)):
+  - [x] R1 `menel-cli wait`, `spawn --json --env`, the matched `SessionCreated`
+  - [x] R2 `menel-cli screen` (`FEATURE_SCREEN`)
+  - [x] R3 `ls` CWD falls back to the launch folder
+  - [x] R4 `worktree add` from a new branch (`FEATURE_WORKTREE_ADD`)
+  - [ ] R5 launch templates (`[agent_template.<name>]`)
+  - [ ] R6 `menel-cli run`, the task file and `RunInfo` (`FEATURE_RUNS`), `wait --file`
+  - [ ] R7 `worktree remove` with its checks
+  - [ ] R8 UI: run branch on rows, run attention
+  - [ ] R9 UI: **Launch agent…** and **Remove worktree…**

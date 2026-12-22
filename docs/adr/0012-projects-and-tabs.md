@@ -1,6 +1,6 @@
 # ADR-0012 — Projects and tabs: `group` and `parent` in the protocol (v3)
 
-- **Status:** Proposed
+- **Status:** Accepted (built in v0.2.0)
 - **Date:** 2026-12-10
 
 ## Context

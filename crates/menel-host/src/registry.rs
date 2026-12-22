@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{
@@ -28,8 +28,9 @@ use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
 use menel_ipc::msg::git::{GitError, GitErrorKind};
 use menel_ipc::msg::{
     BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART,
-    HostMsg, MetricsScope, PROTOCOL_VERSION, ProjectColor, SessionId, SessionInfo, SessionKind,
-    SessionSpec, SessionState, Size, WSL_LOGIN_SHELL, check_group_name, check_session_name,
+    FEATURE_SCREEN, FEATURE_WORKTREE_ADD, HostMsg, MAX_SCREEN_LINES, MetricsScope,
+    PROTOCOL_VERSION, ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState,
+    Size, WSL_LOGIN_SHELL, check_group_name, check_session_name,
 };
 use menel_ipc::transport::Connection;
 
@@ -289,6 +290,27 @@ struct Client {
     tty: bool,
     /// `Hello.client`, for log lines about requests that end sessions.
     name: String,
+}
+
+/// The folder to show before the shell reports one: the spawn's `cwd` if it is absolute. A
+/// relative or `~` path is left out, since only the session's side knows what it resolves to.
+fn launch_cwd(kind: &SessionKind, cwd: Option<&str>) -> Option<String> {
+    let cwd = cwd?;
+    let absolute = match kind {
+        SessionKind::Wsl { .. } => cwd.starts_with('/'),
+        // Drive and UNC forms are accepted on any host: `Path` only knows them on Windows.
+        SessionKind::Native => Path::new(cwd).is_absolute() || is_windows_absolute(cwd),
+    };
+    absolute.then(|| cwd.to_owned())
+}
+
+fn is_windows_absolute(path: &str) -> bool {
+    let drive = matches!(path.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic());
+    let unc = path
+        .strip_prefix(r"\\")
+        .and_then(|rest| rest.split_once('\\'))
+        .is_some_and(|(server, _)| !server.is_empty());
+    drive || unc
 }
 
 /// `session 12 "api"`, for log lines.
@@ -577,6 +599,8 @@ impl Core {
                             FEATURE_GIT.into(),
                             FEATURE_ADOPT.into(),
                             FEATURE_RESTART.into(),
+                            FEATURE_SCREEN.into(),
+                            FEATURE_WORKTREE_ADD.into(),
                         ],
                     },
                 );
@@ -654,6 +678,18 @@ impl Core {
                 self.git_change(id, session, |client| Job::Worktree { client, branch })
             }
             ClientMsg::Restart { session } => self.restart(id, session),
+            ClientMsg::ScreenText { session, lines } => self.screen_text(id, session, lines),
+            ClientMsg::GitWorktreeAdd {
+                session,
+                branch,
+                base,
+                reuse,
+            } => self.git_change(id, session, |client| Job::WorktreeAdd {
+                client,
+                branch,
+                base,
+                reuse,
+            }),
         }
     }
 
@@ -1018,7 +1054,7 @@ impl Core {
             created_ms: now_ms(),
             pid: None,
             last_seq: 0,
-            cwd: None,
+            cwd: launch_cwd(&spec.kind, spec.cwd.as_deref()),
             group: spec.group.clone(),
             parent: spec.parent,
             declared: spec.declared,
@@ -1189,6 +1225,37 @@ impl Core {
             "{label}: kill requested by client {client} ({})",
             self.client_name(client)
         );
+    }
+
+    fn screen_text(&mut self, client: ClientId, id: SessionId, lines: u32) {
+        let Some(s) = self.sessions.get(&id) else {
+            return self.deliver(
+                client,
+                err(ErrorCode::UnknownSession, format!("no session {}", id.0)),
+            );
+        };
+        let Some(engine) = &s.engine else {
+            return self.deliver(
+                client,
+                err(
+                    ErrorCode::BadRequest,
+                    "the session's screen is no longer retained (lost, or finished long ago)",
+                ),
+            );
+        };
+        let (cols, rows) = engine.size();
+        let max = match lines {
+            0 => usize::from(rows),
+            n => n.min(MAX_SCREEN_LINES) as usize,
+        };
+        let msg = HostMsg::ScreenText {
+            session: id,
+            seq: s.info.last_seq,
+            cols,
+            rows,
+            lines: engine.tail_text(max),
+        };
+        self.deliver(client, msg);
     }
 
     fn attach(&mut self, client: ClientId, id: SessionId, from_seq: Option<u64>) {
@@ -1546,7 +1613,9 @@ impl Core {
                     self.deliver(c, no_branches(id));
                 }
             }
-            Job::Switch { client, .. } | Job::Worktree { client, .. } => self.deliver(
+            Job::Switch { client, .. }
+            | Job::Worktree { client, .. }
+            | Job::WorktreeAdd { client, .. } => self.deliver(
                 client,
                 HostMsg::GitDone {
                     session: id,
@@ -1595,7 +1664,12 @@ impl Core {
                     );
                 }
             }
-            (Job::Switch { client, .. } | Job::Worktree { client, .. }, Outcome::Done(result)) => {
+            (
+                Job::Switch { client, .. }
+                | Job::Worktree { client, .. }
+                | Job::WorktreeAdd { client, .. },
+                Outcome::Done(result),
+            ) => {
                 s.git.invalidate();
                 s.git.push_status_first();
                 self.deliver(
@@ -1646,6 +1720,49 @@ fn kill_in_background(handle: Arc<dyn SessionHandle>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_cwd_keeps_only_absolute_folders() {
+        let wsl = SessionKind::Wsl {
+            distro: "Debian".into(),
+        };
+        let native = SessionKind::Native;
+        let cases = [
+            (&wsl, "/", true),
+            (&wsl, "/home/u/a b", true),
+            (&wsl, "~", false),
+            (&wsl, "~/x", false),
+            (&wsl, "web", false),
+            (&wsl, r"C:\proj", false),
+            (&wsl, "", false),
+            (&native, r"C:\", true),
+            (&native, "C:/src", true),
+            (&native, r"d:\a b", true),
+            (&native, r"\\server\share", true),
+            (&native, r"\\server\", true),
+            (&native, r"\\", false),
+            (&native, "C:", false),
+            (&native, "C:src", false),
+            (&native, "1:/x", false),
+            (&native, "~/x", false),
+            (&native, "./x", false),
+            (&native, "web", false),
+            (&native, "", false),
+        ];
+        for (kind, cwd, kept) in cases {
+            assert_eq!(
+                launch_cwd(kind, Some(cwd)),
+                kept.then(|| cwd.to_owned()),
+                "{kind:?} {cwd:?}"
+            );
+        }
+        // `/x` is absolute for a Unix host only.
+        assert_eq!(
+            launch_cwd(&native, Some("/x")).is_some(),
+            Path::new("/x").is_absolute()
+        );
+        assert_eq!(launch_cwd(&native, None), None);
+    }
 
     #[test]
     fn bell_due_follows_the_interval() {

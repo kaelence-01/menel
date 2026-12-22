@@ -45,7 +45,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install MinGW and NSIS
-        run: sudo apt-get update && sudo apt-get install -y mingw-w64 nsis zip
+        timeout-minutes: 15
+        # Only the x86_64 toolchain (the `mingw-w64` metapackage also pulls the i686 one, about
+        # half of 280 MB). A stalled mirror connection times out after 30 s and is retried,
+        # instead of hanging the step.
+        run: |
+          set -e
+          opts="-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+          sudo apt-get $opts update
+          sudo apt-get $opts install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 nsis zip
 
       - name: Check the tag against the crate version
         run: |

@@ -98,7 +98,9 @@ system's bar. See *The title bar* below ([ADR-0020](../adr/0020-integrated-title
   TITLE; *Sessions* without colour for the ungrouped project) and one **tab** per session of the
   project: status mark, name, `↳` before a sub-agent, STAR text and a CYAN underline when focused,
   SILVER otherwise. A tab that is not in the layout (hidden) is drawn in DIM, and keeps its status
-  shape. The focused tab also shows `×`, which closes it like `Ctrl+Shift+W`. After the session
+  shape. The focused tab also shows `×`, which closes it like `Ctrl+Shift+W`. Closing the focused tab moves the
+  focus to the next tab of the same project in sidebar order, else the previous one; another
+  project takes it only when the closed tab was the last of its own. After the session
   tabs, the **Settings tab** (`⚙ Settings`, when open) is a view tab with no session (see
   [The Settings tab](#the-settings-tab)); a `+` after it opens a new tab in the project. On the
   right, the **preset switcher** (Focus, Main + stack,
@@ -106,7 +108,10 @@ system's bar. See *The title bar* below ([ADR-0020](../adr/0020-integrated-title
   NEBULA_2 in STAR; a layout the user shaped by hand shows
   a *Custom* mark before it and no preset selected. When the tabs do not fit, `+N` stands for
   those left out, earlier tabs first; the focused tab, the pill and the switcher always stay.
-  `Ctrl+Shift+G` cycles the presets. Dragging a tab **along the bar** reorders the project's
+  `Ctrl+Shift+G` cycles the presets. Focus, Columns and Grid use every tab of the project; **Main +
+  stack** uses only the focused session's tree: its root on the left, its sub-agents stacked on
+  the right, the other trees hidden, and a root without sub-agents alone
+  ([ADR-0022](../adr/0022-main-stack-follows-the-focused-tree.md)). Dragging a tab **along the bar** reorders the project's
   top-level tabs: a CYAN vertical mark shows where it will land, and no drop preview is shown
   over the panes meanwhile. Sub-agents move with their parent. The sidebar, the tab bar and the
   presets use the same order, and it is saved with the layouts.
@@ -431,7 +436,10 @@ the update when the window closes. The old modal update dialog is gone.
 4. If you need something twice and no component covers it, add a component to `view/ui/` with a
    test and an entry in the catalogue (`ui::catalogue`).
 5. Check the result in the gallery: `menel --gallery <dir>` writes PNGs of the window and the
-   catalogue. Compare them before and after the change.
+   catalogue at 1× and 1.5×. `make gallery` writes them to `target/gallery/`; `make gallery-diff`
+   renders `develop` (or `base=<ref>`) too and writes `target/gallery-diff/index.html` with the
+   scenes that changed side by side. The gallery is deterministic, so an unchanged scene is
+   byte-identical.
 6. `make ci`. The test `view::lint::view_code_uses_tokens` fails on a colour literal or a raw
    pixel size in view code outside `theme.rs`. Its legacy allowlist is empty and stays empty.
 

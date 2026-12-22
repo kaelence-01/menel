@@ -328,12 +328,24 @@ fn usage_errors_exit_2() {
         vec!["spawn"],
         vec!["spawn", "--cols", "abc", "--", "sh"],
         vec!["dump", "1", "--seconds", "-1"],
+        vec!["spawn", "--env", "NOEQUALS", "--", "sh"],
+        vec!["spawn", "--env", "=v", "--", "sh"],
+        vec!["wait"],
+        vec!["wait", "x"],
+        vec!["wait", "1", "--until", "running"],
+        vec!["wait", "1", "--timeout", "-1"],
+        vec!["wait", "1", "--file", "f"],
         vec!["kill"],
         vec!["rename", "1"],
         vec!["rename", "x", "y"],
         vec!["git"],
         vec!["git", "x"],
         vec!["git", "1", "--nope"],
+        vec!["worktree"],
+        vec!["worktree", "frob"],
+        vec!["worktree", "add", "1"],
+        vec!["worktree", "add", "x", "--branch", "b"],
+        vec!["worktree", "add", "--branch", "b"],
         vec!["ack", "zz"],
         vec!["setup"],
         vec!["setup", "path"],
@@ -362,17 +374,20 @@ fn help_and_version() {
         "spawn",
         "attach",
         "dump",
+        "screen",
         "send",
         "kill",
         "forget",
         "rename",
         "git",
+        "worktree",
         "shutdown",
         "agents",
         "attention",
         "ack",
         "notify",
         "watch",
+        "wait",
     ] {
         let o = run_args(&[cmd.into(), "--help".into()]);
         assert_eq!(o.code, 0, "{cmd}");
@@ -450,6 +465,62 @@ fn ls_rows(host: &Host) -> Vec<serde_json::Value> {
         .as_array()
         .unwrap()
         .clone()
+}
+
+/// A row printed by `echo`, possibly after a prompt, as opposed to the echo of the typed command.
+fn is_output(line: &str, text: &str) -> bool {
+    line.ends_with(text) && !line.contains("echo")
+}
+
+#[test]
+fn screen_prints_plain_lines() {
+    let host = Host::start("screen");
+    let id = host.spawn_shell();
+    for i in 0..40 {
+        let o = host.cli(&["send", &id, &format!("echo cli-line-{i}\\r")]);
+        assert_eq!(o.code, 0, "{}", o.err);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let o = host.cli(&["screen", &id]);
+        assert_eq!(o.code, 0, "{}", o.err);
+        if o.text().lines().any(|l| is_output(l, "cli-line-39")) {
+            assert!(!o.text().contains('\x1b'), "{:?}", o.text());
+            break;
+        }
+        assert!(Instant::now() < deadline, "screen was {:?}", o.text());
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let o = host.cli(&["screen", &id, "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v: serde_json::Value = serde_json::from_slice(&o.out).expect("screen --json is JSON");
+    assert_eq!(v["session"].to_string(), id);
+    assert!(v["seq"].as_u64().unwrap() > 0);
+    let lines = v["lines"].as_array().unwrap();
+    assert_eq!(lines.len() as u64, v["rows"].as_u64().unwrap());
+    assert!(
+        lines
+            .iter()
+            .any(|l| is_output(l.as_str().unwrap(), "cli-line-39")),
+        "{v}"
+    );
+
+    let o = host.cli(&["screen", &id, "--lines", "3"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(o.text().lines().count(), 3, "{:?}", o.text());
+    let o = host.cli(&["screen", &id, "--lines", "500"]);
+    assert!(
+        o.text().lines().any(|l| is_output(l, "cli-line-0")),
+        "{:?}",
+        o.text()
+    );
+
+    let o = host.cli(&["screen", "999999"]);
+    assert_eq!(o.code, 1);
+    assert!(o.err.contains("no session 999999"), "{}", o.err);
+    assert_eq!(host.cli(&["screen", &id, "--lines", "x"]).code, 2);
 }
 
 #[test]
@@ -620,4 +691,119 @@ fn workspace_errors_and_no_host() {
     }
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&empty);
+}
+
+/// Spawns a shell that runs `script` and returns its id.
+fn spawn_script(host: &Host, name: &str, script: &str) -> String {
+    let flag = if std::env::consts::OS == "windows" {
+        "/c"
+    } else {
+        "-c"
+    };
+    let o = host.cli(&["spawn", "--name", name, "--", shell(), flag, script]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    o.text().trim().to_string()
+}
+
+fn wait_json(o: &Out) -> serde_json::Value {
+    serde_json::from_slice(&o.out).unwrap_or_else(|e| panic!("{e}: {:?} {}", o.text(), o.err))
+}
+
+#[test]
+fn wait_for_the_end_of_a_session() {
+    let host = Host::start("wait");
+    let ok = spawn_script(&host, "ok", "exit 0");
+    let bad = spawn_script(&host, "bad", "exit 3");
+
+    let o = host.cli(&["wait", &ok, "--until", "exited", "--timeout", "30"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(o.text(), format!("{ok} ok done exit=0\n"));
+
+    let o = host.cli(&["wait", &ok, &bad, "--timeout", "30", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v = wait_json(&o);
+    assert_eq!(v[0]["state"], "done");
+    assert_eq!(v[1]["state"], "failed");
+    assert_eq!(v[1]["exit_code"], 3);
+    assert_eq!(v[1]["reached"], true);
+}
+
+#[test]
+fn wait_times_out_wakes_on_kill_and_reports_gone_sessions() {
+    let host = Host::start("waitt");
+    let id = host.spawn_shell();
+
+    let o = host.cli(&["wait", &id, "--until", "done", "--timeout", "1"]);
+    assert_eq!(o.code, 4, "{}", o.err);
+    assert_eq!(o.text(), format!("{id} t working\n"));
+
+    let o = host.cli(&["wait", &id, "999999", "--timeout", "30", "--json"]);
+    assert_eq!(o.code, 5, "{}", o.err);
+    let v = wait_json(&o);
+    assert_eq!(v[1]["state"], "gone");
+    assert!(v[1]["name"].is_null());
+
+    let name = host.name.clone();
+    let idc = id.clone();
+    let t = thread::spawn(move || cli_on(&name, &["wait", &idc, "--timeout", "30"]));
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(host.cli(&["kill", &id]).code, 0);
+    let o = t.join().unwrap();
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(o.text(), format!("{id} t failed\n"));
+}
+
+#[test]
+fn spawn_json_and_env() {
+    let host = Host::start("spjson");
+    let script = if std::env::consts::OS == "windows" {
+        "if \"%MENEL_T%\"==\"a=b\" (exit 0) else (exit 1)"
+    } else {
+        "test \"$MENEL_T\" = a=b"
+    };
+    let flag = if std::env::consts::OS == "windows" {
+        "/c"
+    } else {
+        "-c"
+    };
+    let o = host.cli(&[
+        "spawn",
+        "--name",
+        "j",
+        "--env",
+        "MENEL_T=a=b",
+        "--json",
+        "--",
+        shell(),
+        flag,
+        script,
+    ]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v = wait_json(&o);
+    assert_eq!(v["name"], "j");
+    let id = v["id"].to_string();
+    let o = host.cli(&["wait", &id, "--timeout", "30"]);
+    assert_eq!(o.text(), format!("{id} j done exit=0\n"), "{}", o.err);
+}
+
+#[test]
+fn parallel_spawns_get_their_own_ids() {
+    let host = Host::start("par");
+    let spawns: Vec<_> = (0..6)
+        .map(|i| {
+            let host = host.name.clone();
+            thread::spawn(move || {
+                let name = format!("p{i}");
+                let o = cli_on(&host, &["spawn", "--name", &name, "--", shell()]);
+                assert_eq!(o.code, 0, "{}", o.err);
+                (name, o.text().trim().to_string())
+            })
+        })
+        .collect();
+    let got: Vec<(String, String)> = spawns.into_iter().map(|t| t.join().unwrap()).collect();
+    let rows = ls_rows(&host);
+    for (name, id) in got {
+        let row = rows.iter().find(|r| r["name"] == name.as_str()).unwrap();
+        assert_eq!(row["id"].to_string(), id, "{name}");
+    }
 }

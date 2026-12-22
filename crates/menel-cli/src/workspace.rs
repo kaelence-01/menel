@@ -4,14 +4,14 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use menel_client::{HostLaunch, ensure_host};
-use menel_ipc::msg::{ClientMsg, HostMsg, SessionId, SessionInfo, SessionSpec};
+use menel_ipc::msg::{ClientMsg, SessionId, SessionInfo, SessionSpec};
 use menel_workspace::{
     Action, DeclaredSession, PlanItem, Workspace, default_shell_for, home, plan,
 };
 use serde_json::{Value, json};
 
 use crate::client::{CliError, Client, ClientError, Recv};
-use crate::commands::{AgentTable, Io, parse, put};
+use crate::commands::{AgentTable, Io, parse, put, spawn_and_wait};
 use crate::format::{self, is_active, state_str};
 
 /// A loaded workspace and its sessions resolved for this operating system.
@@ -49,29 +49,6 @@ fn at_most_one(cmd: &str, p: &crate::commands::Parsed) -> Result<(), CliError> {
         )));
     }
     Ok(())
-}
-
-/// Sends `Spawn` and waits for its `SessionCreated`; `Ok(Err(msg))` is a refusal by the host.
-fn spawn_and_wait(
-    c: &mut Client,
-    spec: &SessionSpec,
-) -> Result<Result<SessionInfo, String>, CliError> {
-    c.send(ClientMsg::Spawn(spec.clone()))?;
-    loop {
-        match c.recv(Duration::from_secs(30)) {
-            Recv::Msg((_, HostMsg::SessionCreated(info)))
-                if info.name == spec.name && info.group == spec.group =>
-            {
-                return Ok(Ok(info));
-            }
-            Recv::Msg((_, HostMsg::Error { code, message })) => {
-                return Ok(Err(format!("{message} ({code:?})")));
-            }
-            Recv::Msg(_) => {}
-            Recv::Timeout => return Ok(Err("host did not answer Spawn".into())),
-            Recv::Closed => return Err(CliError::error("host closed the connection")),
-        }
-    }
 }
 
 /// One row of the `up` report.

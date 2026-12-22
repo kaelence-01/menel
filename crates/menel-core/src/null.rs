@@ -55,6 +55,10 @@ impl TerminalEngine for NullEngine {
         self.lines.clone()
     }
 
+    fn tail_text(&self, max: usize) -> Vec<String> {
+        self.lines[self.lines.len().saturating_sub(max)..].to_vec()
+    }
+
     /// The lines joined with CRLF, no attributes.
     fn snapshot_vt(&self) -> Vec<u8> {
         self.lines.join("\r\n").into_bytes()

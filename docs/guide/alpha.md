@@ -122,6 +122,10 @@ becomes `/home/x`).
 | `menel-cli status [dir\|name]` | Shows the declared sessions as a tree, then the undeclared ones, with their states |
 | `menel-cli down [dir\|name] [--forget]` | Kills the workspace's sessions, children first; `--forget` also removes them from the host |
 | `menel-cli git <id> [--json]` | Shows the Git state (branch, upstream, ahead/behind, changes) of a session's folder |
+| `menel-cli spawn --name <n> --parent <id> [--env K=V]... [--json] -- <program>` | Opens a program as a child tab of `<id>`; `--json` prints the new session |
+| `menel-cli wait <id>... [--until STATES] [--any] [--timeout S] [--json]` | Waits until the sessions reach a state (`working`, `waiting`, `idle`, `done`, `failed`, `exited`; default `waiting,idle,done,failed`). Exit 4 on timeout, 5 when a session is gone |
+| `menel-cli screen <id> [--lines N] [--json]` | Prints a session's screen as plain text, without escape codes; `--lines N` gives the last N rows, scrollback included (up to 2000) |
+| `menel-cli worktree add <id> --branch B [--base REF] [--reuse] [--json]` | Adds a Git worktree next to the repository of session `<id>` (`<repo>.worktrees/<branch>`). With `--base` it creates the branch from `REF`. An existing branch or folder is refused unless `--reuse` is given for the branch. Never forces or deletes |
 
 MENEL remembers the files it opened (`--workspace` included) in `ui-state.toml`, up to 20, and
 forgets those that are gone.
@@ -188,7 +192,7 @@ An *On close* update installs when you close the window. In Settings › Updates
 | Ctrl+Shift+D | Split the focused pane: a picker asks on which side the new tab opens |
 | Ctrl+Shift+W, twice within 3 s | Kill the focused session |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous session in the same workspace |
-| Ctrl+Shift+G | Cycle the layout presets of the project |
+| Ctrl+Shift+G | Cycle the layout presets of the project (Main + stack shows the focused tab's orchestrator and its sub-agents) |
 | Alt+arrows / Alt+Shift+arrows | Move the focus to the neighbouring pane / move the focused pane's divider by one step |
 | Ctrl+Shift+B | Show / hide the attention and resources panel |
 | Ctrl+Shift+A | Open the oldest attention item |
@@ -259,8 +263,10 @@ find them by it. From a shell: `menel-cli rename <id> <name>`.
 The pane header shows the folder the shell is in (`~/kaelence/menel`), and the palette offers
 **New session here** to open another session with the same kind of shell in that folder. MENEL
 learns the folder from the shell itself, which reports it at every prompt (OSC 7, or OSC 9;9 on
-Windows). Until a shell reports one, the header shows the session kind (`wsl`, `native`) as
-before. `menel-cli ls` shows the folder too, and `menel-cli watch` prints `session_cwd` when it
+Windows). Until it reports one, MENEL uses the folder the session was started in when that
+path is absolute (`--cwd`, `menel.toml`, **New session here**). A program that never reports,
+such as an agent, keeps that folder. Otherwise the header shows the session kind (`wsl`,
+`native`). `menel-cli ls` shows the folder too, and `menel-cli watch` prints `session_cwd` when it
 changes.
 
 fish reports the folder on its own. The other shells need one addition to their startup file:

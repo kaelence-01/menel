@@ -11,26 +11,22 @@ pub mod guest;
 
 pub use git::{GitBranch, GitError, GitErrorKind, GitInfo, GitWorktree};
 
-/// Version of the client/host protocol announced in the `Hello` messages.
-/// Version 2 added `SessionInfo::cwd`, which changes the wire encoding of `SessionInfo`.
-/// Version 3 added `group`, `parent`, `declared` and `color` to `SessionSpec` and `SessionInfo`
-/// (ADR-0012).
-/// Version 4 made decoding tolerant and added `HostMsg::Hello::features` (ADR-0014). Later
-/// additions are gated by a feature instead of a new version: [`FEATURE_GIT`],
-/// [`FEATURE_ADOPT`] (ADR-0016) and [`FEATURE_RESTART`] (ADR-0018).
 pub const PROTOCOL_VERSION: u16 = 4;
 
-/// Host feature: it answers the Git requests of ADR-0014 (`GitStatus`, `GitBranches`,
-/// `GitSwitch`, `GitWorktree`). A client sends them only when `Hello::features` lists it.
 pub const FEATURE_GIT: &str = "git";
 
-/// Host feature: it answers `ClientMsg::Adopt` and announces changes with
-/// `HostMsg::SessionUpdated` (ADR-0016).
 pub const FEATURE_ADOPT: &str = "adopt";
 
-/// Host feature: it answers `ClientMsg::Restart` and announces the new session with
-/// `HostMsg::SessionReplaced` (ADR-0018).
 pub const FEATURE_RESTART: &str = "restart";
+
+/// Host feature: it answers `ClientMsg::ScreenText` with `HostMsg::ScreenText` (ADR-0023).
+pub const FEATURE_SCREEN: &str = "screen";
+
+/// Host feature: it answers `ClientMsg::GitWorktreeAdd` with `HostMsg::GitDone` (ADR-0023).
+pub const FEATURE_WORKTREE_ADD: &str = "worktree-add";
+
+/// Most lines a `ClientMsg::ScreenText` gets back; the host clamps larger requests.
+pub const MAX_SCREEN_LINES: u32 = 2_000;
 
 /// Identifier of a terminal session, unique within a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -56,13 +52,8 @@ pub struct Size {
 /// Where a session's process runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionKind {
-    /// A process of the host's own operating system.
     Native,
-    /// A process inside a WSL distribution, reached through `menel-guest`.
-    Wsl {
-        /// Name of the WSL distribution.
-        distro: String,
-    },
+    Wsl { distro: String },
 }
 
 /// Program and arguments that start the user's login shell in a WSL session: `sh` looks the
@@ -128,30 +119,19 @@ impl ProjectColor {
 /// Everything needed to start a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSpec {
-    /// Display name.
     pub name: String,
-    /// Where to run it.
     pub kind: SessionKind,
-    /// Program to execute.
     pub program: String,
-    /// Arguments after the program.
     pub args: Vec<String>,
-    /// Working directory; `None` means the host's default.
     pub cwd: Option<String>,
-    /// Extra environment variables.
     pub env: Vec<(String, String)>,
-    /// Initial terminal size.
     pub size: Size,
-    /// Project the session belongs to; `None` is ungrouped.
     #[serde(default)]
     pub group: Option<String>,
-    /// Session that started this one (an orchestrator); `None` for a top-level tab.
     #[serde(default)]
     pub parent: Option<SessionId>,
-    /// Started by `menel-cli up` from a `menel.toml`.
     #[serde(default)]
     pub declared: bool,
-    /// Project colour override; `None` lets the UI pick one.
     #[serde(default)]
     pub color: Option<ProjectColor>,
 }
@@ -159,41 +139,24 @@ pub struct SessionSpec {
 /// Lifecycle state of a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionState {
-    /// Being started.
     Booting,
-    /// Running.
     Running,
-    /// The process exited with this code, if the platform reported one.
     Exited(Option<i32>),
-    /// Killed on request.
     Killed,
-    /// The host lost track of the process (for example the WSL guest vanished).
     Lost,
 }
 
 /// Snapshot of a session's identity and state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
-    /// Session id.
     pub id: SessionId,
-    /// Display name.
     pub name: String,
-    /// Where it runs.
     pub kind: SessionKind,
-    /// Current state.
     pub state: SessionState,
-    /// Current terminal size.
     pub size: Size,
-    /// Creation time, milliseconds since the Unix epoch.
     pub created_ms: u64,
-    /// Process id of the session's root process, if known.
     pub pid: Option<u32>,
-    /// Sequence number of the last output chunk produced.
     pub last_seq: u64,
-    /// Working directory as last reported by the shell (OSC 7 / OSC 9;9), as a path in the
-    /// session's own system. `None` until the first report: the spawn's `cwd` is not used, since
-    /// it goes stale after the first `cd` in a shell that never reports. Defaults to `None` in
-    /// `state.json` files written before it existed.
     #[serde(default)]
     pub cwd: Option<String>,
     /// Project the session belongs to; `None` is ungrouped.
@@ -217,105 +180,73 @@ pub struct AgentKind(pub String);
 /// State of an agent as inferred by the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentState {
-    /// Process detected, not yet doing work.
     Starting,
-    /// Actively working.
     Working,
-    /// Blocked until the user answers.
     WaitingForInput,
-    /// Alive but idle.
     Idle,
-    /// Finished successfully.
     Done,
-    /// Finished with an error.
     Failed,
 }
 
 /// How sure the host is about an inferred agent state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Confidence {
-    /// Strong signal.
     High,
-    /// Plausible signal.
     Medium,
-    /// Heuristic guess.
     Low,
 }
 
 /// Identity and state of a detected agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInfo {
-    /// Agent id.
     pub id: AgentId,
-    /// Session the agent runs in.
     pub session: SessionId,
-    /// Agent kind.
     pub kind: AgentKind,
-    /// Process id of the agent.
     pub pid: u32,
-    /// Parent agent for sub-agents.
     pub parent: Option<AgentId>,
-    /// Current state.
     pub state: AgentState,
-    /// Confidence in `state`.
     pub confidence: Confidence,
 }
 
 /// What a [`Metrics`] sample covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MetricsScope {
-    /// All processes of a session.
     Session(SessionId),
-    /// The process subtree of an agent.
     Agent(AgentId),
-    /// The host process itself.
     Host,
 }
 
 /// Resource usage sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metrics {
-    /// What was measured.
     pub scope: MetricsScope,
-    /// Accumulated CPU time in milliseconds.
     pub cpu_ms: u64,
-    /// Resident memory in bytes.
     pub rss_bytes: u64,
     /// Bytes read, if the platform exposes it.
     pub io_read_bytes: Option<u64>,
     /// Bytes written, if the platform exposes it.
     pub io_write_bytes: Option<u64>,
-    /// Number of processes.
     pub procs: u32,
 }
 
 /// Reason an item entered the attention queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttentionKind {
-    /// An agent waits for the user.
     WaitingForInput,
-    /// An agent finished.
     Done,
-    /// An agent failed.
     Failed,
-    /// Resource budget nearly exhausted.
     BudgetNear,
-    /// Resource budget exceeded.
     BudgetOver,
-    /// A session's process exited.
     SessionExited,
 }
 
 /// One entry of the attention queue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionItem {
-    /// Item id.
     pub id: AttentionId,
-    /// Why it was raised.
     pub kind: AttentionKind,
     /// Session concerned.
     pub session: SessionId,
-    /// Agent concerned, if any.
     pub agent: Option<AgentId>,
     /// Human-readable text.
     pub text: String,
@@ -331,86 +262,60 @@ pub struct AttentionItem {
 pub enum ClientMsg {
     /// First message on a connection.
     Hello {
-        /// Protocol version of the client.
         version: u16,
-        /// Client name, for logs.
         client: String,
     },
-    /// Ask for the session list.
     List,
-    /// Start a session.
     Spawn(SessionSpec),
-    /// Send bytes to a session's terminal.
     Input {
-        /// Target session.
         session: SessionId,
-        /// Raw bytes.
         bytes: Vec<u8>,
     },
-    /// Resize a session's terminal.
     Resize {
-        /// Target session.
         session: SessionId,
-        /// New size.
         size: Size,
     },
-    /// Kill a session.
     Kill {
-        /// Target session.
         session: SessionId,
     },
-    /// Start receiving a session's output.
     Attach {
-        /// Target session.
         session: SessionId,
-        /// Resume after this sequence number; `None` asks for a fresh snapshot.
         from_seq: Option<u64>,
     },
-    /// Stop receiving a session's output.
     Detach {
-        /// Target session.
         session: SessionId,
     },
-    /// Mark an attention item as handled.
     AckAttention {
-        /// Item to resolve.
         id: AttentionId,
     },
-    /// Raise a user-visible notification, optionally tied to a session.
     Notify {
-        /// Related session.
         session: Option<SessionId>,
-        /// Notification text.
         text: String,
     },
     /// Ask the host to exit.
     Shutdown,
-    /// Remove a finished session (exited, killed or lost) from the host entirely: metadata,
-    /// output ring and engine. Refused with `BadRequest` while the session is running.
-    /// Appended after `Shutdown` to keep the wire encoding of the earlier variants.
     Forget {
         /// Finished session to forget.
         session: SessionId,
     },
-    /// Give a session a new display name (checked with [`check_session_name`]). Refused with
-    /// `BadRequest` for declared sessions and for a name another session of the same group
-    /// already has. Answered by a broadcast `SessionRenamed`.
-    Rename { session: SessionId, name: String },
-    /// Ask for the Git state of the session's folder. Answered by `HostMsg::GitStatus`.
-    /// Feature [`FEATURE_GIT`].
-    GitStatus { session: SessionId },
-    /// Ask for the branches and worktrees of the session's repository. Answered by
-    /// `HostMsg::GitBranches`. Feature [`FEATURE_GIT`].
-    GitBranches { session: SessionId },
-    /// Switch the session's folder to `branch` (a local name, or `<remote>/<branch>` to track a
-    /// remote one). Answered by `HostMsg::GitDone`. Feature [`FEATURE_GIT`].
-    GitSwitch { session: SessionId, branch: String },
-    /// Create, or find, the worktree of `branch`. Answered by `HostMsg::GitDone` with its path.
-    /// Feature [`FEATURE_GIT`].
-    GitWorktree { session: SessionId, branch: String },
-    /// Mark a running session as declared in project `group` under `name`, with `parent` and
-    /// `color`, without restarting it. Checked like `Spawn` and `Rename`. Answered by a
-    /// broadcast `HostMsg::SessionUpdated`. Feature [`FEATURE_ADOPT`].
+    Rename {
+        session: SessionId,
+        name: String,
+    },
+    GitStatus {
+        session: SessionId,
+    },
+    GitBranches {
+        session: SessionId,
+    },
+    GitSwitch {
+        session: SessionId,
+        branch: String,
+    },
+    GitWorktree {
+        session: SessionId,
+        branch: String,
+    },
     Adopt {
         session: SessionId,
         group: String,
@@ -418,25 +323,30 @@ pub enum ClientMsg {
         parent: Option<SessionId>,
         color: Option<ProjectColor>,
     },
-    /// Start a finished (`Exited`, `Killed`) or `Lost` session again as a new session with the
-    /// program it ran. Once the new one runs, the host broadcasts `SessionReplaced` and removes
-    /// the old one; a failed spawn leaves the old one and answers `SpawnFailed`. Feature
-    /// [`FEATURE_RESTART`].
-    Restart { session: SessionId },
+    Restart {
+        session: SessionId,
+    },
+    ScreenText {
+        session: SessionId,
+        lines: u32,
+    },
+    /// Adds a worktree for `branch`, creating the branch from `base` when it does not exist.
+    /// `reuse` accepts a branch that already exists, and its worktree if it has one.
+    GitWorktreeAdd {
+        session: SessionId,
+        branch: String,
+        base: Option<String>,
+        reuse: bool,
+    },
 }
 
 /// Error category in [`HostMsg::Error`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorCode {
-    /// Client and host protocol versions are incompatible.
     VersionMismatch,
-    /// The session id does not exist.
     UnknownSession,
-    /// The process could not be started.
     SpawnFailed,
-    /// Malformed or unexpected request.
     BadRequest,
-    /// Host-side failure.
     Internal,
 }
 
@@ -446,120 +356,89 @@ pub enum ErrorCode {
 /// the version bumps only when an existing message changes shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostMsg {
-    /// Answer to the client's `Hello`.
     Hello {
-        /// Protocol version of the host.
         version: u16,
-        /// Process id of the host.
         host_pid: u32,
-        /// Optional abilities of this host, such as [`FEATURE_GIT`].
         features: Vec<String>,
     },
-    /// Answer to `List`.
     Sessions(Vec<SessionInfo>),
-    /// Currently detected agents.
     Agents(Vec<AgentInfo>),
-    /// A session was created.
     SessionCreated(SessionInfo),
-    /// A session changed state.
     SessionState {
-        /// Session concerned.
         session: SessionId,
-        /// New state.
         state: SessionState,
     },
-    /// Screen redraw sent on `Attach`.
     Snapshot {
-        /// Session concerned.
         session: SessionId,
-        /// Sequence number of the last chunk the snapshot includes.
         seq: u64,
-        /// Terminal size the snapshot was rendered for.
         size: Size,
-        /// VT byte stream that redraws the screen.
         vt: Vec<u8>,
     },
     /// A chunk of session output.
     Output {
-        /// Session concerned.
         session: SessionId,
-        /// Per-session chunk counter, strictly increasing by one.
         seq: u64,
-        /// Raw bytes.
         bytes: Vec<u8>,
     },
-    /// Resource usage sample.
     Metrics(Metrics),
-    /// A new agent was detected.
     AgentDetected(AgentInfo),
-    /// An agent changed state.
     AgentState {
-        /// Agent concerned.
         agent: AgentId,
-        /// New state.
         state: AgentState,
-        /// Confidence in the new state.
         confidence: Confidence,
     },
-    /// An agent's process is gone.
     AgentGone {
-        /// Agent concerned.
         agent: AgentId,
     },
-    /// A new attention item.
     Attention(AttentionItem),
-    /// An attention item was resolved.
     AttentionResolved {
-        /// Item resolved.
         id: AttentionId,
     },
-    /// A request failed.
     Error {
-        /// Error category.
         code: ErrorCode,
-        /// Human-readable detail.
         message: String,
     },
-    /// A session was removed from the host (`Forget`); clients drop it.
     SessionRemoved {
-        /// Session removed.
         session: SessionId,
     },
-    /// A session got a new name (`Rename`).
-    SessionRenamed { session: SessionId, name: String },
-    /// The program of a session rang the bell (BEL), whether or not the session is attached.
-    /// At most one per session every [`BELL_MIN_INTERVAL_MS`]; the bells in between are dropped.
-    /// Appended last to keep the wire encoding of the earlier variants.
-    Bell { session: SessionId },
-    /// A session's working directory changed (see [`SessionInfo::cwd`]). Sent only on a change,
-    /// not on every prompt. Appended last to keep the wire encoding of the earlier variants.
-    SessionCwd { session: SessionId, cwd: String },
-    /// Answer to `ClientMsg::GitStatus`; `None` when the folder is not in a repository or the
-    /// session has not reported its folder yet. Feature [`FEATURE_GIT`].
+    SessionRenamed {
+        session: SessionId,
+        name: String,
+    },
+
+    Bell {
+        session: SessionId,
+    },
+    SessionCwd {
+        session: SessionId,
+        cwd: String,
+    },
     GitStatus {
         session: SessionId,
         info: Option<GitInfo>,
     },
-    /// Answer to `ClientMsg::GitBranches`. `remote` holds names such as `origin/main`.
-    /// Feature [`FEATURE_GIT`].
     GitBranches {
         session: SessionId,
         local: Vec<GitBranch>,
         remote: Vec<String>,
         worktrees: Vec<GitWorktree>,
     },
-    /// Answer to `GitSwitch` and `GitWorktree`: git's message, or for a worktree its path.
-    /// Feature [`FEATURE_GIT`].
     GitDone {
         session: SessionId,
         result: Result<String, GitError>,
     },
-    /// The full new metadata of a session whose group, name, parent, declared flag or colour
-    /// changed. Older clients skip it as an unknown frame.
     SessionUpdated(SessionInfo),
-    /// `new` was started by `Restart` of `old` and takes its place. Sent after
-    /// `SessionCreated(new)` and before `SessionRemoved { old }`. Older clients skip it.
-    SessionReplaced { old: SessionId, new: SessionId },
+    SessionReplaced {
+        old: SessionId,
+        new: SessionId,
+    },
+    ScreenText {
+        session: SessionId,
+        seq: u64,
+        cols: u16,
+        rows: u16,
+        lines: Vec<String>,
+    },
 }
 
 /// Shortest time between two [`HostMsg::Bell`] of the same session, in milliseconds.
@@ -568,9 +447,7 @@ pub const BELL_MIN_INTERVAL_MS: u64 = 1_000;
 /// Longest session name accepted by `Rename`, in characters.
 pub const MAX_SESSION_NAME: usize = 64;
 
-/// Checks a new name for `Rename`: 1 to [`MAX_SESSION_NAME`] characters once trimmed, no control
-/// characters and no `/` (kept forbidden so names stay unambiguous in logs and CLI output).
-/// Returns the trimmed name, or a one-line reason for the user.
+/// Checks a new name for `Rename`: 1 to [`MAX_SESSION_NAME`] characters once trimmed
 pub fn check_session_name(name: &str) -> Result<String, String> {
     check_name(name, "name")
 }
@@ -607,11 +484,8 @@ pub fn is_contiguous(prev: u64, next: u64) -> bool {
 /// Verdict of [`SeqTracker::observe`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeqCheck {
-    /// First observation or exactly `prev + 1`.
     Ok,
-    /// `missing` chunks were skipped; the consumer must resynchronise.
     Gap {
-        /// Number of skipped chunks.
         missing: u64,
     },
     /// The chunk was already seen (same or older sequence number); ignore it.
@@ -1040,5 +914,58 @@ mod tests {
             bytes[0], 22,
             "SessionReplaced stays appended after SessionUpdated"
         );
+    }
+
+    #[test]
+    fn screen_messages_round_trip_and_are_appended() {
+        let m = ClientMsg::ScreenText {
+            session: SessionId(7),
+            lines: 40,
+        };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(postcard::from_bytes::<ClientMsg>(&bytes).unwrap(), m);
+        assert_eq!(bytes[0], 19, "ScreenText stays appended after Restart");
+        let m = HostMsg::ScreenText {
+            session: SessionId(7),
+            seq: 3,
+            cols: 80,
+            rows: 24,
+            lines: vec!["$ ls".into(), String::new()],
+        };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(postcard::from_bytes::<HostMsg>(&bytes).unwrap(), m);
+        assert_eq!(
+            bytes[0], 23,
+            "ScreenText stays appended after SessionReplaced"
+        );
+    }
+
+    #[test]
+    fn worktree_add_is_appended_and_new_error_kinds_go_last() {
+        let m = ClientMsg::GitWorktreeAdd {
+            session: SessionId(7),
+            branch: "feature/x".into(),
+            base: Some("develop".into()),
+            reuse: true,
+        };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(postcard::from_bytes::<ClientMsg>(&bytes).unwrap(), m);
+        assert_eq!(
+            bytes[0], 20,
+            "GitWorktreeAdd stays appended after ScreenText"
+        );
+        for (kind, index) in [
+            (GitErrorKind::Uncommitted { changed: 1 }, 0),
+            (GitErrorKind::CheckedOutElsewhere { path: "/w".into() }, 1),
+            (GitErrorKind::NotFound, 2),
+            (GitErrorKind::Timeout, 3),
+            (GitErrorKind::Failed, 4),
+            (GitErrorKind::BranchExists, 5),
+            (GitErrorKind::PathExists { path: "/w".into() }, 6),
+        ] {
+            let bytes = postcard::to_stdvec(&kind).unwrap();
+            assert_eq!(bytes[0], index, "{kind:?}");
+            assert_eq!(postcard::from_bytes::<GitErrorKind>(&bytes).unwrap(), kind);
+        }
     }
 }

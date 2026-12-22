@@ -23,7 +23,7 @@ milestone.
 - UI work follows the design system ([ADR-0009](docs/adr/0009-ui-design-system.md),
   [docs/product/ui.md](docs/product/ui.md)). View code uses the tokens in `view/theme.rs` and the
   components in `view/ui/`; a test rejects raw colours and sizes. Check changes with
-  `menel --gallery <dir>`.
+  `make gallery-diff` (before/after against `develop` in `target/gallery-diff/index.html`).
 
 ## Comments
 

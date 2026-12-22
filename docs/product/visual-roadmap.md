@@ -67,15 +67,21 @@ Finish ADR-0020 before touching anything else in the chrome.
 
 Make "before and after" cheap, so every later phase is judged on the same pictures.
 
-- [ ] `make gallery` writes the gallery to a fixed folder (`target/gallery/`), at 1× and 1.5×.
-- [ ] A script compares two gallery folders and writes a side-by-side page (or lists the scenes
-  that changed), so a review does not depend on opening PNGs one by one.
+- [x] `make gallery` writes the gallery to a fixed folder (`target/gallery/`), at 1× and 1.5×
+  (`<scene>.png` and `<scene>@1.5.png`).
+- [x] A script compares two gallery folders and writes a side-by-side page (or lists the scenes
+  that changed), so a review does not depend on opening PNGs one by one:
+  `scripts/gallery-compare.sh BEFORE AFTER OUT`, and `make gallery-diff [base=<ref>]` for a
+  branch against `develop` or any ref (`target/gallery-diff/index.html`).
 - [ ] Real screenshots of the current build on the owner's monitor at 100 % and 150 % scaling,
   kept outside the repo next to the original evidence.
-- [ ] The *MENEL Feature Demo* artifact shows the current build as *Actual*, ready for the next
-  proposals.
-- [ ] Gallery scenes for the states later phases change and that no scene shows yet: hover on a
-  sidebar row, a disabled button, keyboard focus on a field, an ended session.
+- [x] The *MENEL Feature Demo* artifact shows the current build as *Actual*, ready for the next
+  proposals: v0.4.2 with its tokens, the integrated title bar, the sidebar command line, Attention
+  and Resources, and Git refusing to stash; *Propuesta* is empty until V2.
+- [x] Gallery scenes for the states later phases change and that no scene shows yet: a disabled
+  button (`window-settings-disabled`), keyboard focus on a field (`window-settings-focus`), an
+  ended session (`window-ended`). Hover on a sidebar row has no scene: the app has no hover
+  state for sidebar rows yet, so V3 adds the state and its scene together.
 
 **Gate:** one command gives the before/after of any branch. **Decision needed:** none. **Size:** S.
 
@@ -204,8 +210,8 @@ terminal); if a visual phase competes with a daily-driver fix, the fix goes firs
 
 ## Process for every visual change
 
-1. **Capture.** Gallery of the base branch (`make gallery` from V1 on) and, for anything the owner
-   asked about, a real screenshot.
+1. **Capture.** `make gallery-diff` renders the base branch and the working tree and writes the
+   comparison page; for anything the owner asked about, add a real screenshot.
 2. **Propose.** Show the change in the *MENEL Feature Demo* (*Actual* / *Propuesta*) when it is a
    matter of taste; skip this for a change that only applies an existing rule.
 3. **Decide.** The owner approves the proposal. If it changes a rule, write the ADR (or the

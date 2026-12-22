@@ -373,7 +373,7 @@ fn agent_status(a: AgentState) -> &'static str {
 }
 
 /// Chip label of a session without an agent.
-fn session_status(s: SessionState) -> String {
+pub(crate) fn session_status(s: SessionState) -> String {
     match s {
         SessionState::Booting | SessionState::Running => "Shell".into(),
         SessionState::Exited(Some(c)) => format!("Exited {c}"),
@@ -394,7 +394,7 @@ fn ended_actions(restart: bool) -> &'static str {
 
 /// Text drawn in a pane that has no screen yet, from what the UI knows about the session.
 /// `restart`: the host has the `"restart"` feature.
-fn pane_note(s: SessionState, restart: bool) -> String {
+pub(crate) fn pane_note(s: SessionState, restart: bool) -> String {
     let act = ended_actions(restart);
     match s {
         SessionState::Booting | SessionState::Running => "Attaching…".into(),
@@ -408,7 +408,7 @@ fn pane_note(s: SessionState, restart: bool) -> String {
 }
 
 /// Status-line text for typing into a finished session; `None` while it runs.
-fn ended_note(s: SessionState, restart: bool) -> Option<String> {
+pub(crate) fn ended_note(s: SessionState, restart: bool) -> Option<String> {
     match s {
         SessionState::Booting | SessionState::Running => None,
         // Unlike in `pane_note`, the screen may still be there: a guest that died leaves it.
@@ -494,6 +494,10 @@ impl State {
                 self.restart_enabled = features.iter().any(|f| f == FEATURE_RESTART);
             }
             HostMsg::Sessions(list) => {
+                let successors = self
+                    .focused
+                    .map(|f| self.focus_successors(f))
+                    .unwrap_or_default();
                 let mut old = std::mem::take(&mut self.sessions);
                 for info in list {
                     let id = info.id;
@@ -508,6 +512,14 @@ impl State {
                 }
                 self.forgotten.extend(old.keys().map(|id| id.0));
                 self.restore_saved_layouts();
+                if self
+                    .focused
+                    .is_some_and(|f| !self.sessions.contains_key(&f))
+                {
+                    self.focused = successors
+                        .into_iter()
+                        .find(|t| self.sessions.contains_key(t));
+                }
                 self.fix_focus();
                 self.focus_workspace_session(true);
             }
@@ -549,6 +561,8 @@ impl State {
             }
             HostMsg::SessionRemoved { session } => self.remove_session(session),
             HostMsg::SessionReplaced { old, new } => self.replace_session(old, new),
+            // Only `menel-cli screen` asks for it.
+            HostMsg::ScreenText { .. } => {}
             HostMsg::SessionRenamed { session, name } => {
                 if let Some(s) = self.sessions.get_mut(&session) {
                     s.info.name = name;
@@ -783,7 +797,23 @@ impl State {
         }
     }
 
+    /// The other sessions of `id`'s project, in the order they should inherit its focus: those
+    /// after it in the sidebar, then those before it, nearest first. Call it before removing `id`.
+    fn focus_successors(&self, id: SessionId) -> Vec<SessionId> {
+        let Some(s) = self.sessions.get(&id) else {
+            return Vec::new();
+        };
+        let mut before = self.project_tabs(s.info.group.as_deref().unwrap_or_default());
+        let Some(at) = before.iter().position(|t| *t == id) else {
+            return Vec::new();
+        };
+        let after = before.split_off(at + 1);
+        before.pop();
+        after.into_iter().chain(before.into_iter().rev()).collect()
+    }
+
     fn remove_session(&mut self, id: SessionId) {
+        let successor = self.focus_successors(id).first().copied();
         if self.sessions.remove(&id).is_none() {
             return;
         }
@@ -811,11 +841,12 @@ impl State {
         self.layouts_changed += 1;
         let prev = self.focused;
         if self.focused == Some(id) {
-            self.focused = self
-                .sessions
-                .range((Bound::Excluded(id), Bound::Unbounded))
-                .next()
-                .map(|(k, _)| *k);
+            self.focused = successor.or_else(|| {
+                self.sessions
+                    .range((Bound::Excluded(id), Bound::Unbounded))
+                    .next()
+                    .map(|(k, _)| *k)
+            });
         }
         self.fix_focus();
         self.place_focus(prev);
@@ -1265,12 +1296,37 @@ impl State {
     }
 
     fn preset_tree(&self, preset: Preset, tabs: &[SessionId]) -> Option<Node> {
+        let focused_tree;
+        let tabs = if preset == Preset::MainStack {
+            focused_tree = self.focused_tree(tabs);
+            &focused_tree[..]
+        } else {
+            tabs
+        };
         match self.area {
             Some((area, gap, min)) => {
                 layout::build_fitting(preset, tabs, self.focused, area, gap, min)
             }
             None => layout::build(preset, tabs, self.focused, MAX_PANES),
         }
+    }
+
+    /// The tabs of the focused session's tree, root first, for Main + stack (ADR-0022). `tabs` is
+    /// in sidebar order, so a root's descendants follow it and the filter keeps that order.
+    /// Without a focused tab among `tabs`, the first tab's tree.
+    fn focused_tree(&self, tabs: &[SessionId]) -> Vec<SessionId> {
+        let Some(root) = self
+            .focused
+            .filter(|f| tabs.contains(f))
+            .or_else(|| tabs.first().copied())
+            .and_then(|id| self.top_level_of(id))
+        else {
+            return tabs.to_vec();
+        };
+        tabs.iter()
+            .copied()
+            .filter(|id| self.top_level_of(*id) == Some(root))
+            .collect()
     }
 
     /// Sessions shown in the centre, in pane order: the panes of the active project's layout.
@@ -3020,6 +3076,81 @@ mod tests {
         assert!(st.project_tabs("g").contains(&sid(4)));
     }
 
+    /// `portal-main` (1) alone, and `terminal-session` (2) with `api` (3) and `web` (4).
+    fn two_trees() -> State {
+        let mut st = group_state(vec![
+            ginfo(1, "portal-main", Some("g")),
+            ginfo(2, "terminal-session", Some("g")),
+            child(3, "api", "g", 2),
+            child(4, "web", "g", 2),
+        ]);
+        st.set_preset(Preset::MainStack);
+        st
+    }
+
+    #[test]
+    fn main_stack_shows_the_focused_tree_with_its_root_as_the_main_pane() {
+        let mut st = two_trees();
+        for focused in [2, 3, 4] {
+            st.focus(sid(focused));
+            assert_eq!(st.visible(), [2, 3, 4].map(sid), "focus on {focused}");
+            let Some(Node::Split { children, .. }) = st.current_tree() else {
+                panic!("main and stack")
+            };
+            assert_eq!(children[0], Node::Leaf(sid(2)));
+        }
+    }
+
+    #[test]
+    fn main_stack_shows_a_root_without_children_alone() {
+        let mut st = two_trees();
+        st.focus(sid(4));
+        st.focus(sid(1));
+        assert_eq!(st.current_tree(), Some(Node::Leaf(sid(1))));
+    }
+
+    #[test]
+    fn main_stack_counts_grandchildren_and_moves_with_the_focus() {
+        let mut st = two_trees();
+        created(&mut st, child(5, "api-tests", "g", 3));
+        st.focus(sid(1));
+        assert_eq!(st.visible(), vec![sid(1)]);
+        st.focus(sid(5));
+        assert_eq!(st.visible(), [2, 3, 5, 4].map(sid));
+    }
+
+    #[test]
+    fn main_stack_children_of_a_closed_root_are_trees_of_their_own() {
+        let mut st = two_trees();
+        st.focus(sid(3));
+        st.apply(HostMsg::SessionRemoved { session: sid(2) });
+        st.focus(sid(3));
+        assert_eq!(st.current_tree(), Some(Node::Leaf(sid(3))));
+    }
+
+    #[test]
+    fn main_stack_keeps_the_focused_tab_when_the_tree_has_more_than_six() {
+        let mut sessions = vec![ginfo(1, "other", Some("g")), ginfo(2, "root", Some("g"))];
+        sessions.extend((3..=9).map(|i| child(i, &format!("c{i}"), "g", 2)));
+        let mut st = group_state(sessions);
+        st.set_preset(Preset::MainStack);
+        st.focus(sid(9));
+        let shown = st.visible();
+        assert_eq!(shown.len(), MAX_PANES);
+        assert_eq!(shown[0], sid(2));
+        assert!(shown.contains(&sid(9)) && !shown.contains(&sid(1)));
+    }
+
+    #[test]
+    fn other_presets_still_show_every_tree() {
+        let mut st = two_trees();
+        st.focus(sid(3));
+        for preset in [Preset::Columns, Preset::Grid] {
+            st.set_preset(preset);
+            assert_eq!(st.visible(), [1, 2, 3, 4].map(sid), "{preset:?}");
+        }
+    }
+
     fn custom_layout(st: &State) -> bool {
         st.layouts.values().any(|l| l.custom)
     }
@@ -3277,6 +3408,88 @@ mod tests {
         st.apply(HostMsg::SessionRemoved { session: sid(1) });
         assert_eq!(st.focused, None);
         assert!(st.visible().is_empty());
+    }
+
+    fn three_and_two() -> State {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "a1", Some("a")),
+            ginfo(2, "a2", Some("a")),
+            ginfo(3, "a3", Some("a")),
+            ginfo(4, "b1", Some("b")),
+            ginfo(5, "b2", Some("b")),
+        ]));
+        st
+    }
+
+    #[test]
+    fn closing_the_focused_tab_stays_in_its_project() {
+        let mut st = three_and_two();
+        st.focus(sid(2));
+        st.apply(HostMsg::SessionRemoved { session: sid(2) });
+        assert_eq!(st.focused, Some(sid(3)));
+        st.apply(HostMsg::SessionRemoved { session: sid(3) });
+        assert_eq!(st.focused, Some(sid(1)));
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        assert_eq!(st.focused, Some(sid(4)));
+    }
+
+    #[test]
+    fn the_next_tab_follows_the_sidebar_order_not_the_ids() {
+        let mut st = three_and_two();
+        st.focus(sid(3));
+        st.move_tab(sid(3), Some(sid(1)));
+        st.apply(HostMsg::SessionRemoved { session: sid(3) });
+        assert_eq!(st.focused, Some(sid(1)));
+    }
+
+    #[test]
+    fn closing_a_focused_parent_focuses_its_child() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "p", Some("a")),
+            ginfo(2, "other", Some("b")),
+            ginfo(3, "tab", Some("a")),
+            child(4, "sub", "a", 1),
+        ]));
+        st.focus(sid(1));
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        assert_eq!(st.focused, Some(sid(4)));
+    }
+
+    #[test]
+    fn ungrouped_sessions_keep_the_focus_among_themselves() {
+        let mut st = State::new();
+        st.apply(HostMsg::Sessions(vec![
+            info(1, "s1"),
+            ginfo(2, "g", Some("a")),
+            info(3, "s3"),
+            ginfo(4, "g2", Some("a")),
+        ]));
+        st.focus(sid(1));
+        st.apply(HostMsg::SessionRemoved { session: sid(1) });
+        assert_eq!(st.focused, Some(sid(3)));
+    }
+
+    #[test]
+    fn closing_an_unfocused_tab_keeps_the_focus() {
+        let mut st = three_and_two();
+        st.focus(sid(2));
+        st.apply(HostMsg::SessionRemoved { session: sid(3) });
+        st.apply(HostMsg::SessionRemoved { session: sid(4) });
+        assert_eq!(st.focused, Some(sid(2)));
+    }
+
+    #[test]
+    fn a_session_list_without_the_focused_tab_stays_in_its_project() {
+        let mut st = three_and_two();
+        st.focus(sid(2));
+        st.apply(HostMsg::Sessions(vec![
+            ginfo(1, "a1", Some("a")),
+            ginfo(4, "b1", Some("b")),
+            ginfo(5, "b2", Some("b")),
+        ]));
+        assert_eq!(st.focused, Some(sid(1)));
     }
 
     #[test]
@@ -3573,6 +3786,9 @@ mod tests {
         assert_eq!(st.focused, Some(sid(3)));
         st.focus_next(1);
         assert_eq!(st.focused, Some(sid(1)));
+        // Main + stack: three roots without children, so the focused one alone (ADR-0022).
+        st.cycle_preset();
+        assert_eq!(st.visible(), vec![sid(1)]);
         st.cycle_preset();
         assert_eq!(st.visible().len(), 3);
         st.toggle_right_panel();

@@ -8,8 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use menel_client::{HostLaunch, ensure_host};
 use menel_ipc::SeqTracker;
 use menel_ipc::msg::{
-    AgentId, AgentInfo, AttentionId, AttentionItem, ClientMsg, FEATURE_GIT, HostMsg, Metrics,
-    MetricsScope, SeqCheck, SessionId, SessionKind, SessionSpec, SessionState, Size,
+    AgentId, AgentInfo, AttentionId, AttentionItem, ClientMsg, FEATURE_GIT, FEATURE_SCREEN,
+    HostMsg, Metrics, MetricsScope, SeqCheck, SessionId, SessionInfo, SessionKind, SessionSpec,
+    SessionState, Size, check_group_name,
 };
 use menel_ipc::transport::Connection;
 use serde_json::{Value, json};
@@ -35,16 +36,19 @@ Usage: menel-cli [--host NAME] <command> [args]
 
 Commands:
   ls [--json]                      list sessions with agents, CPU% and RSS
-  spawn [--name N] [--group G] [--parent ID] [--wsl DISTRO] [--cwd DIR] [--cols C] [--rows R] -- PROGRAM [ARGS...]
+  spawn [--name N] [--group G] [--parent ID] [--wsl DISTRO] [--cwd DIR] [--cols C] [--rows R] [--env K=V]... [--json] -- PROGRAM [ARGS...]
                                    start a session, print its id
   attach ID                        interactive attach (detach: Ctrl+] then d)
   dump ID [--seconds S] [--from-seq N]
                                    write a session's output to stdout for S seconds
+  screen ID [--lines N] [--json]   print a session's screen as plain text
   send ID TEXT                     send input; escapes \\r \\n \\t \\\\ \\xHH
   kill ID                          kill a session
   forget ID                        remove a finished session from the host
   rename ID NAME                   give a session a new name
   git ID [--json]                  show the Git state of a session's folder
+  worktree add ID --branch B [--base REF] [--reuse] [--json]
+                                   add a worktree in a session's repository, print its path
   shutdown                         ask the host to exit
   start-host [--json]              start the host in the background if it is not running
   agents [--json]                  list detected agents
@@ -57,6 +61,8 @@ Commands:
   notify [--session ID] TEXT       raise a notification (default session: MENEL_SESSION_ID)
   watch [--seconds S] [--json] [--metrics]
                                    live event feed
+  wait ID... [--until STATES] [--any] [--timeout SECS] [--json]
+                                   block until sessions reach a state
   up [PATH|NAME] [--json]          start the sessions declared in menel.toml (and the host)
   down [PATH|NAME] [--forget] [--json]
                                    stop the sessions of a workspace
@@ -71,7 +77,7 @@ Options:
   --version     print the version
   --help        help (also `menel-cli <command> --help`)
 
-Exit codes: 0 ok, 1 error, 2 usage, 3 host not running.
+Exit codes: 0 ok, 1 error, 2 usage, 3 host not running; wait: 4 timeout, 5 session gone.
 ";
 
 fn command_help(cmd: &str) -> Option<&'static str> {
@@ -80,13 +86,16 @@ fn command_help(cmd: &str) -> Option<&'static str> {
             "Usage: menel-cli ls [--json]\n\nLists sessions: id, name, kind (native | wsl:<distro>), state, size, pid, agents and\nthe last CPU% and RSS (CPU% needs two metrics samples, waited for up to 1.5 s).\n--json prints one JSON array.\n"
         }
         "spawn" => {
-            "Usage: menel-cli spawn [--name N] [--group G] [--parent ID] [--wsl DISTRO] [--cwd DIR] [--cols C] [--rows R] -- PROGRAM [ARGS...]\n\nStarts a session and prints only its id. Default size 120x32, or the current terminal size\nwhen stdout is a terminal. Exit 1 with the host's message when the spawn fails.\n--group G puts the session in project G.\n--parent ID opens the session as a sub-agent tab of ID: same project, and by default the same\nkind and current folder. Agents use `--parent \"$MENEL_SESSION_ID\"`; from WSL call\n`menel-cli.exe` and pass the variable explicitly.\n"
+            "Usage: menel-cli spawn [--name N] [--group G] [--parent ID] [--wsl DISTRO] [--cwd DIR] [--cols C] [--rows R] [--env K=V]... [--json] -- PROGRAM [ARGS...]\n\nStarts a session and prints only its id. Default size 120x32, or the current terminal size\nwhen stdout is a terminal. Exit 1 with the host's message when the spawn fails.\n--env K=V adds an environment variable and may be repeated. --json prints the created session\nas one JSON object instead of the id.\n--group G puts the session in project G.\n--parent ID opens the session as a sub-agent tab of ID: same project, and by default the same\nkind and folder (the folder only when the kind is the same). Agents use `--parent \"$MENEL_SESSION_ID\"`; from WSL call\n`menel-cli.exe` and pass the variable explicitly.\n"
         }
         "attach" => {
             "Usage: menel-cli attach ID\n\nInteractive attach (needs a terminal). Detach with Ctrl+] then d. Ctrl+] twice sends a\nliteral Ctrl+]; Ctrl+] then any other key sends both.\n"
         }
         "dump" => {
             "Usage: menel-cli dump ID [--seconds S] [--from-seq N]\n\nNon-interactive attach for scripts: writes the snapshot (if any) and the output bytes to\nstdout for S seconds (default 2) or until the session exits, then one stats line on stderr:\n  dump session=<id> snapshot=<yes|no> chunks=<n> bytes=<b> first_seq=<n|-> last_seq=<n|-> gaps=<n> exited=<code|no>\nchunks/bytes/first_seq/last_seq count Output chunks only (not the snapshot); gaps counts\ndetected sequence gaps. exited is the exit code, or killed/lost/unknown, or no.\n"
+        }
+        "screen" => {
+            "Usage: menel-cli screen ID [--lines N] [--json]\n\nPrints the screen of session ID as plain text, one line per terminal row, without escape\ncodes. --lines N prints the last N rows instead, scrollback included, up to 2000 (0, the\ndefault, is the visible screen). --json prints {\"session\",\"seq\",\"cols\",\"rows\",\"lines\"}.\n"
         }
         "send" => {
             "Usage: menel-cli send ID TEXT\n\nSends TEXT as input. Escapes: \\r \\n \\t \\\\ \\xHH. No newline is added: send 3 \"y\\r\".\n"
@@ -106,6 +115,9 @@ session is a declared one (started by `menel-cli up`, named by menel.toml).
         "git" => {
             "Usage: menel-cli git ID [--json]\n\nPrints the Git state of the folder of session ID, as the host sees it: branch (or\n`detached at <head>`), head, upstream, ahead, behind, changed, root and whether the worktree\nis linked or the main one. A debugging aid; switching branches is done in the MENEL window.\nExit 1 when the folder is not in a repository, the session has not reported its folder yet,\nor the host is too old for Git (--json prints `null` for the first two and exits 0).\n"
         }
+        "worktree" => {
+            "Usage: menel-cli worktree add ID --branch B [--base REF] [--reuse] [--json]\n\nAdds a Git worktree for branch B in the repository of session ID, in\n`<repo>.worktrees/<branch>` next to it, and prints its path. A branch that does not exist is\ncreated from --base. One that exists is refused unless --reuse is given: then its worktree\nis returned, or added if it has none, and --base is ignored. Nothing is overwritten or\ndeleted. --json prints {\"session\",\"branch\",\"base\",\"path\"}.\n"
+        }
         "shutdown" => {
             "Usage: menel-cli shutdown\n\nAsks the host to exit and waits until it closes the connection.\n"
         }
@@ -124,6 +136,9 @@ session is a declared one (started by `menel-cli up`, named by menel.toml).
         }
         "watch" => {
             "Usage: menel-cli watch [--seconds S] [--json] [--metrics]\n\nPrints one line per event until S seconds pass (default: until the host closes).\n--json prints NDJSON; --metrics also prints Metrics samples.\n"
+        }
+        "wait" => {
+            "Usage: menel-cli wait ID... [--until STATES] [--any] [--timeout SECS] [--json]\n\nBlocks until every session has reached one of STATES (with --any: the first one). A state\ncounts once reached, even if the session changes afterwards. STATES is a comma-separated\nlist of working, waiting, idle, done, failed and exited (default: waiting,idle,done,failed).\nThe state is the one of the session's agent (a running session without one is working); an\nended process is done with exit code 0 and failed otherwise, and also matches exited.\nA restarted session is followed to its new id. --timeout SECS gives up after SECS seconds.\nPrints `ID NAME STATE [exit=N]` per session, also on timeout; --json prints an array of\n{\"id\",\"name\",\"state\",\"exit_code\",\"reached\"}.\nExit 0 condition met, 1 error, 2 usage, 3 host not running, 4 timeout, 5 a session is gone\n(unknown, removed or lost).\n"
         }
         "up" => {
             "Usage: menel-cli up [PATH|NAME] [--json]\n\nPATH is a directory holding menel.toml or the file itself (default: .) or NAME\n(a workspace in <config>/workspaces/). Starts the host if it is not running and spawns every\ndeclared session that is not already running, parents first (a child opens as a sub-agent tab\nof its parent); the sessions join the project `<workspace>`. Prints SESSION ACTION ID with\nACTION started, running, failed: <message> or skipped: parent failed, preceded by `host started (pid N)` when it started the host.\n--json prints {\"host_started\":bool,\"sessions\":[{\"name\",\"action\",\"id\",\"error\"}]}.\nExit 0 if nothing failed, 1 if a session failed or was skipped, 2 for a usage or menel.toml error.\n"
@@ -336,6 +351,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
             crate::attach::attach(&host, session_id(&p.pos[0])?, io.err)
         }
         "dump" => cmd_dump(&host, rest, io),
+        "screen" => cmd_screen(&host, rest, io),
         "send" => cmd_send(&host, rest),
         "kill" => {
             let p = parse(name, rest, &[], &[])?;
@@ -366,6 +382,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
             c.list().map(|_| ()).map_err(CliError::from)
         }
         "git" => cmd_git(&host, rest, io),
+        "worktree" => crate::worktree::cmd_worktree(&host, rest, io),
         "shutdown" => cmd_shutdown(&host, rest),
         "start-host" => cmd_start_host(&host, rest, io),
         "agents" => match rest.first().map(String::as_str) {
@@ -400,6 +417,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
             c.list().map(|_| ()).map_err(CliError::from)
         }
         "watch" => cmd_watch(&host, rest, io),
+        "wait" => crate::wait::cmd_wait(&host, rest, io),
         "up" => crate::workspace::cmd_up(&host, rest, io),
         "down" => crate::workspace::cmd_down(&host, rest, io),
         "status" => crate::workspace::cmd_status(&host, rest, io),
@@ -585,11 +603,12 @@ fn cmd_ls(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
 // ----- spawn -----------------------------------------------------------------------------
 
 fn cmd_spawn(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
-    let p = parse(
+    let p = parse_multi(
         "spawn",
         args,
-        &[],
+        &["json"],
         &["name", "group", "parent", "wsl", "cwd", "cols", "rows"],
+        &["env"],
     )?;
     p.exact("spawn", 0)?;
     let Some((program, prog_args)) = p.rest.split_first() else {
@@ -608,6 +627,11 @@ fn cmd_spawn(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
     cols = p.num("cols")?.unwrap_or(cols);
     rows = p.num("rows")?.unwrap_or(rows);
     let parent = p.opt("parent").map(session_id).transpose()?;
+    let env = p
+        .multi("env")
+        .iter()
+        .map(|v| env_var(v))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut c = Client::connect(host, "menel-cli")?;
     let parent_info = match parent {
         Some(id) => {
@@ -625,10 +649,14 @@ fn cmd_spawn(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
         (None, Some(par)) => par.kind.clone(),
         (None, None) => SessionKind::Native,
     };
-    let cwd = p
-        .opt("cwd")
-        .map(str::to_string)
-        .or_else(|| parent_info.as_ref().and_then(|par| par.cwd.clone()));
+    // The parent's folder is a path in its own system: a child on another one starts in its
+    // default folder instead of failing with a path that does not exist there.
+    let cwd = p.opt("cwd").map(str::to_string).or_else(|| {
+        parent_info
+            .as_ref()
+            .filter(|par| par.kind == kind)
+            .and_then(|par| par.cwd.clone())
+    });
     let name = p.opt("name").map(str::to_string).unwrap_or_else(|| {
         program
             .rsplit(['/', '\\'])
@@ -642,24 +670,58 @@ fn cmd_spawn(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
         program: program.clone(),
         args: prog_args.to_vec(),
         cwd,
-        env: vec![],
+        env,
         size: Size { cols, rows },
         group: p.opt("group").map(str::to_string),
         parent,
         declared: false,
         color: None,
     };
-    c.send(ClientMsg::Spawn(spec))?;
+    let info = spawn_and_wait(&mut c, &spec)?.map_err(CliError::error)?;
+    if p.flag("json") {
+        put(io.out, &format!("{}\n", format::session_json(&info)))
+    } else {
+        put(io.out, &format!("{}\n", info.id.0))
+    }
+}
+
+fn env_var(arg: &str) -> Result<(String, String), CliError> {
+    match arg.split_once('=') {
+        Some((k, v)) if !k.is_empty() => Ok((k.to_string(), v.to_string())),
+        _ => Err(CliError::usage(format!("--env needs K=V, got `{arg}`"))),
+    }
+}
+
+/// Whether a `SessionCreated`, which every client receives, is the one `spec` asked for. Two
+/// requests with the same name, parent and project cannot be told apart.
+fn answers(info: &SessionInfo, spec: &SessionSpec) -> bool {
+    info.name == spec.name
+        && info.parent == spec.parent
+        // A child may inherit the project from its parent, and the host refuses any other.
+        && (spec.parent.is_some()
+            || info.group
+                == spec
+                    .group
+                    .as_deref()
+                    .and_then(|g| check_group_name(g).ok()))
+}
+
+/// Sends `Spawn` and waits for its `SessionCreated`; `Ok(Err(msg))` is a refusal by the host.
+pub(crate) fn spawn_and_wait(
+    c: &mut Client,
+    spec: &SessionSpec,
+) -> Result<Result<SessionInfo, String>, CliError> {
+    c.send(ClientMsg::Spawn(spec.clone()))?;
     loop {
         match c.recv(Duration::from_secs(30)) {
-            Recv::Msg((_, HostMsg::SessionCreated(info))) => {
-                return put(io.out, &format!("{}\n", info.id.0));
+            Recv::Msg((_, HostMsg::SessionCreated(info))) if answers(&info, spec) => {
+                return Ok(Ok(info));
             }
             Recv::Msg((_, HostMsg::Error { code, message })) => {
-                return Err(host_error(code, &message));
+                return Ok(Err(format!("{message} ({code:?})")));
             }
             Recv::Msg(_) => {}
-            Recv::Timeout => return Err(CliError::error("host did not answer Spawn")),
+            Recv::Timeout => return Ok(Err("host did not answer Spawn".into())),
             Recv::Closed => return Err(CliError::error("host closed the connection")),
         }
     }
@@ -770,6 +832,57 @@ fn cmd_dump(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
         n(last),
     );
     Ok(())
+}
+
+/// How long to wait for the host's `ScreenText` answer.
+const SCREEN_WAIT: Duration = Duration::from_secs(5);
+
+fn cmd_screen(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
+    let p = parse("screen", args, &["json"], &["lines"])?;
+    p.exact("screen", 1)?;
+    let session = session_id(&p.pos[0])?;
+    let lines: u32 = p.num("lines")?.unwrap_or(0);
+    let mut c = Client::connect(host, "menel-cli")?;
+    if !c.features().iter().any(|f| f == FEATURE_SCREEN) {
+        return Err(CliError::error("the host is too old for screen"));
+    }
+    c.send(ClientMsg::ScreenText { session, lines })?;
+    let deadline = Instant::now() + SCREEN_WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match c.recv(left) {
+            Recv::Msg((
+                _,
+                HostMsg::ScreenText {
+                    session: s,
+                    seq,
+                    cols,
+                    rows,
+                    lines,
+                },
+            )) if s == session => {
+                let out = if p.flag("json") {
+                    let v = json!({
+                        "session": s.0,
+                        "seq": seq,
+                        "cols": cols,
+                        "rows": rows,
+                        "lines": lines,
+                    });
+                    format!("{v}\n")
+                } else {
+                    lines.iter().map(|l| format!("{l}\n")).collect()
+                };
+                return put(io.out, &out);
+            }
+            Recv::Msg((_, HostMsg::Error { code, message })) => {
+                return Err(host_error(code, &message));
+            }
+            Recv::Msg(_) => {}
+            Recv::Timeout => return Err(CliError::error("the host did not answer in time")),
+            Recv::Closed => return Err(CliError::error("the host closed the connection")),
+        }
+    }
 }
 
 fn cmd_send(host: &str, args: &[String]) -> Result<(), CliError> {
@@ -1178,6 +1291,57 @@ mod tests {
         assert_eq!(p.rest, s(&["sh", "-c", "x"]));
         assert!(parse("ls", &s(&["--nope"]), &[], &[]).is_err());
         assert!(parse("dump", &s(&["--seconds"]), &[], &["seconds"]).is_err());
+    }
+
+    #[test]
+    fn spawn_answer_matches_name_parent_and_project() {
+        let spec = SessionSpec {
+            name: "a".into(),
+            kind: SessionKind::Native,
+            program: "sh".into(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+            size: Size { cols: 80, rows: 24 },
+            group: Some(" web ".into()),
+            parent: None,
+            declared: false,
+            color: None,
+        };
+        let info = SessionInfo {
+            id: SessionId(1),
+            name: "a".into(),
+            kind: SessionKind::Native,
+            state: SessionState::Running,
+            size: spec.size,
+            created_ms: 0,
+            pid: None,
+            last_seq: 0,
+            cwd: None,
+            group: Some("web".into()),
+            parent: None,
+            declared: false,
+            color: None,
+        };
+        assert!(answers(&info, &spec));
+        let other = |f: fn(&mut SessionInfo)| {
+            let mut i = info.clone();
+            f(&mut i);
+            answers(&i, &spec)
+        };
+        assert!(!other(|i| i.name = "b".into()));
+        assert!(!other(|i| i.group = None));
+        assert!(!other(|i| i.parent = Some(SessionId(9))));
+        let child = SessionSpec {
+            group: None,
+            parent: Some(SessionId(9)),
+            ..spec
+        };
+        let inherited = SessionInfo {
+            parent: Some(SessionId(9)),
+            ..info
+        };
+        assert!(answers(&inherited, &child));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # ADR-0011 — A Windows setup program for the first install
 
-- **Status:** Proposed
+- **Status:** Accepted (built in v0.1.1)
 - **Date:** 2026-12-06
 
 ## Context
