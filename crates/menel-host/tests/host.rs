@@ -862,6 +862,19 @@ fn is_output(line: &str, text: &str) -> bool {
     line.ends_with(text) && !line.contains("echo")
 }
 
+/// Polls the visible screen until a line holds `text` as output; returns that screen.
+fn wait_screen(c: &mut Client, session: SessionId, text: &str) -> (u64, Vec<String>) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (seq, lines) = screen_text(c, session, 0);
+        if lines.iter().any(|l| is_output(l, text)) {
+            return (seq, lines);
+        }
+        assert!(Instant::now() < deadline, "screen was {lines:?}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn screen_text_returns_the_screen_and_the_scrollback() {
     let host = Host::start("screen");
@@ -871,20 +884,16 @@ fn screen_text_returns_the_screen_and_the_scrollback() {
         session: info.id,
         from_seq: None,
     });
-    for i in 0..40 {
+    // The first output must not race the tty echo of the commands typed after it, or it shares
+    // a line with them; so the rest is typed once it is on screen.
+    c.input(info.id, &echo_cmd("screen-line-0"));
+    wait_screen(&mut c, info.id, "screen-line-0");
+    for i in 1..40 {
         c.input(info.id, &echo_cmd(&format!("screen-line-{i}")));
     }
     c.input(info.id, &echo_cmd("screen-done"));
 
-    let deadline = Instant::now() + WAIT;
-    let (seq, visible) = loop {
-        let (seq, lines) = screen_text(&mut c, info.id, 0);
-        if lines.iter().any(|l| is_output(l, "screen-done")) {
-            break (seq, lines);
-        }
-        assert!(Instant::now() < deadline, "screen was {lines:?}");
-        thread::sleep(Duration::from_millis(50));
-    };
+    let (seq, visible) = wait_screen(&mut c, info.id, "screen-done");
     assert!(seq > 0);
     assert_eq!(visible.len(), 24);
     assert!(
