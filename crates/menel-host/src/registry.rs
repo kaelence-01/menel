@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{
@@ -290,6 +290,27 @@ struct Client {
     tty: bool,
     /// `Hello.client`, for log lines about requests that end sessions.
     name: String,
+}
+
+/// The folder to show before the shell reports one: the spawn's `cwd` if it is absolute. A
+/// relative or `~` path is left out, since only the session's side knows what it resolves to.
+fn launch_cwd(kind: &SessionKind, cwd: Option<&str>) -> Option<String> {
+    let cwd = cwd?;
+    let absolute = match kind {
+        SessionKind::Wsl { .. } => cwd.starts_with('/'),
+        // Drive and UNC forms are accepted on any host: `Path` only knows them on Windows.
+        SessionKind::Native => Path::new(cwd).is_absolute() || is_windows_absolute(cwd),
+    };
+    absolute.then(|| cwd.to_owned())
+}
+
+fn is_windows_absolute(path: &str) -> bool {
+    let drive = matches!(path.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic());
+    let unc = path
+        .strip_prefix(r"\\")
+        .and_then(|rest| rest.split_once('\\'))
+        .is_some_and(|(server, _)| !server.is_empty());
+    drive || unc
 }
 
 /// `session 12 "api"`, for log lines.
@@ -1021,7 +1042,7 @@ impl Core {
             created_ms: now_ms(),
             pid: None,
             last_seq: 0,
-            cwd: None,
+            cwd: launch_cwd(&spec.kind, spec.cwd.as_deref()),
             group: spec.group.clone(),
             parent: spec.parent,
             declared: spec.declared,
@@ -1680,6 +1701,49 @@ fn kill_in_background(handle: Arc<dyn SessionHandle>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_cwd_keeps_only_absolute_folders() {
+        let wsl = SessionKind::Wsl {
+            distro: "Debian".into(),
+        };
+        let native = SessionKind::Native;
+        let cases = [
+            (&wsl, "/", true),
+            (&wsl, "/home/u/a b", true),
+            (&wsl, "~", false),
+            (&wsl, "~/x", false),
+            (&wsl, "web", false),
+            (&wsl, r"C:\proj", false),
+            (&wsl, "", false),
+            (&native, r"C:\", true),
+            (&native, "C:/src", true),
+            (&native, r"d:\a b", true),
+            (&native, r"\\server\share", true),
+            (&native, r"\\server\", true),
+            (&native, r"\\", false),
+            (&native, "C:", false),
+            (&native, "C:src", false),
+            (&native, "1:/x", false),
+            (&native, "~/x", false),
+            (&native, "./x", false),
+            (&native, "web", false),
+            (&native, "", false),
+        ];
+        for (kind, cwd, kept) in cases {
+            assert_eq!(
+                launch_cwd(kind, Some(cwd)),
+                kept.then(|| cwd.to_owned()),
+                "{kind:?} {cwd:?}"
+            );
+        }
+        // `/x` is absolute for a Unix host only.
+        assert_eq!(
+            launch_cwd(&native, Some("/x")).is_some(),
+            Path::new("/x").is_absolute()
+        );
+        assert_eq!(launch_cwd(&native, None), None);
+    }
 
     #[test]
     fn bell_due_follows_the_interval() {

@@ -1320,7 +1320,7 @@ fn working_dir_reports_broadcast_only_on_change() {
     let host = Host::start("cwd");
     let mut a = host.client("a");
     // The pause lets `SessionCreated` go out before the first report: under load the host could
-    // otherwise read the OSC 7 first and create the session with a cwd already set.
+    // otherwise read the OSC 7 first and create the session with the reported cwd.
     let script = concat!(
         "sleep 1; ",
         r"printf '\033]7;file://h/tmp/a%%20b\007'; ",
@@ -1337,7 +1337,7 @@ fn working_dir_reports_broadcast_only_on_change() {
         HostMsg::Error { message, .. } => panic!("spawn failed: {message}"),
         _ => None,
     });
-    assert_eq!(info.cwd, None);
+    assert_eq!(info.cwd.as_deref(), Some("/"));
     let next_cwd = |a: &Client| {
         a.expect(|m| match m {
             HostMsg::SessionCwd { session, cwd } if *session == info.id => Some(cwd.clone()),
@@ -1349,6 +1349,22 @@ fn working_dir_reports_broadcast_only_on_change() {
     let listed = a.list();
     let s = listed.iter().find(|s| s.id == info.id).unwrap();
     assert_eq!(s.cwd.as_deref(), Some("/tmp/c"));
+}
+
+#[test]
+fn session_cwd_is_the_absolute_launch_folder_until_reported() {
+    let host = Host::start("launch-cwd");
+    let mut a = host.client("a");
+    let absolute = std::env::temp_dir().to_string_lossy().into_owned();
+    for (cwd, shown) in [(absolute.as_str(), Some(absolute.as_str())), (".", None)] {
+        let mut spec = shell_spec("launch-cwd");
+        spec.cwd = Some(cwd.into());
+        let info = a.try_spawn(spec).expect("spawn");
+        assert_eq!(info.cwd.as_deref(), shown);
+        let listed = a.list();
+        let s = listed.iter().find(|s| s.id == info.id).unwrap();
+        assert_eq!(s.cwd.as_deref(), shown);
+    }
 }
 
 #[test]
