@@ -154,11 +154,18 @@ menel-cli worktree add ID --branch B [--base REF] [--reuse] [--json]
 - **New branch** (`base` given):
   - The host runs `git worktree add -b <branch> <path> <base>`, without `--force`.
   - It checks `<base>` with `git rev-parse --verify <base>^{commit}` first.
-  - If `<branch>` already exists, it answers `GitErrorKind::BranchExists` (new, at the end).
-  - If `<path>` already exists, it answers `GitErrorKind::PathExists { path }` (new).
+  - If `<branch>` already exists, it answers `GitErrorKind::BranchExists` (new, at the end). A
+    branch that exists only on a remote counts too: `-b` would start a diverging local one.
+  - If `<path>` already exists, it answers `GitErrorKind::PathExists { path }` (new). An empty
+    folder counts too.
+    - The host checks the folder before running git, with `git -C <path> rev-parse`, so the check
+      also works for a WSL folder.
+    - `git worktree add -b` creates the branch before it looks at the folder (git 2.43), so a
+      folder git finds taken would leave the new branch behind.
+  - Without `base`, a branch that does not exist answers `NotFound`, as before.
 - **`reuse`:**
   - If the branch exists, it is checked out in the new worktree (today's `GitWorktree`).
-  - If it already has a worktree at `<path>`, that path is returned.
+  - If it already has a worktree, wherever it is, that path is returned.
   - A folder at `<path>` that is not that branch's worktree is always an error.
   - Nothing is ever overwritten, reset or deleted.
 - The new error kinds are only sent in answer to `GitWorktreeAdd`. An older client never asks

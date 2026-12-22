@@ -47,6 +47,8 @@ Commands:
   forget ID                        remove a finished session from the host
   rename ID NAME                   give a session a new name
   git ID [--json]                  show the Git state of a session's folder
+  worktree add ID --branch B [--base REF] [--reuse] [--json]
+                                   add a worktree in a session's repository, print its path
   shutdown                         ask the host to exit
   start-host [--json]              start the host in the background if it is not running
   agents [--json]                  list detected agents
@@ -112,6 +114,9 @@ session is a declared one (started by `menel-cli up`, named by menel.toml).
         }
         "git" => {
             "Usage: menel-cli git ID [--json]\n\nPrints the Git state of the folder of session ID, as the host sees it: branch (or\n`detached at <head>`), head, upstream, ahead, behind, changed, root and whether the worktree\nis linked or the main one. A debugging aid; switching branches is done in the MENEL window.\nExit 1 when the folder is not in a repository, the session has not reported its folder yet,\nor the host is too old for Git (--json prints `null` for the first two and exits 0).\n"
+        }
+        "worktree" => {
+            "Usage: menel-cli worktree add ID --branch B [--base REF] [--reuse] [--json]\n\nAdds a Git worktree for branch B in the repository of session ID, in\n`<repo>.worktrees/<branch>` next to it, and prints its path. A branch that does not exist is\ncreated from --base. One that exists is refused unless --reuse is given: then its worktree\nis returned, or added if it has none, and --base is ignored. Nothing is overwritten or\ndeleted. --json prints {\"session\",\"branch\",\"base\",\"path\"}.\n"
         }
         "shutdown" => {
             "Usage: menel-cli shutdown\n\nAsks the host to exit and waits until it closes the connection.\n"
@@ -377,6 +382,7 @@ fn run_inner(args: &[String], io: &mut Io) -> Result<(), CliError> {
             c.list().map(|_| ()).map_err(CliError::from)
         }
         "git" => cmd_git(&host, rest, io),
+        "worktree" => crate::worktree::cmd_worktree(&host, rest, io),
         "shutdown" => cmd_shutdown(&host, rest),
         "start-host" => cmd_start_host(&host, rest, io),
         "agents" => match rest.first().map(String::as_str) {

@@ -60,9 +60,15 @@ pub enum GitErrorKind {
     Timeout,
     /// Any other git failure; `message` has git's own text.
     Failed,
+    /// Only sent in answer to `GitWorktreeAdd`.
+    BranchExists,
+    /// The folder for the new worktree is taken. Only sent in answer to `GitWorktreeAdd`.
+    PathExists {
+        path: String,
+    },
 }
 
-/// Failure of `GitSwitch` or `GitWorktree`.
+/// Failure of `GitSwitch`, `GitWorktree` or `GitWorktreeAdd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitError {
     pub kind: GitErrorKind,

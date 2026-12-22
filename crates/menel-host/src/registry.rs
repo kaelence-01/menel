@@ -28,9 +28,9 @@ use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
 use menel_ipc::msg::git::{GitError, GitErrorKind};
 use menel_ipc::msg::{
     BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART,
-    FEATURE_SCREEN, HostMsg, MAX_SCREEN_LINES, MetricsScope, PROTOCOL_VERSION, ProjectColor,
-    SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size, WSL_LOGIN_SHELL,
-    check_group_name, check_session_name,
+    FEATURE_SCREEN, FEATURE_WORKTREE_ADD, HostMsg, MAX_SCREEN_LINES, MetricsScope,
+    PROTOCOL_VERSION, ProjectColor, SessionId, SessionInfo, SessionKind, SessionSpec, SessionState,
+    Size, WSL_LOGIN_SHELL, check_group_name, check_session_name,
 };
 use menel_ipc::transport::Connection;
 
@@ -600,6 +600,7 @@ impl Core {
                             FEATURE_ADOPT.into(),
                             FEATURE_RESTART.into(),
                             FEATURE_SCREEN.into(),
+                            FEATURE_WORKTREE_ADD.into(),
                         ],
                     },
                 );
@@ -678,6 +679,17 @@ impl Core {
             }
             ClientMsg::Restart { session } => self.restart(id, session),
             ClientMsg::ScreenText { session, lines } => self.screen_text(id, session, lines),
+            ClientMsg::GitWorktreeAdd {
+                session,
+                branch,
+                base,
+                reuse,
+            } => self.git_change(id, session, |client| Job::WorktreeAdd {
+                client,
+                branch,
+                base,
+                reuse,
+            }),
         }
     }
 
@@ -1601,7 +1613,9 @@ impl Core {
                     self.deliver(c, no_branches(id));
                 }
             }
-            Job::Switch { client, .. } | Job::Worktree { client, .. } => self.deliver(
+            Job::Switch { client, .. }
+            | Job::Worktree { client, .. }
+            | Job::WorktreeAdd { client, .. } => self.deliver(
                 client,
                 HostMsg::GitDone {
                     session: id,
@@ -1650,7 +1664,12 @@ impl Core {
                     );
                 }
             }
-            (Job::Switch { client, .. } | Job::Worktree { client, .. }, Outcome::Done(result)) => {
+            (
+                Job::Switch { client, .. }
+                | Job::Worktree { client, .. }
+                | Job::WorktreeAdd { client, .. },
+                Outcome::Done(result),
+            ) => {
                 s.git.invalidate();
                 s.git.push_status_first();
                 self.deliver(
