@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude:orchestrator, claude-sonnet:implementer
 pr: pending
-version: unreleased
+version: v0.5.0
 ---
 
 # Agent runs ADR and `menel-cli wait` (R1)

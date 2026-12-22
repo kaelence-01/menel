@@ -5,7 +5,7 @@ type: docs
 author: Marcos Ramos
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.5.0
 ---
 
 # Close V1: the feature demo shows the current build
