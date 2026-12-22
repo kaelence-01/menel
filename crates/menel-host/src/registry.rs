@@ -28,8 +28,9 @@ use menel_core::{AlacrittyEngine, EngineEvent, TerminalEngine};
 use menel_ipc::msg::git::{GitError, GitErrorKind};
 use menel_ipc::msg::{
     BELL_MIN_INTERVAL_MS, ClientMsg, ErrorCode, FEATURE_ADOPT, FEATURE_GIT, FEATURE_RESTART,
-    HostMsg, MetricsScope, PROTOCOL_VERSION, ProjectColor, SessionId, SessionInfo, SessionKind,
-    SessionSpec, SessionState, Size, WSL_LOGIN_SHELL, check_group_name, check_session_name,
+    FEATURE_SCREEN, HostMsg, MAX_SCREEN_LINES, MetricsScope, PROTOCOL_VERSION, ProjectColor,
+    SessionId, SessionInfo, SessionKind, SessionSpec, SessionState, Size, WSL_LOGIN_SHELL,
+    check_group_name, check_session_name,
 };
 use menel_ipc::transport::Connection;
 
@@ -577,6 +578,7 @@ impl Core {
                             FEATURE_GIT.into(),
                             FEATURE_ADOPT.into(),
                             FEATURE_RESTART.into(),
+                            FEATURE_SCREEN.into(),
                         ],
                     },
                 );
@@ -654,6 +656,7 @@ impl Core {
                 self.git_change(id, session, |client| Job::Worktree { client, branch })
             }
             ClientMsg::Restart { session } => self.restart(id, session),
+            ClientMsg::ScreenText { session, lines } => self.screen_text(id, session, lines),
         }
     }
 
@@ -1189,6 +1192,37 @@ impl Core {
             "{label}: kill requested by client {client} ({})",
             self.client_name(client)
         );
+    }
+
+    fn screen_text(&mut self, client: ClientId, id: SessionId, lines: u32) {
+        let Some(s) = self.sessions.get(&id) else {
+            return self.deliver(
+                client,
+                err(ErrorCode::UnknownSession, format!("no session {}", id.0)),
+            );
+        };
+        let Some(engine) = &s.engine else {
+            return self.deliver(
+                client,
+                err(
+                    ErrorCode::BadRequest,
+                    "the session's screen is no longer retained (lost, or finished long ago)",
+                ),
+            );
+        };
+        let (cols, rows) = engine.size();
+        let max = match lines {
+            0 => usize::from(rows),
+            n => n.min(MAX_SCREEN_LINES) as usize,
+        };
+        let msg = HostMsg::ScreenText {
+            session: id,
+            seq: s.info.last_seq,
+            cols,
+            rows,
+            lines: engine.tail_text(max),
+        };
+        self.deliver(client, msg);
     }
 
     fn attach(&mut self, client: ClientId, id: SessionId, from_seq: Option<u64>) {

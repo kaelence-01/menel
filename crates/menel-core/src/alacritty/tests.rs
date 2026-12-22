@@ -750,3 +750,15 @@ fn osc52_copy_over_the_limit_is_dropped() {
     e.feed(format!("\x1b]52;c;{payload}\x07").as_bytes());
     assert_eq!(clipboard_stores(&mut e).len(), 1);
 }
+
+#[test]
+fn tail_text_reaches_into_the_scrollback() {
+    let mut e = AlacrittyEngine::new(20, 3);
+    e.feed(b"one\r\ntwo\r\n\x1b[31mthree\x1b[0m  \r\nfour\r\na\tb");
+    assert_eq!(e.tail_text(2), ["four", "a       b"]);
+    assert_eq!(e.tail_text(4), ["two", "three", "four", "a       b"]);
+    assert_eq!(e.tail_text(99).len(), 5);
+    assert!(e.tail_text(0).is_empty());
+    e.scroll_display(2);
+    assert_eq!(e.tail_text(1), ["a       b"]);
+}

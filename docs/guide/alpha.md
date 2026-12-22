@@ -124,6 +124,7 @@ becomes `/home/x`).
 | `menel-cli git <id> [--json]` | Shows the Git state (branch, upstream, ahead/behind, changes) of a session's folder |
 | `menel-cli spawn --name <n> --parent <id> [--env K=V]... [--json] -- <program>` | Opens a program as a child tab of `<id>`; `--json` prints the new session |
 | `menel-cli wait <id>... [--until STATES] [--any] [--timeout S] [--json]` | Waits until the sessions reach a state (`working`, `waiting`, `idle`, `done`, `failed`, `exited`; default `waiting,idle,done,failed`). Exit 4 on timeout, 5 when a session is gone |
+| `menel-cli screen <id> [--lines N] [--json]` | Prints a session's screen as plain text, without escape codes; `--lines N` gives the last N rows, scrollback included (up to 2000) |
 
 MENEL remembers the files it opened (`--workspace` included) in `ui-state.toml`, up to 20, and
 forgets those that are gone.
