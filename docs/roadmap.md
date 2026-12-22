@@ -111,7 +111,7 @@ Agents still run in it as ordinary programs, and the calibration tooling stays i
 - [ ] Agent runs ([ADR-0023](adr/0023-agent-runs.md)):
   - [x] R1 `menel-cli wait`, `spawn --json --env`, the matched `SessionCreated`
   - [x] R2 `menel-cli screen` (`FEATURE_SCREEN`)
-  - [ ] R3 `ls` CWD falls back to the launch folder
+  - [x] R3 `ls` CWD falls back to the launch folder
   - [ ] R4 `worktree add` from a new branch (`FEATURE_WORKTREE_ADD`)
   - [ ] R5 launch templates (`[agent_template.<name>]`)
   - [ ] R6 `menel-cli run`, the task file and `RunInfo` (`FEATURE_RUNS`), `wait --file`

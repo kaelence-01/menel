@@ -262,8 +262,10 @@ find them by it. From a shell: `menel-cli rename <id> <name>`.
 The pane header shows the folder the shell is in (`~/kaelence/menel`), and the palette offers
 **New session here** to open another session with the same kind of shell in that folder. MENEL
 learns the folder from the shell itself, which reports it at every prompt (OSC 7, or OSC 9;9 on
-Windows). Until a shell reports one, the header shows the session kind (`wsl`, `native`) as
-before. `menel-cli ls` shows the folder too, and `menel-cli watch` prints `session_cwd` when it
+Windows). Until it reports one, MENEL uses the folder the session was started in when that
+path is absolute (`--cwd`, `menel.toml`, **New session here**). A program that never reports,
+such as an agent, keeps that folder. Otherwise the header shows the session kind (`wsl`,
+`native`). `menel-cli ls` shows the folder too, and `menel-cli watch` prints `session_cwd` when it
 changes.
 
 fish reports the folder on its own. The other shells need one addition to their startup file:

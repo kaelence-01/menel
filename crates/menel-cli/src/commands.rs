@@ -84,7 +84,7 @@ fn command_help(cmd: &str) -> Option<&'static str> {
             "Usage: menel-cli ls [--json]\n\nLists sessions: id, name, kind (native | wsl:<distro>), state, size, pid, agents and\nthe last CPU% and RSS (CPU% needs two metrics samples, waited for up to 1.5 s).\n--json prints one JSON array.\n"
         }
         "spawn" => {
-            "Usage: menel-cli spawn [--name N] [--group G] [--parent ID] [--wsl DISTRO] [--cwd DIR] [--cols C] [--rows R] [--env K=V]... [--json] -- PROGRAM [ARGS...]\n\nStarts a session and prints only its id. Default size 120x32, or the current terminal size\nwhen stdout is a terminal. Exit 1 with the host's message when the spawn fails.\n--env K=V adds an environment variable and may be repeated. --json prints the created session\nas one JSON object instead of the id.\n--group G puts the session in project G.\n--parent ID opens the session as a sub-agent tab of ID: same project, and by default the same\nkind and current folder. Agents use `--parent \"$MENEL_SESSION_ID\"`; from WSL call\n`menel-cli.exe` and pass the variable explicitly.\n"
+            "Usage: menel-cli spawn [--name N] [--group G] [--parent ID] [--wsl DISTRO] [--cwd DIR] [--cols C] [--rows R] [--env K=V]... [--json] -- PROGRAM [ARGS...]\n\nStarts a session and prints only its id. Default size 120x32, or the current terminal size\nwhen stdout is a terminal. Exit 1 with the host's message when the spawn fails.\n--env K=V adds an environment variable and may be repeated. --json prints the created session\nas one JSON object instead of the id.\n--group G puts the session in project G.\n--parent ID opens the session as a sub-agent tab of ID: same project, and by default the same\nkind and folder (the folder only when the kind is the same). Agents use `--parent \"$MENEL_SESSION_ID\"`; from WSL call\n`menel-cli.exe` and pass the variable explicitly.\n"
         }
         "attach" => {
             "Usage: menel-cli attach ID\n\nInteractive attach (needs a terminal). Detach with Ctrl+] then d. Ctrl+] twice sends a\nliteral Ctrl+]; Ctrl+] then any other key sends both.\n"
@@ -643,10 +643,14 @@ fn cmd_spawn(host: &str, args: &[String], io: &mut Io) -> Result<(), CliError> {
         (None, Some(par)) => par.kind.clone(),
         (None, None) => SessionKind::Native,
     };
-    let cwd = p
-        .opt("cwd")
-        .map(str::to_string)
-        .or_else(|| parent_info.as_ref().and_then(|par| par.cwd.clone()));
+    // The parent's folder is a path in its own system: a child on another one starts in its
+    // default folder instead of failing with a path that does not exist there.
+    let cwd = p.opt("cwd").map(str::to_string).or_else(|| {
+        parent_info
+            .as_ref()
+            .filter(|par| par.kind == kind)
+            .and_then(|par| par.cwd.clone())
+    });
     let name = p.opt("name").map(str::to_string).unwrap_or_else(|| {
         program
             .rsplit(['/', '\\'])
