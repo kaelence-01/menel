@@ -256,7 +256,7 @@ is `crates/menel/src/view/settings.rs` (the tab, the tree and the Updates sectio
   Workspaces* land on Workspaces. Every old route lands there too: *Edit workspace…* and a
   project's `⋯` open the workspace selected, and *New workspace…*, *New workspace in folder…*,
   *Save as workspace…* and *Add to workspace…* start or open their workspace in the section
-  instead of a sheet.
+  instead of a sheet. *Delete workspace…* opens its workspace there with the question asked.
   - *New workspace…* asks for a name and starts `<name>.toml` in the workspaces folder, with the
     focused tab's folder as root. *New workspace in folder…* opens the folder's `menel.toml` or
     starts one there. *Save as workspace…* asks for a name and fills the form from the open
@@ -324,6 +324,24 @@ Three columns: the tree, the form and the live TOML.
   `Esc` cancels. From the keyboard, the *Parent* select makes the same change, and with the tree
   focused `Alt+→` nests the selected session under the one above it and `Alt+←` moves it up one
   level.
+- **Deleting.** **Delete workspace…**, a text button at the bottom of the workspace's form (the
+  header row), and the palette entry of the same name, which lists the known workspaces and
+  opens the picked one with the question already asked. A workspace without a file yet has no
+  button. The question is a card like *Discard changes?*, titled *Delete workspace "<name>"?*,
+  with **Delete** (`Enter`) and **Cancel** (`Esc`).
+  - A file in the workspaces folder goes to the system trash (*The file goes to the Recycle Bin.*
+    on Windows, *…to the trash.* elsewhere), so it can be recovered.
+  - A file outside it is only removed from the list (*MENEL forgets it. <path> stays on disk.*).
+    The switch *Also delete menel.toml*, off, sends it to the trash too.
+  - With unsaved changes it adds *Unsaved changes are lost.*
+  - With running or booting sessions in the workspace's project, the switch *Stop its N running
+    sessions*, on, kills them and removes them once they end; the workspace's sessions that
+    had already ended are removed too. Off, they keep running.
+  - The work runs on a worker thread. On success the tree reloads, the form closes and a banner
+    says *Workspace "<name>" deleted* or *…removed from the list*. On failure a banner gives the
+    reason (*Could not move <file> to the Recycle Bin: …*) and the list and the sessions stay as
+    they were. Where there is no trash, such as a network share on Windows, the file is left in
+    place.
 - **Saving** runs on a worker thread: the footer shows *Saving…* and the tab takes no input until
   it ends. A write goes through `toml_edit`, keeps comments, order and the kept keys, and is
   atomic. When the file changed on disk since it was read, the footer says *menel.toml changed on

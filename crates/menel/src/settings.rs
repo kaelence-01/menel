@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use menel_ipc::msg::{ProjectColor, SessionInfo, SessionState};
 
 use crate::config_edit::{ConfigDoc, Saved};
+use crate::delete;
 use crate::editor::{Editor, Place};
 use crate::editor_io::Known;
 use crate::general::GeneralForm;
 use crate::view::vm::{
-    GeneralState, SettingsView, TomlPanel, TreeDrag, TreeZone, UpdateView, UpdatesFocus,
-    UpdatesView, WorkspaceRow, WorkspacesView,
+    DeleteSwitch, DeleteView, GeneralState, SettingsView, TomlPanel, TreeDrag, TreeZone,
+    UpdateView, UpdatesFocus, UpdatesView, WorkspaceRow, WorkspacesView,
 };
 
 pub use crate::view::vm::SettingsSection as Section;
@@ -85,6 +86,9 @@ pub struct Settings {
     known: Vec<Known>,
     editor: Option<Editor>,
     discard: Option<Discard>,
+    delete: Option<delete::Ask>,
+    /// The file a worker is deleting: its form takes no input, so no save writes it back.
+    deleting: Option<PathBuf>,
     /// First line of the TOML panel shown.
     toml_scroll: usize,
     /// The panel must bring the selected session's block into view before the next frame.
@@ -112,6 +116,8 @@ impl Settings {
             known: Vec::new(),
             editor: None,
             discard: None,
+            delete: None,
+            deleting: None,
             toml_scroll: 0,
             reveal: true,
             updates_focus: None,
@@ -243,7 +249,8 @@ impl Settings {
     /// is under way and it stays.
     pub fn request_close(&mut self) -> bool {
         self.close_dropdown();
-        if self.is_saving() {
+        self.delete = None;
+        if self.is_saving() || self.is_deleting() {
             return false;
         }
         if self.is_dirty() || self.general.as_ref().is_some_and(GeneralForm::is_dirty) {
@@ -254,7 +261,8 @@ impl Settings {
     }
 
     pub fn request_open(&mut self) -> Route {
-        if self.is_saving() {
+        self.delete = None;
+        if self.is_saving() || self.is_deleting() {
             Route::Busy
         } else if self.is_dirty() {
             self.discard = Some(Discard::Replace);
@@ -265,6 +273,9 @@ impl Settings {
     }
 
     pub fn set_section(&mut self, section: Section) {
+        if section != self.section {
+            self.delete = None;
+        }
         self.section = section;
         self.close_dropdown();
     }
@@ -335,6 +346,7 @@ impl Settings {
 
     pub fn set_editor(&mut self, editor: Option<Editor>) {
         self.editor = editor;
+        self.delete = None;
         self.toml_scroll = 0;
         self.reveal = true;
     }
@@ -354,6 +366,69 @@ impl Settings {
     /// Closes the question and says what it was about.
     pub fn answer(&mut self) -> Option<Discard> {
         self.discard.take()
+    }
+
+    /// Opens the delete confirmation for the workspace of the form; `home` is the folder of
+    /// workspaces. Does nothing while the form has no file to delete.
+    pub fn ask_delete(&mut self, os: &str, home: Option<&Path>) {
+        let Some(ed) = self.editor.as_ref().filter(|e| e.can_delete()) else {
+            return;
+        };
+        if self.discard.is_some() || self.deleting.is_some() {
+            return;
+        }
+        let in_home = delete::in_home(os, ed.path(), home);
+        self.delete = Some(delete::Ask::new(
+            ed.path().to_path_buf(),
+            ed.saved_name().to_owned(),
+            in_home,
+        ));
+        self.close_dropdown();
+    }
+
+    pub fn asking_delete(&self) -> Option<&delete::Ask> {
+        self.delete.as_ref()
+    }
+
+    pub fn toggle_delete(&mut self, which: DeleteSwitch) {
+        if let Some(a) = self.delete.as_mut() {
+            match which {
+                DeleteSwitch::File => a.delete_file = !a.delete_file,
+                DeleteSwitch::Sessions => a.stop_sessions = !a.stop_sessions,
+            }
+        }
+    }
+
+    pub fn cancel_delete(&mut self) {
+        self.delete = None;
+    }
+
+    /// Closes the confirmation with "Delete": what the worker has to do.
+    pub fn confirm_delete(&mut self) -> Option<delete::Ask> {
+        let ask = self.delete.take()?;
+        self.deleting = Some(ask.path.clone());
+        Some(ask)
+    }
+
+    /// The form's file is being deleted.
+    pub fn is_deleting(&self) -> bool {
+        self.deleting.is_some()
+    }
+
+    /// The worker answered. On success the file leaves the tree, and its form closes; returns
+    /// whether it did.
+    pub fn finish_delete(&mut self, done: &delete::Done) -> bool {
+        self.deleting = None;
+        if done.result.is_err() {
+            return false;
+        }
+        let path = &done.ask.path;
+        self.known.retain(|k| k.path != *path);
+        let open = self.editor.as_ref().is_some_and(|e| e.path() == path);
+        if open {
+            self.set_editor(None);
+        }
+        open
     }
 
     /// The workspaces of the tree: the known ones, then the open one when it has no file in the
@@ -499,6 +574,16 @@ impl Settings {
             section: self.section,
             update_available,
             discard: self.discard.is_some(),
+            delete: self.delete.as_ref().map(|a| {
+                let running = running_in(infos, &a.name);
+                DeleteView {
+                    name: a.name.clone(),
+                    file_note: a.file_note(std::env::consts::OS),
+                    unsaved: self.is_dirty(),
+                    delete_file: (!a.in_home).then_some(a.delete_file),
+                    stop_sessions: (running > 0).then_some((running, a.stop_sessions)),
+                }
+            }),
             workspaces: WorkspacesView {
                 rows,
                 open,
@@ -801,6 +886,53 @@ command = ["cargo", "watch"]
         s.editor_mut().unwrap().insert_text("x");
         assert!(s.is_dirty());
         s
+    }
+
+    #[test]
+    fn deleting_is_asked_only_for_a_file_and_closes_its_form_on_success() {
+        let mut s = Settings::new(Section::Workspaces);
+        open_new(&mut s);
+        s.ask_delete("linux", Some(Path::new("/h")));
+        assert!(s.asking_delete().is_none(), "a new workspace has no file");
+
+        let (dir, mut s) = tree_settings();
+        let path = dir.join("tree.toml");
+        s.ask_delete("linux", Some(&dir));
+        let ask = s.asking_delete().unwrap();
+        assert!(ask.in_home && ask.stop_sessions && !ask.delete_file);
+        let v = s.view(true, &[], false, &colour).delete.unwrap();
+        assert_eq!(
+            (v.delete_file, v.stop_sessions, v.unsaved),
+            (None, None, false)
+        );
+        s.cancel_delete();
+
+        s.ask_delete("linux", Some(Path::new("/elsewhere")));
+        s.toggle_delete(DeleteSwitch::File);
+        let name = s.asking_delete().unwrap().name.clone();
+        let infos = [info("a", Some(&name), SessionState::Running, true)];
+        let v = s.view(true, &infos, false, &colour).delete.unwrap();
+        assert_eq!(v.delete_file, Some(true));
+        assert_eq!(v.stop_sessions, Some((1, true)));
+
+        let ask = s.confirm_delete().unwrap();
+        assert!(s.is_deleting() && !s.request_close());
+        assert_eq!(s.request_open(), Route::Busy);
+        let mut done = delete::Done {
+            ask,
+            result: Err("no".into()),
+        };
+        assert!(!s.finish_delete(&done));
+        assert!(
+            s.editor().is_some() && !s.is_deleting(),
+            "a failure keeps it"
+        );
+        done.result = Ok(());
+        s.set_known(vec![known("tree", &path.display().to_string())]);
+        assert!(s.finish_delete(&done));
+        assert!(s.editor().is_none());
+        assert_eq!(s.row_path(0), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

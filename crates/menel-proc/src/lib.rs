@@ -13,8 +13,10 @@ use std::io;
 
 pub mod exec;
 pub mod platform;
+mod trash;
 pub mod wsl_guest;
 
+pub use self::trash::move_to_trash;
 pub use exec::{ExecOutput, git_command, run_limited};
 pub use platform::{
     attach_parent_console, detach_background, hide_console_window, open_url, wsl_distros,

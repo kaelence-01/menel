@@ -16,13 +16,13 @@ use crate::palette::Palette;
 use crate::settings::session_block_lines;
 use crate::state;
 use crate::view::vm::{
-    AttentionRow, CPU_HISTORY, CaptionKind, ChoiceView, Dot, DropdownView, EditorField, EditorView,
-    FieldProblem, GeneralField, GeneralState, GeneralView, GitChip, HostStatus, PaletteItem,
-    PaletteView, PaneView, ProjectForm, ProjectView, ReleaseInfo, ResourceRow, RestartFields,
-    SessionForm, SessionItem, SessionRow, SettingsSection, SettingsView, StatusKind, StatusLine,
-    TabBarView, TabView, TitleBarView, TomlPanel, TreeDrag, TreeZone, UpdateState, UpdateView,
-    UpdatesFocus, UpdatesView, ViewConfig, ViewModel, WorkspaceRow, WorkspacesView, monogram,
-    session_label,
+    AttentionRow, CPU_HISTORY, CaptionKind, ChoiceView, DeleteView, Dot, DropdownView, EditorField,
+    EditorView, FieldProblem, GeneralField, GeneralState, GeneralView, GitChip, HostStatus,
+    PaletteItem, PaletteView, PaneView, ProjectForm, ProjectView, ReleaseInfo, ResourceRow,
+    RestartFields, SessionForm, SessionItem, SessionRow, SettingsSection, SettingsView, StatusKind,
+    StatusLine, TabBarView, TabView, TitleBarView, TomlPanel, TreeDrag, TreeZone, UpdateState,
+    UpdateView, UpdatesFocus, UpdatesView, ViewConfig, ViewModel, WorkspaceRow, WorkspacesView,
+    monogram, session_label,
 };
 use crate::view::{self, pane_rects};
 
@@ -68,6 +68,8 @@ enum SceneKind {
     MainStack,
     /// The Settings form with the session's Shell list open.
     SettingsSelect,
+    /// The confirmation before a workspace is deleted, with both switches.
+    SettingsDelete,
     TitleBar(TitleScene),
 }
 
@@ -184,6 +186,10 @@ const SCENES: &[(&str, SceneKind)] = &[
     ("window-main-stack", SceneKind::MainStack),
     ("window-settings-disabled", SceneKind::SettingsDisabled),
     ("window-settings-focus", SceneKind::SettingsFocus),
+    (
+        "window-settings-delete-workspace",
+        SceneKind::SettingsDelete,
+    ),
 ];
 
 /// Scale and file-name suffix of each rendering of a scene.
@@ -238,6 +244,7 @@ fn render_all(dir: &Path) -> Result<(), String> {
                 SceneKind::MainStack => Some(main_stack_scene(&cfg, w, h, &theme)),
                 SceneKind::SettingsDisabled => Some(settings_checking_scene(&cfg, w, h, &theme)),
                 SceneKind::SettingsFocus => Some(settings_focus_scene(&cfg, w, h, &theme)),
+                SceneKind::SettingsDelete => Some(settings_delete_scene(&cfg, w, h, &theme)),
                 SceneKind::Workspace => Some(workspace_scene(&cfg, w, h, &theme, false)),
                 SceneKind::WorkspaceError => Some(workspace_scene(&cfg, w, h, &theme, true)),
                 SceneKind::Settings => {
@@ -1004,6 +1011,7 @@ fn settings_of(section: SettingsSection, workspaces: WorkspacesView) -> Settings
         section,
         update_available: true,
         discard: false,
+        delete: None,
         workspaces,
         updates: UpdatesView::default(),
         general: GeneralState::Failed("Loading…".into()),
@@ -1076,6 +1084,7 @@ fn workspace_scene(
         },
         sessions,
         header: false,
+        can_delete: true,
         selected: Some(1),
         detail: Some(detail),
         status,
@@ -1198,6 +1207,24 @@ fn settings_select_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Them
     settings_scene(cfg, width, height, theme, true, settings)
 }
 
+/// The workspace's own form with the confirmation of its deletion over it.
+fn settings_delete_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
+    let mut settings = settings_workspaces(None, None);
+    if let Some(e) = settings.workspaces.editor.as_mut() {
+        e.header = true;
+        e.selected = None;
+        e.detail = None;
+    }
+    settings.delete = Some(DeleteView {
+        name: "echo".into(),
+        file_note: "MENEL forgets it. C:\\work\\echo\\menel.toml stays on disk.".into(),
+        unsaved: true,
+        delete_file: Some(false),
+        stop_sessions: Some((2, true)),
+    });
+    settings_scene(cfg, width, height, theme, true, settings)
+}
+
 /// The Workspaces section on `echo`; `dropdown` opens the Shell list of the selected session.
 fn settings_workspaces(drag: Option<TreeDrag>, dropdown: Option<DropdownView>) -> SettingsView {
     let detail = SessionForm {
@@ -1239,6 +1266,7 @@ fn settings_workspaces(drag: Option<TreeDrag>, dropdown: Option<DropdownView>) -
             item("worker-claudia", 1, false),
         ],
         header: false,
+        can_delete: true,
         selected: Some(1),
         detail: Some(detail),
         status: StatusLine {
