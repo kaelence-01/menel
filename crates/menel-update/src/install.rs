@@ -74,8 +74,8 @@ pub fn is_install_dir(bin_dir: &Path, exe_suffix: &str) -> bool {
         .all(|b| bin_dir.join(format!("{b}{exe_suffix}")).is_file())
 }
 
-/// Swaps every staged binary into `bin_dir`: `<file>` is renamed to `<file>.<stamp>.old`, the new
-/// one is copied to `<file>.<stamp>.new` and renamed to `<file>`.
+/// Swaps every staged binary and the guest into `bin_dir`: `<file>` is renamed to
+/// `<file>.<stamp>.old`, the new one is copied to `<file>.<stamp>.new` and renamed to `<file>`.
 ///
 /// Renaming is what makes this work while MENEL runs: Windows refuses to overwrite or delete a
 /// running `.exe` but allows renaming it. On any failure the new files already in place are
@@ -119,14 +119,17 @@ fn swap_all(
     stamp: &str,
     swapped: &mut Vec<(PathBuf, PathBuf, bool)>,
 ) -> Result<(), UpdateError> {
-    for src in &staged.binaries {
+    for src in staged.guest.iter().chain(&staged.binaries) {
         let name = src
             .file_name()
             .ok_or_else(|| UpdateError::Io(format!("{}: no file name", src.display())))?;
         let dest = bin_dir.join(name);
         let old = with_suffix(&dest, &format!("{stamp}.old"));
         let new = with_suffix(&dest, &format!("{stamp}.new"));
-        fs::rename(&dest, &old).map_err(|e| io_err(&dest, e))?;
+        // Installs made before the guest was kept here have none to move aside.
+        if dest.exists() {
+            fs::rename(&dest, &old).map_err(|e| io_err(&dest, e))?;
+        }
         swapped.push((dest.clone(), old, false));
         fs::copy(src, &new).map_err(|e| io_err(&new, e))?;
         fs::rename(&new, &dest).map_err(|e| io_err(&dest, e))?;
@@ -309,6 +312,27 @@ mod tests {
                 format!("old-{b}")
             );
         }
+    }
+
+    #[test]
+    fn install_adds_the_guest_to_a_folder_without_one() {
+        let t = TempDir::new();
+        let bin = installed(&t);
+        let mut staged = stage(&t, Some("menel-host"));
+        let guest = staged.dir.join(GUEST);
+        fs::write(&guest, "new-guest").unwrap();
+        staged.guest = Some(guest);
+
+        assert!(install(&staged, &bin, SUFFIX, "7").is_err());
+        assert_eq!(
+            names(&bin),
+            vec!["menel-cli.exe", "menel-host.exe", "menel.exe"]
+        );
+
+        fs::write(staged.dir.join("menel-host.exe"), "new-menel-host").unwrap();
+        install(&staged, &bin, SUFFIX, "8").unwrap();
+        assert_eq!(fs::read_to_string(bin.join(GUEST)).unwrap(), "new-guest");
+        assert!(!bin.join("menel-guest.8.old").exists());
     }
 
     #[test]

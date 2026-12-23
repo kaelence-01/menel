@@ -25,13 +25,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use guest::{decode_wsl_list, guest_install_args, guest_probe_args, install_guest};
+pub use guest::{GuestReport, install_guest, install_guest_into};
 pub use host::{running_sessions, stop_host};
 pub use http::{check, download, manifest_url, verify};
 pub use install::{Staged, cleanup_old, extract, install, is_install_dir};
 pub use manifest::{
     Asset, Manifest, Release, parse_manifest, platform_key, release_from, this_platform,
 };
+pub use menel_proc::wsl_guest::{decode_wsl_list, guest_install_args, guest_probe_args};
 pub use setup::{
     UNINSTALL_KEY, add_to_user_path, path_with, path_without, record_installed_version,
     remove_from_user_path, wsl_available,
@@ -163,7 +164,10 @@ fn apply_staged(
     {
         progress(Progress::InstallingGuest);
         match install_guest(guest) {
-            Ok(d) => guest_distros = d,
+            Ok(report) => {
+                guest_error = report.failure_text();
+                guest_distros = report.installed;
+            }
             Err(e) => guest_error = Some(e.to_string()),
         }
     }
