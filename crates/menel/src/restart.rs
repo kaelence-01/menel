@@ -141,6 +141,16 @@ impl Restarts {
             .collect()
     }
 
+    /// Drops the restarts of `group`, which would spawn it again; returns the sessions already
+    /// killed for them.
+    pub fn cancel(&mut self, group: &str) -> Vec<SessionId> {
+        let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut self.items)
+            .into_iter()
+            .partition(|e| e.group == group);
+        self.items = kept;
+        gone.into_iter().map(|e| e.old).collect()
+    }
+
     /// Drops the restarts that waited longer than [`TIMEOUT`] (the kill failed); returns the names.
     pub fn expire(&mut self, now: Instant) -> Vec<String> {
         let mut gone = Vec::new();

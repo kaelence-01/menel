@@ -571,6 +571,8 @@ pub struct EditorView {
     pub sessions: Vec<SessionItem>,
     /// The workspace's own row is selected, not a session: the form shows `project`.
     pub header: bool,
+    /// The workspace has a file: its form offers "Delete workspace…".
+    pub can_delete: bool,
     pub selected: Option<usize>,
     pub detail: Option<SessionForm>,
     pub status: StatusLine,
@@ -664,6 +666,31 @@ pub enum SettingsHit {
     Discard,
     /// The "Keep editing" button of the unsaved-changes question.
     KeepEditing,
+    /// "Delete workspace…" of the workspace form.
+    DeleteWorkspace,
+    DeleteToggle(DeleteSwitch),
+    ConfirmDelete,
+    CancelDelete,
+}
+
+/// A switch of the delete confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteSwitch {
+    File,
+    Sessions,
+}
+
+/// The confirmation before a workspace is deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteView {
+    pub name: String,
+    pub file_note: String,
+    /// The form has unsaved changes.
+    pub unsaved: bool,
+    /// "Also delete menel.toml"; `None` when the file goes to the trash anyway.
+    pub delete_file: Option<bool>,
+    /// How many sessions run and whether they are stopped; `None` when none does.
+    pub stop_sessions: Option<(usize, bool)>,
 }
 
 /// A workspace of the tree in the Settings tab's left column.
@@ -809,6 +836,7 @@ pub struct SettingsView {
     pub update_available: bool,
     /// The unsaved-changes question is open.
     pub discard: bool,
+    pub delete: Option<DeleteView>,
     pub workspaces: WorkspacesView,
     pub updates: UpdatesView,
     pub general: GeneralState,

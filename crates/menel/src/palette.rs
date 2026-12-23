@@ -68,6 +68,12 @@ pub enum Action {
     AddToWorkspaceFile {
         path: PathBuf,
     },
+    /// "Delete workspace…": lists the known workspaces.
+    PickWorkspaceToDelete,
+    /// Asks to confirm the deletion of the workspace at `path`.
+    DeleteWorkspace {
+        path: PathBuf,
+    },
     /// `Restart` of every lost session (ADR-0018).
     RestartLost,
 }
@@ -211,6 +217,11 @@ pub fn entries(
         "",
         EntryKind::Run(Action::EditWorkspace),
     ));
+    list.push(entry(
+        "Delete workspace…",
+        "",
+        EntryKind::Run(Action::PickWorkspaceToDelete),
+    ));
     list.push(entry("New workspace…", "", EntryKind::AskWorkspaceName));
     list.push(entry(
         "New workspace in folder…",
@@ -287,6 +298,14 @@ enum FolderFor {
     Workspace,
 }
 
+/// What choosing a row of the list of workspaces does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    Edit,
+    Add,
+    Delete,
+}
+
 #[derive(Debug, Clone)]
 enum Mode {
     Commands,
@@ -306,7 +325,7 @@ pub struct Palette {
     query: String,
     selected: usize,
     mode: Mode,
-    add_to: bool,
+    pick: Pick,
 }
 
 impl Palette {
@@ -316,7 +335,7 @@ impl Palette {
             query: current.to_owned(),
             selected: 0,
             mode: Mode::Rename,
-            add_to: false,
+            pick: Pick::Edit,
         }
     }
 
@@ -329,7 +348,7 @@ impl Palette {
             query: String::new(),
             selected: 0,
             mode: Mode::ConfirmPaste { text, lines },
-            add_to: false,
+            pick: Pick::Edit,
         }
     }
 
@@ -341,7 +360,7 @@ impl Palette {
             query: String::new(),
             selected: 0,
             mode: Mode::Switcher(Box::new(Switcher::new(seed))),
-            add_to: false,
+            pick: Pick::Edit,
         }
     }
 
@@ -353,7 +372,7 @@ impl Palette {
             query: String::new(),
             selected: 0,
             mode: Mode::Workspaces(None),
-            add_to: false,
+            pick: Pick::Edit,
         }
     }
 
@@ -361,7 +380,16 @@ impl Palette {
     /// `Action::AddToWorkspaceFile`, and there is no folder row.
     pub fn workspaces_to_add() -> Self {
         Self {
-            add_to: true,
+            pick: Pick::Add,
+            ..Self::workspaces()
+        }
+    }
+
+    /// Like [`Palette::workspaces`], for "Delete workspace…": a row runs
+    /// `Action::DeleteWorkspace`, and there is no folder row.
+    pub fn workspaces_to_delete() -> Self {
+        Self {
+            pick: Pick::Delete,
             ..Self::workspaces()
         }
     }
@@ -374,7 +402,7 @@ impl Palette {
             query: String::new(),
             selected: 0,
             mode: Mode::WorkspaceName,
-            add_to: false,
+            pick: Pick::Edit,
         }
     }
 
@@ -386,7 +414,7 @@ impl Palette {
             query: suggested.to_owned(),
             selected: 0,
             mode: Mode::SaveAsName,
-            add_to: false,
+            pick: Pick::Edit,
         }
     }
 
@@ -446,7 +474,7 @@ impl Palette {
             query: String::new(),
             selected: 0,
             mode: Mode::Commands,
-            add_to: false,
+            pick: Pick::Edit,
         }
     }
 
@@ -673,7 +701,7 @@ impl Palette {
                             label: k.name.clone(),
                             hint: k.path.display().to_string(),
                         })
-                        .chain((!self.add_to).then(|| PaletteItem {
+                        .chain((self.pick == Pick::Edit).then(|| PaletteItem {
                             label: "Open workspace in folder…".to_owned(),
                             hint: String::new(),
                         }))
@@ -685,10 +713,10 @@ impl Palette {
                 PaletteView {
                     prompt: "Workspaces".to_owned(),
                     query: String::new(),
-                    placeholder: if self.add_to {
-                        "Enter adds the tab to the workspace · Esc closes"
-                    } else {
-                        "Enter opens the menel.toml · Esc closes"
+                    placeholder: match self.pick {
+                        Pick::Edit => "Enter opens the menel.toml · Esc closes",
+                        Pick::Add => "Enter adds the tab to the workspace · Esc closes",
+                        Pick::Delete => "Enter asks before deleting the workspace · Esc closes",
                     }
                     .to_owned(),
                     items,
@@ -729,7 +757,7 @@ impl Palette {
             return Outcome::Stay;
         }
         if let Mode::Workspaces(Some(known)) = &self.mode {
-            let len = (known.len() + usize::from(!self.add_to)).max(1);
+            let len = (known.len() + usize::from(self.pick == Pick::Edit)).max(1);
             let current = self.selected.min(len - 1);
             self.selected = if down {
                 (current + 1) % len
@@ -766,13 +794,13 @@ impl Palette {
         };
         if let Some(item) = known.get(index) {
             let path = item.path.clone();
-            return Outcome::Run(if self.add_to {
-                Action::AddToWorkspaceFile { path }
-            } else {
-                Action::OpenWorkspaceFile { path }
+            return Outcome::Run(match self.pick {
+                Pick::Edit => Action::OpenWorkspaceFile { path },
+                Pick::Add => Action::AddToWorkspaceFile { path },
+                Pick::Delete => Action::DeleteWorkspace { path },
             });
         }
-        if self.add_to {
+        if self.pick != Pick::Edit {
             return Outcome::Stay;
         }
         self.mode = Mode::Folder(FolderFor::Workspace);
@@ -838,8 +866,8 @@ mod tests {
     fn windows_and_linux_lists() {
         let win = entries("wsl", &[], "windows", None, false);
         let lin = entries("bash", &[], "linux", None, false);
-        assert_eq!(win.len(), 33);
-        assert_eq!(lin.len(), 29);
+        assert_eq!(win.len(), 34);
+        assert_eq!(lin.len(), 30);
         assert_eq!(win[0].label, "New session");
         assert_eq!(win[0].hint, "");
         assert_eq!(win[1].label, "New session: WSL");
@@ -1056,7 +1084,7 @@ mod tests {
     #[test]
     fn filters_by_words_ignoring_case() {
         let mut p = palette();
-        assert_eq!(p.view().items.len(), 33);
+        assert_eq!(p.view().items.len(), 34);
         type_text(&mut p, "ZOOM");
         assert_eq!(labels(&p), ["Zoom in", "Zoom out", "Reset zoom"]);
         type_text(&mut p, " rE");
@@ -1077,7 +1105,7 @@ mod tests {
         let mut p = palette();
         assert_eq!(p.view().selected, Some(0));
         assert_eq!(p.key(&Key::Up, NONE), Outcome::Stay);
-        assert_eq!(p.view().selected, Some(32));
+        assert_eq!(p.view().selected, Some(33));
         p.key(&Key::Down, NONE);
         assert_eq!(p.view().selected, Some(0));
         p.key(&Key::Down, NONE);
@@ -1376,6 +1404,28 @@ mod tests {
             .find(|e| e.label == "New workspace in folder…")
             .unwrap();
         assert_eq!(new.what, EntryKind::AskWorkspaceFolder);
+    }
+
+    #[test]
+    fn delete_workspace_lists_the_workspaces_and_runs_its_own_action() {
+        let list = entries("bash", &[], "linux", None, false);
+        let delete = list
+            .iter()
+            .find(|e| e.label == "Delete workspace…")
+            .unwrap();
+        assert_eq!(delete.what, EntryKind::Run(Action::PickWorkspaceToDelete));
+        let mut p = Palette::workspaces_to_delete();
+        p.set_workspaces(vec![KnownItem {
+            name: "echo".into(),
+            path: PathBuf::from("/w/echo.toml"),
+        }]);
+        assert_eq!(p.view().items.len(), 1, "no folder row");
+        assert_eq!(
+            p.key(&Key::Enter, NONE),
+            Outcome::Run(Action::DeleteWorkspace {
+                path: PathBuf::from("/w/echo.toml")
+            })
+        );
     }
 
     #[test]

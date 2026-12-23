@@ -14,9 +14,9 @@ use super::theme::{
 };
 use super::ui::{self, ButtonKind, TomlLine, TreeDrop, highlight_toml};
 use super::vm::{
-    Dot, EditorField, EditorHit, GeneralState, Hit, SessionItem, SettingsHit, SettingsSection,
-    SettingsView, TomlPanel, TreeDrag, TreeZone, UpdateState, UpdatesFocus, UpdatesView,
-    WorkspaceRow, WorkspacesView,
+    DeleteSwitch, DeleteView, Dot, EditorField, EditorHit, GeneralState, Hit, SessionItem,
+    SettingsHit, SettingsSection, SettingsView, TomlPanel, TreeDrag, TreeZone, UpdateState,
+    UpdatesFocus, UpdatesView, WorkspaceRow, WorkspacesView,
 };
 
 const OPEN_IN_PANE: &str = "Open in pane ↗";
@@ -179,6 +179,10 @@ fn finish(c: &mut Canvas<'_>, s: &SettingsView, area: Rect) {
     if s.discard {
         c.set_popup(true);
         discard(c, area);
+        c.set_popup(false);
+    } else if let Some(d) = &s.delete {
+        c.set_popup(true);
+        delete(c, d, area);
         c.set_popup(false);
     }
 }
@@ -716,4 +720,88 @@ fn discard(c: &mut Canvas<'_>, area: Rect) {
     c.hit(keep, Hit::Settings(SettingsHit::KeepEditing));
     let go = ui::button(c, keep.x - gap, y, "Discard", ButtonKind::Primary);
     c.hit(go, Hit::Settings(SettingsHit::Discard));
+}
+
+// ----- delete ---------------------------------------------------------------------------------
+
+/// The question before a workspace is deleted, over a SCRIM.
+fn delete(c: &mut Canvas<'_>, d: &DeleteView, area: Rect) {
+    c.fill(area, SCRIM, 0.0);
+    let (pad, gap) = (c.px(space::XL), c.px(space::M));
+    let w = c.px(size::DIALOG_W).min(area.w);
+    let inner = (w - 2.0 * pad).max(0.0);
+    let line = c.px(size::FORM_LINE_H);
+    let control = c.px(size::CONTROL_H);
+
+    let mut lines = ui::wrap_lines(c, &d.file_note, text::META, inner);
+    if d.unsaved {
+        lines.push("Unsaved changes are lost.".to_owned());
+    }
+    let mut switches = Vec::new();
+    if let Some(on) = d.delete_file {
+        switches.push((DeleteSwitch::File, on, "Also delete menel.toml".to_owned()));
+    }
+    if let Some((n, on)) = d.stop_sessions {
+        let sessions = if n == 1 { "session" } else { "sessions" };
+        let label = format!("Stop its {n} running {sessions}");
+        switches.push((DeleteSwitch::Sessions, on, label));
+    }
+
+    let rows_h = if switches.is_empty() {
+        0.0
+    } else {
+        switches.len() as f32 * control + gap
+    };
+    let h = 2.0 * pad
+        + c.px(size::SECTION_H) / 2.0
+        + lines.len() as f32 * line
+        + gap
+        + rows_h
+        + control;
+    let card = rect(
+        area.x + (area.w - w) / 2.0,
+        area.y + (area.h - h) / 3.0,
+        w,
+        h,
+    );
+    ui::card(c, card);
+    let x = card.x + pad;
+    let mut y = card.y + pad;
+    c.text(
+        x,
+        y + c.px(size::SECTION_H) / 4.0,
+        &format!("Delete workspace \"{}\"?", d.name),
+        text::TITLE,
+        Some(inner),
+    );
+    y += c.px(size::SECTION_H) / 2.0;
+    for l in &lines {
+        c.text(x, y + line / 2.0, l, text::META, Some(inner));
+        y += line;
+    }
+    y += gap;
+    for (which, on, label) in &switches {
+        let cy = y + control / 2.0;
+        let sw = ui::switch(c, x, cy, *on, false);
+        let label_x = sw.x + sw.w + gap;
+        let tw = c.text(
+            label_x,
+            cy,
+            label,
+            text::BODY,
+            Some((x + inner - label_x).max(0.0)),
+        );
+        c.hit(
+            rect(x, y, (label_x + tw - x).max(sw.w), control),
+            Hit::Settings(SettingsHit::DeleteToggle(*which)),
+        );
+        y += control;
+    }
+    if !switches.is_empty() {
+        y += gap;
+    }
+    let cancel = ui::button(c, card.x + w - pad, y, "Cancel", ButtonKind::Secondary);
+    c.hit(cancel, Hit::Settings(SettingsHit::CancelDelete));
+    let go = ui::button(c, cancel.x - gap, y, "Delete", ButtonKind::Primary);
+    c.hit(go, Hit::Settings(SettingsHit::ConfirmDelete));
 }
