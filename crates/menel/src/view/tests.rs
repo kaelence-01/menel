@@ -139,6 +139,7 @@ fn sample() -> ViewModel {
         drop_preview: None,
         tab_insert: None,
         picker: None,
+        wsl: Default::default(),
         settings: None,
     }
 }
@@ -2780,4 +2781,36 @@ fn caption_layout_is_empty_without_a_title_bar() {
     let (_, hits) = build(&tb_vm(true), W, H, &cfg(1.0), &mut measure);
     let l = super::caption_layout(&hits);
     assert!(l.drag.is_empty() && l.maximize.is_none());
+}
+
+#[test]
+fn the_distro_arrow_is_drawn_only_when_there_is_a_choice() {
+    let mut vm = sample();
+    let arrow = |vm: &ViewModel| {
+        build(vm, W, H, &cfg(1.0), &mut measure)
+            .1
+            .iter()
+            .any(|h| h.hit == Hit::NewSessionDistro)
+    };
+    assert!(!arrow(&vm));
+    vm.wsl.offered = true;
+    assert!(arrow(&vm));
+}
+
+#[test]
+fn the_open_distro_list_registers_a_row_per_distro() {
+    let mut vm = sample();
+    vm.wsl.offered = true;
+    vm.wsl.menu = Some(DropdownView {
+        options: vec!["Ubuntu".into(), "Ubuntu-26.04".into()],
+        highlighted: 0,
+        current: 0,
+    });
+    let (_, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    for i in 0..2 {
+        let row = hits.iter().find(|h| h.hit == Hit::Distro(i)).unwrap();
+        let (x, y) = (row.rect.x + row.rect.w / 2.0, row.rect.y + row.rect.h / 2.0);
+        let top = hits.iter().rev().find(|h| h.rect.contains(x, y)).unwrap();
+        assert_eq!(top.hit, Hit::Distro(i));
+    }
 }

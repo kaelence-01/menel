@@ -303,6 +303,15 @@ The same lines work in Windows Terminal, which reads the same sequences. A folde
 an `ssh` session belongs to the remote machine, but MENEL treats it as local: **New session
 here** then opens a local session in a folder that may not exist.
 
+### WSL distributions
+
+**New session: WSL** and a shell setting of `wsl` open the distribution Windows marks as default.
+With two or more distributions installed, a `▾` next to **+ New** in the sidebar lists them: pick
+one (click, or Up/Down and Enter; Esc closes) and the session opens there. The command palette
+offers the same choice. Docker Desktop's internal distributions are not listed. A distribution
+needs `menel-guest` (see [Install and run](#install-and-run)); without it the session fails to
+start and MENEL says so. To always use one, set `default = "wsl:<distro>"` under `[shell]`.
+
 ### Command palette
 
 Ctrl+Shift+P opens a list of every action. Type to filter it (all the words you type must appear
@@ -310,7 +319,8 @@ in the name), move with Up/Down and run with Enter or a click. Esc or a click ou
 Besides the shortcuts above it has:
 
 - **New session: WSL / PowerShell / PowerShell 7 / Command Prompt** (Windows): a session with
-  that shell, whatever the default is.
+  that shell, whatever the default is. With two or more WSL distributions there is also one
+  **New session: WSL \<distro\>** per distribution (see [WSL distributions](#wsl-distributions)).
 - **New session here**: a session with the focused session's kind of shell (the same WSL
   distribution, or a Windows shell) in its folder. Only there once the shell reports its folder
   (see [Session folder](#session-folder)).

@@ -35,6 +35,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 use crate::config::{self, Config, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::config_edit::General;
 use crate::delete;
+use crate::dropdown::{Dropdown, Step};
 use crate::editor::{self, Adoption, Editor, RestartScope, SaveOutcome};
 use crate::editor_io::{self, KnownList, Opened, ReloadDone, SaveDone};
 use crate::follow::{self, Follow, Stamp};
@@ -55,7 +56,7 @@ use crate::update::{FirstStart, Updater, first_start};
 use crate::view;
 use crate::view::vm::{
     CaptionKind, EditorHit, Hit, HitRegion, SettingsHit, TitleBarView, UpdateState, UpdateView,
-    UpdatesFocus, UpdatesView, ViewConfig,
+    UpdatesFocus, UpdatesView, ViewConfig, WslPicker,
 };
 use crate::workspace;
 use crate::workspace::Seed;
@@ -94,6 +95,7 @@ enum UserEvent {
         ticket: u64,
         distros: Vec<String>,
     },
+    Distros(Vec<String>),
     EditorSaved {
         ticket: u64,
         done: Box<SaveDone>,
@@ -270,6 +272,16 @@ impl OpenWhat {
     }
 }
 
+/// `wsl.exe` can take seconds, so the list is read off the UI thread.
+fn spawn_distro_list(proxy: EventLoopProxy<UserEvent>) {
+    std::thread::spawn(move || {
+        let distros = palette::session_distros(menel_proc::wsl_distros());
+        if !distros.is_empty() {
+            let _ = proxy.send_event(UserEvent::Distros(distros));
+        }
+    });
+}
+
 /// Opens the editor's file, then lists the WSL distros, which can take seconds.
 fn spawn_editor_open(ticket: u64, what: OpenWhat, proxy: EventLoopProxy<UserEvent>) {
     thread::spawn(move || {
@@ -420,6 +432,9 @@ struct App {
     window_title: String,
     held: Option<Held>,
     picker: Option<SessionId>,
+    /// Last known distros; refreshed each time they are about to be offered.
+    distros: Vec<String>,
+    distro_menu: Option<Dropdown>,
     last_motion: Option<(SessionId, (u16, u16))>,
     hover_probe: Option<(SessionId, (u16, u16))>,
     pointer_cursor: bool,
@@ -503,6 +518,8 @@ impl App {
             window_title: String::new(),
             held: None,
             picker: None,
+            distros: Vec::new(),
+            distro_menu: None,
             last_motion: None,
             hover_probe: None,
             pointer_cursor: false,
@@ -1182,6 +1199,7 @@ impl App {
     // ----- command palette -------------------------------------------------------------------
 
     fn toggle_palette(&mut self) {
+        self.distro_menu = None;
         if self.palette.take().is_none() {
             let env_shell = std::env::var("SHELL").ok();
             let here = self.state.here(
@@ -1196,6 +1214,8 @@ impl App {
                 here,
                 self.state.focused_has_git(),
             );
+            palette::add_distro_entries(&mut entries, &self.distros);
+            spawn_distro_list(self.proxy.clone());
             let lost = self.state.restart_lost().len();
             if lost > 0 {
                 entries.insert(0, palette::restart_lost_entry(lost));
@@ -1381,6 +1401,7 @@ impl App {
         }
         self.state.close_search();
         self.picker = None;
+        self.distro_menu = None;
         self.palette = Some(Palette::workspaces_to_add());
         self.cancel_held();
         self.last_motion = None;
@@ -1415,6 +1436,7 @@ impl App {
     fn pick_workspace(&mut self, palette: Palette, want: Option<String>) {
         self.state.close_search();
         self.picker = None;
+        self.distro_menu = None;
         self.palette = Some(palette);
         self.cancel_held();
         self.last_motion = None;
@@ -1480,6 +1502,7 @@ impl App {
         }
         self.state.close_search();
         self.picker = None;
+        self.distro_menu = None;
         self.cancel_held();
         self.last_motion = None;
         self.clear_hover();
@@ -2780,6 +2803,9 @@ impl App {
             }
             // Handled by `picker_click` while the picker is open, the only time it is drawn.
             Hit::SplitTo(_) => {}
+            Hit::NewSessionDistro => self.open_distro_menu(),
+            // Handled by `distro_menu_click`, as the split picker's.
+            Hit::Distro(_) => {}
             Hit::CloseTab(id) => {
                 if self.state.focus(id) {
                     self.after_change(Vec::new());
@@ -3048,6 +3074,60 @@ impl App {
         }
     }
 
+    // ----- distro menu -----------------------------------------------------------------------
+
+    fn open_distro_menu(&mut self) {
+        let default = self.default_shell();
+        let current = default
+            .strip_prefix("wsl:")
+            .and_then(|d| self.distros.iter().position(|x| x == d))
+            .unwrap_or(0);
+        self.state.close_search();
+        self.cancel_held();
+        self.last_motion = None;
+        self.picker = None;
+        self.distro_menu = Some(Dropdown::new(self.distros.clone(), current));
+        self.update_hover();
+        spawn_distro_list(self.proxy.clone());
+        self.redraw();
+    }
+
+    fn distro_menu_key(&mut self, key: &Key) {
+        let Some(menu) = self.distro_menu.as_mut() else {
+            return;
+        };
+        match menu.key(key) {
+            Step::Stay => self.redraw(),
+            Step::Pick(i) => self.choose_distro(i),
+            Step::Close => {
+                self.distro_menu = None;
+                self.redraw();
+            }
+        }
+    }
+
+    fn distro_menu_click(&mut self, button: MouseButton) {
+        let (x, y) = self.cursor;
+        match self.hit_at(x, y) {
+            Some(Hit::Distro(i)) if button == MouseButton::Left => self.choose_distro(i),
+            _ => {
+                self.distro_menu = None;
+                self.redraw();
+            }
+        }
+    }
+
+    fn choose_distro(&mut self, index: usize) {
+        let Some(menu) = self.distro_menu.take() else {
+            return;
+        };
+        if let Some(distro) = menu.options.get(index) {
+            self.leave_settings();
+            self.spawn(&format!("wsl:{distro}"), None, None, None);
+        }
+        self.redraw();
+    }
+
     // ----- split picker ----------------------------------------------------------------------
 
     fn open_picker(&mut self) {
@@ -3133,6 +3213,12 @@ impl App {
         if self.palette.is_some() {
             if st == ElementState::Pressed && button == MouseButton::Left {
                 self.palette_click();
+            }
+            return;
+        }
+        if self.distro_menu.is_some() {
+            if st == ElementState::Pressed {
+                self.distro_menu_click(button);
             }
             return;
         }
@@ -3378,6 +3464,7 @@ impl App {
             Some(_) => None,
             None if self.palette.is_some()
                 || self.picker.is_some()
+                || self.distro_menu.is_some()
                 || self.updater.popover_open() =>
             {
                 None
@@ -3400,8 +3487,10 @@ impl App {
 
     fn pointer_moved(&mut self) {
         self.update_cursor();
-        let overlay =
-            self.palette.is_some() || self.updater.popover_open() || self.picker.is_some();
+        let overlay = self.palette.is_some()
+            || self.updater.popover_open()
+            || self.picker.is_some()
+            || self.distro_menu.is_some();
         let (x, y) = self.cursor;
         let hover = match self.hit_at(x, y) {
             Some(Hit::Caption(kind)) if !overlay => Some(kind),
@@ -3568,7 +3657,7 @@ impl App {
             }
             return;
         }
-        if self.palette.is_some() || self.updater.popover_open() {
+        if self.palette.is_some() || self.updater.popover_open() || self.distro_menu.is_some() {
             return;
         }
         if self.in_settings() && self.wheel_toml(delta) {
@@ -3684,6 +3773,10 @@ impl App {
             self.picker = None;
         }
         vm.picker = self.picker;
+        vm.wsl = WslPicker {
+            offered: self.distros.len() >= 2,
+            menu: self.distro_menu.as_ref().map(Dropdown::view),
+        };
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
@@ -3872,6 +3965,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.size = (size.width.max(1), size.height.max(1));
         self.window = Some(window);
         self.renderer = Some(renderer);
+        spawn_distro_list(self.proxy.clone());
         if let Some(warning) = self.apply_font_family() {
             let text = match &self.state.banner {
                 Some((prev, _)) => format!("{prev}; {warning}"),
@@ -3929,6 +4023,11 @@ impl ApplicationHandler<UserEvent> for App {
                     ed.set_distros(distros);
                     self.redraw();
                 }
+            }
+            UserEvent::Distros(distros) => {
+                // An open list keeps its options, so a click cannot land on a moved row.
+                self.distros = distros;
+                self.redraw();
             }
             UserEvent::EditorSaved { ticket, done } => self.editor_saved(ticket, *done),
             UserEvent::EditorReloaded { ticket, done } => self.editor_reloaded(ticket, *done),
@@ -4023,6 +4122,8 @@ impl ApplicationHandler<UserEvent> for App {
                     self.update_key(&key);
                 } else if self.palette.is_some() {
                     self.palette_key(key);
+                } else if self.distro_menu.is_some() {
+                    self.distro_menu_key(&key);
                 } else if self.in_settings() {
                     self.settings_key(key);
                 } else if self.picker.is_some() {
@@ -4046,7 +4147,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Ime(Ime::Commit(_))
-                if self.updater.popover_open() || self.picker.is_some() => {}
+                if self.updater.popover_open()
+                    || self.picker.is_some()
+                    || self.distro_menu.is_some() => {}
             WindowEvent::Ime(Ime::Commit(s)) if self.palette.is_some() => {
                 if let Some(p) = self.palette.as_mut() {
                     p.insert_text(&s);
