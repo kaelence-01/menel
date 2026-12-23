@@ -54,6 +54,12 @@ EXIT CODES: 0 ok, 2 usage error, 3 another host already serves this name, 1 othe
 /// Where `menel-guest` lives inside the distro by default (Windows).
 const DEFAULT_WSL_GUEST: &str = "~/.local/share/menel/bin/menel-guest";
 
+/// The guest the setup and the updates keep next to this executable.
+fn installed_guest_copy() -> Option<String> {
+    let copy = std::env::current_exe().ok()?.parent()?.join("menel-guest");
+    copy.is_file().then(|| copy.to_string_lossy().into_owned())
+}
+
 fn usage(msg: &str) -> ExitCode {
     eprintln!("menel-host: {msg}\n\n{HELP}");
     ExitCode::from(2)
@@ -117,6 +123,7 @@ fn main() -> ExitCode {
         (Some(guest_path), None) => Some(GuestLauncher::Wsl {
             wsl_exe: "wsl.exe".into(),
             guest_path,
+            guest_copy: installed_guest_copy(),
         }),
         (None, Some(guest_path)) => Some(GuestLauncher::Direct { guest_path }),
         (None, None) => None,

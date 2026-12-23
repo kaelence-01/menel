@@ -205,7 +205,8 @@ dev-install: dev-build ## Build and install menel.exe, menel-host.exe, menel-cli
 		printf '%s' "$$sum" >$(WIN_STAGE)/$$b.installed; \
 		copied="$$copied $$b.exe"; \
 	done; \
-	echo "installed: guest -> $(GUEST_DIR)/menel-guest"; \
+	cmp -s target/release/menel-guest "$$dir/menel-guest" || cp target/release/menel-guest "$$dir/menel-guest"; \
+	echo "installed: guest -> $(GUEST_DIR)/menel-guest and $$lad\\menel\\bin (the copy the host installs into other distros)"; \
 	echo "           Windows -> $$lad\\menel\\bin: copied$${copied:- nothing}, $$kept unchanged"; \
 	echo "start: make run   restore a workspace: \"$$dir/menel-cli.exe\" up <dir>"
 

@@ -35,11 +35,9 @@ Write-Host '1. clean machine'
 Check (-not (Test-Path $bin)) "$bin does not exist yet (not a clean machine otherwise)"
 
 function Assert-Installed {
-    foreach ($f in 'bin\menel.exe', 'bin\menel-host.exe', 'bin\menel-cli.exe', 'uninstall.exe') {
+    foreach ($f in 'bin\menel.exe', 'bin\menel-host.exe', 'bin\menel-cli.exe', 'bin\menel-guest', 'uninstall.exe') {
         Check (Test-Path "$dir\$f") "$f is installed"
     }
-    $guest = @(Get-ChildItem $dir -Recurse -Filter 'menel-guest' -ErrorAction SilentlyContinue)
-    Check ($guest.Count -eq 0) 'menel-guest is not left under the install folder'
 }
 
 Write-Host '2. silent install'

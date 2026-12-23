@@ -24,6 +24,7 @@ use menel_ipc::msg::guest::{GuestEvent, GuestRequest};
 use menel_ipc::msg::{
     Metrics, MetricsScope, SeqCheck, SeqTracker, SessionId, SessionKind, SessionSpec, Size,
 };
+use menel_proc::wsl_guest::{decode_wsl_list, guest_install_args, guest_probe_args};
 
 use crate::backend::{Backend, BackendEvent, ExecRequest, ProcObservation, SessionHandle};
 
@@ -33,6 +34,9 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 const INPUT_CHUNK: usize = 64 * 1024;
 /// Extra time an `Exec` waits for its answer beyond the timeout the guest enforces itself.
 const EXEC_GRACE: Duration = Duration::from_secs(2);
+/// Limit for each `wsl.exe` call that probes or installs the guest; a cold distro boots first.
+const WSL_TIMEOUT: Duration = Duration::from_secs(60);
+const WSL_MAX_OUTPUT: usize = 64 * 1024;
 
 /// How the guest process is started.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +47,9 @@ pub enum GuestLauncher {
         wsl_exe: String,
         /// Path of `menel-guest` inside the distro.
         guest_path: String,
+        /// Windows path of the guest kept in the install folder, installed into a distro that
+        /// has none.
+        guest_copy: Option<String>,
     },
     /// `<guest_path> --stdio`, directly on this machine (Linux tests).
     Direct {
@@ -76,6 +83,58 @@ pub fn wsl_guest_args(distro: &str, guest_path: &str) -> Result<Vec<String>, Str
         args.extend(["-e", guest_path, "--stdio"].map(String::from));
     }
     Ok(args)
+}
+
+/// What to do after a guest failed to start.
+#[derive(Debug, PartialEq, Eq)]
+enum Recovery<'a> {
+    /// Install the guest from this Windows path and start again.
+    Provision(&'a str),
+    GiveUp,
+}
+
+/// `probe` says whether the distro has the guest; it runs only when there is a copy to install.
+fn recovery(launcher: &GuestLauncher, probe: impl FnOnce() -> bool) -> Recovery<'_> {
+    match launcher {
+        GuestLauncher::Wsl {
+            guest_copy: Some(copy),
+            ..
+        } if !probe() => Recovery::Provision(copy),
+        _ => Recovery::GiveUp,
+    }
+}
+
+/// Runs `wsl_exe` to completion; `Err` says why it did not succeed.
+fn run_wsl(wsl_exe: &str, args: &[String]) -> Result<(), String> {
+    let mut command = Command::new(wsl_exe);
+    command.args(args).env("WSL_UTF8", "1");
+    // `run_limited` also hides the console window.
+    let out = menel_proc::run_limited(&mut command, WSL_TIMEOUT, WSL_MAX_OUTPUT)
+        .map_err(|e| format!("{wsl_exe}: {e}"))?;
+    if out.timed_out {
+        return Err(format!("{wsl_exe} did not finish in time"));
+    }
+    if out.code == Some(0) {
+        return Ok(());
+    }
+    let mut said = decode_wsl_list(&out.stderr);
+    said.extend(decode_wsl_list(&out.stdout));
+    let code = out.code.map_or("none".to_string(), |c| c.to_string());
+    Err(format!("exit code {code}: {}", said.join(" ")))
+}
+
+/// What the user reads when a WSL session cannot start. An empty `distro` is the default one,
+/// whose name the host does not know.
+fn start_error_text(distro: &str, reason: &str) -> String {
+    let (shown, flag) = if distro.is_empty() {
+        ("default".to_string(), String::new())
+    } else {
+        (distro.to_string(), format!(" --distro {distro}"))
+    };
+    format!(
+        "menel-guest did not start in WSL distro `{shown}`: {reason}. \
+         Run `menel-cli setup guest{flag}` and try again."
+    )
 }
 
 /// Configuration of a [`GuestBackend`].
@@ -115,6 +174,7 @@ impl GuestBackend {
             GuestLauncher::Wsl {
                 wsl_exe,
                 guest_path,
+                ..
             } => {
                 let args = wsl_guest_args(distro, guest_path)
                     .map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
@@ -135,6 +195,31 @@ impl GuestBackend {
         }
     }
 
+    /// Starts a guest; in a WSL distro that has none, installs it first and tries once more.
+    fn start_guest(&self, distro: &str, label: &str) -> io::Result<Arc<Guest>> {
+        let error = match Guest::start(self.command(distro)?, label.to_string()) {
+            Ok(guest) => return Ok(guest),
+            Err(e) => e,
+        };
+        let GuestLauncher::Wsl { wsl_exe, .. } = &self.config.launcher else {
+            return Err(error);
+        };
+        let probe = || run_wsl(wsl_exe, &guest_probe_args(distro)).is_ok();
+        let Recovery::Provision(copy) = recovery(&self.config.launcher, probe) else {
+            return Err(error);
+        };
+        hlog!("guest {label} is missing ({error}); installing it from {copy}");
+        let target = Some(distro).filter(|d| !d.is_empty());
+        run_wsl(wsl_exe, &guest_install_args(target, copy)).map_err(|reason| {
+            io::Error::new(
+                error.kind(),
+                format!("{error}; installing the guest failed: {reason}"),
+            )
+        })?;
+        hlog!("guest {label} installed");
+        Guest::start(self.command(distro)?, label.to_string())
+    }
+
     /// The live guest for `distro`, starting one if there is none (or it died).
     fn guest_for(&self, distro: &str) -> io::Result<Arc<Guest>> {
         let mut guests = self.guests.lock().unwrap();
@@ -148,18 +233,14 @@ impl GuestBackend {
             GuestLauncher::Wsl { .. } => format!("WSL `{shown}`"),
             GuestLauncher::Direct { .. } => "direct".to_string(),
         };
-        let guest = Guest::start(self.command(distro)?, label.clone()).map_err(|e| {
+        let guest = self.start_guest(distro, &label).map_err(|e| {
             hlog!("guest {label} did not start: {e}");
-            let GuestLauncher::Wsl { guest_path, .. } = &self.config.launcher else {
-                return e;
-            };
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "menel-guest did not start in WSL distro `{shown}` (expected at {guest_path}). \
-                     Build and install it from the repo with `make dev-install`. Detail: {e}"
-                ),
-            )
+            match &self.config.launcher {
+                GuestLauncher::Wsl { .. } => {
+                    io::Error::new(e.kind(), start_error_text(distro, &e.to_string()))
+                }
+                GuestLauncher::Direct { .. } => e,
+            }
         })?;
         hlog!(
             "guest {label} started (guest pid {})",
@@ -698,6 +779,40 @@ mod tests {
             let e = wsl_guest_args("", bad).unwrap_err();
             assert!(e.contains("unsupported characters in guest path"), "{e}");
         }
+    }
+
+    fn wsl_launcher(guest_copy: Option<&str>) -> GuestLauncher {
+        GuestLauncher::Wsl {
+            wsl_exe: "wsl.exe".into(),
+            guest_path: "~/g".into(),
+            guest_copy: guest_copy.map(String::from),
+        }
+    }
+
+    #[test]
+    fn provisions_only_a_missing_guest_with_a_copy_at_hand() {
+        let with_copy = wsl_launcher(Some("C:\\m\\menel-guest"));
+        assert_eq!(
+            recovery(&with_copy, || false),
+            Recovery::Provision("C:\\m\\menel-guest")
+        );
+        assert_eq!(recovery(&with_copy, || true), Recovery::GiveUp);
+        let no_probe = || -> bool { panic!("probed without anything to install") };
+        assert_eq!(recovery(&wsl_launcher(None), no_probe), Recovery::GiveUp);
+        let direct = GuestLauncher::Direct {
+            guest_path: "g".into(),
+        };
+        assert_eq!(recovery(&direct, no_probe), Recovery::GiveUp);
+    }
+
+    #[test]
+    fn start_error_suggests_the_setup_command() {
+        assert_eq!(
+            start_error_text("Ubuntu-26.04", "boom"),
+            "menel-guest did not start in WSL distro `Ubuntu-26.04`: boom. \
+             Run `menel-cli setup guest --distro Ubuntu-26.04` and try again."
+        );
+        assert!(start_error_text("", "boom").contains("`menel-cli setup guest`"));
     }
 
     fn registered(shared: &Shared) -> (u64, Receiver<menel_proc::ExecOutput>) {

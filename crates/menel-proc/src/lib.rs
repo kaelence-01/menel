@@ -13,6 +13,7 @@ use std::io;
 
 pub mod exec;
 pub mod platform;
+pub mod wsl_guest;
 
 pub use exec::{ExecOutput, git_command, run_limited};
 pub use platform::{

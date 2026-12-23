@@ -312,6 +312,11 @@ fn setup_guest_reports_a_missing_file() {
     );
     assert_eq!(o.code, 1, "{}", o.err);
     assert!(o.err.contains("not found"), "{}", o.err);
+
+    // Without FILE it uses the copy next to menel-cli, which a test build does not have.
+    let o = cli_on(&unique("setup"), &["setup", "guest"]);
+    assert_eq!(o.code, 1, "{}", o.err);
+    assert!(o.err.contains("run the MENEL setup again"), "{}", o.err);
 }
 
 #[test]
@@ -351,7 +356,8 @@ fn usage_errors_exit_2() {
         vec!["setup", "path"],
         vec!["setup", "path", "add"],
         vec!["setup", "path", "frob", "x"],
-        vec!["setup", "guest"],
+        vec!["setup", "guest", "a", "b"],
+        vec!["setup", "path", "add", "x", "--distro", "d"],
         vec!["setup", "frob"],
     ] {
         let o = cli_on(&name, &args);
