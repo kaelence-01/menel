@@ -5,7 +5,7 @@ type: feat
 author: Jordano Alvarado
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.5.1
 ---
 
 # Choose the WSL distribution when opening a session
