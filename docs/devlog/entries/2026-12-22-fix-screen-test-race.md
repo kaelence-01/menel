@@ -5,7 +5,7 @@ type: test
 author: Marcos Ramos
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.5.1
 ---
 
 # Screen test no longer races the tty echo

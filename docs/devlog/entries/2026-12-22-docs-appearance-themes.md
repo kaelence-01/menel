@@ -5,7 +5,7 @@ type: docs
 author: Marcos Ramos
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.5.1
 ---
 
 # ADR-0024: appearance themes as data
