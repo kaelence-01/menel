@@ -103,6 +103,68 @@ fn a_missing_folder_is_named_in_the_spawn_error() {
     assert!(child.wait().unwrap().success());
 }
 
+/// Output of `pwd -P` in a session without a folder, from a guest started in `/` with `home`.
+fn pwd_without_folder(home: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_menel-guest"))
+        .arg("--stdio")
+        .current_dir("/")
+        .env("HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let _: GuestEvent = read_frame(&mut stdout).unwrap().unwrap();
+    write_frame(
+        &mut stdin,
+        &GuestRequest::Hello {
+            version: PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    write_frame(
+        &mut stdin,
+        &GuestRequest::Spawn {
+            id: 4,
+            argv: vec!["sh".into(), "-c".into(), "pwd -P".into()],
+            cwd: None,
+            env: vec![],
+            size: Size {
+                cols: 200,
+                rows: 24,
+            },
+        },
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    loop {
+        match read_frame::<_, GuestEvent>(&mut stdout).unwrap().unwrap() {
+            GuestEvent::Output { id: 4, bytes, .. } => out.extend(bytes),
+            GuestEvent::Exited { id: 4, code } => {
+                assert_eq!(code, Some(0));
+                break;
+            }
+            _ => {}
+        }
+    }
+    write_frame(&mut stdin, &GuestRequest::Shutdown).unwrap();
+    assert!(child.wait().unwrap().success());
+    String::from_utf8_lossy(&out).trim().to_owned()
+}
+
+#[test]
+fn a_session_without_a_folder_starts_in_the_home() {
+    let home = std::env::temp_dir().canonicalize().unwrap();
+    let home = home.to_str().unwrap();
+    assert_eq!(pwd_without_folder(home), home);
+}
+
+#[test]
+fn a_missing_home_does_not_fail_a_session_without_a_folder() {
+    assert_eq!(pwd_without_folder("/menel-test/no/such/home"), "/");
+}
+
 #[test]
 fn version_mismatch_is_rejected() {
     let mut child = start();
