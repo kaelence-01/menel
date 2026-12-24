@@ -24,6 +24,7 @@ use crate::layout_store::{self, SavedFile, SavedLayout};
 use crate::links;
 use crate::search::{self, Search, SearchOutcome};
 use crate::selection::{self, Selection};
+use crate::shells::Distros;
 use crate::switcher::{Branches, Seed, same_path};
 use crate::view::vm::{
     AttentionRow, BELL_FLASH, CPU_HISTORY, Dot, GitChip, HostStatus, PaneView, ProjectView,
@@ -76,6 +77,29 @@ pub struct Here {
     /// `cwd` as displayed.
     pub shown: Option<String>,
     pub group: Option<String>,
+}
+
+impl Here {
+    /// The same place with `shell` instead of the source's. The folder is dropped when `shell`
+    /// cannot open it: a WSL folder in a native shell, or in another distro unless it is on a
+    /// Windows drive, which every distro mounts.
+    pub fn with_shell(self, shell: &str, distros: &Distros, os: &str) -> Self {
+        let kind = |s: &str| menel_workspace::resolve_shell(s, os).0;
+        let opens = |cwd: &String| match (kind(&self.shell), kind(shell)) {
+            (SessionKind::Wsl { distro: from }, SessionKind::Wsl { distro: to }) => {
+                distros.same(&from, &to) || cwd.starts_with("/mnt/")
+            }
+            (SessionKind::Wsl { .. }, SessionKind::Native) => false,
+            (SessionKind::Native, _) => true,
+        };
+        let cwd = self.cwd.filter(opens);
+        Self {
+            shell: shell.to_owned(),
+            shown: self.shown.filter(|_| cwd.is_some()),
+            cwd,
+            group: self.group,
+        }
+    }
 }
 
 /// One session as the UI knows it.
@@ -2486,7 +2510,7 @@ impl State {
             drop_preview: None,
             tab_insert: None,
             picker: None,
-            wsl: Default::default(),
+            shell_menu: None,
             // The workspace editor belongs to the app, like the palette.
             settings: None,
         }
@@ -2778,6 +2802,38 @@ mod tests {
                 group: Some("none".into())
             }
         );
+    }
+
+    #[test]
+    fn another_shell_keeps_only_a_folder_it_can_open() {
+        let distros = Distros::new(
+            vec!["Ubuntu".into(), "Debian".into()],
+            Some("Ubuntu".into()),
+        );
+        let cwd = |from: &str, cwd: &str, to: &str| {
+            let here = Here {
+                shell: from.into(),
+                cwd: Some(cwd.into()),
+                shown: Some(cwd.into()),
+                group: Some("api".into()),
+            };
+            let there = here.with_shell(to, &distros, "windows");
+            assert_eq!(there.shell, to);
+            assert_eq!(there.group.as_deref(), Some("api"));
+            assert_eq!(there.cwd, there.shown);
+            there.cwd
+        };
+        assert_eq!(cwd("powershell", r"C:\x", "wsl").as_deref(), Some(r"C:\x"));
+        assert_eq!(
+            cwd("wsl:Ubuntu", "/home/u", "wsl").as_deref(),
+            Some("/home/u")
+        );
+        assert_eq!(cwd("wsl:Debian", "/home/u", "wsl"), None);
+        assert_eq!(
+            cwd("wsl:Debian", "/mnt/c/x", "wsl").as_deref(),
+            Some("/mnt/c/x")
+        );
+        assert_eq!(cwd("wsl", "/home/u", "powershell"), None);
     }
 
     #[test]

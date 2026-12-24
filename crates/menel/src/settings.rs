@@ -13,6 +13,7 @@ use crate::delete;
 use crate::editor::{Editor, Place};
 use crate::editor_io::Known;
 use crate::general::GeneralForm;
+use crate::shells::Distros;
 use crate::view::vm::{
     DeleteSwitch, DeleteView, GeneralState, SettingsView, TomlPanel, TreeDrag, TreeZone,
     UpdateView, UpdatesFocus, UpdatesView, WorkspaceRow, WorkspacesView,
@@ -100,7 +101,7 @@ pub struct Settings {
     general: Option<GeneralForm>,
     /// Why the General form could not open.
     general_error: Option<String>,
-    distros: Vec<String>,
+    distros: Distros,
     general_scroll: usize,
     /// On a narrow window the centre column shows the TOML instead of the form. Kept while the tab
     /// is open.
@@ -124,7 +125,7 @@ impl Settings {
             updates_error: None,
             general: None,
             general_error: None,
-            distros: Vec::new(),
+            distros: Distros::default(),
             general_scroll: 0,
             centre_toml: false,
             drag: None,
@@ -156,7 +157,7 @@ impl Settings {
         }
     }
 
-    pub fn set_distros(&mut self, distros: Vec<String>) {
+    pub fn set_distros(&mut self, distros: Distros) {
         if let Some(g) = self.general.as_mut() {
             g.set_distros(distros.clone());
         }

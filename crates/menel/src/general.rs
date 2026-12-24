@@ -19,6 +19,7 @@ use crate::editor::{
 use crate::follow::{self, Follow};
 use crate::input::{Key, Mods};
 use crate::open_pane::is_wsl_shell;
+use crate::shells::Distros;
 use crate::view::vm::{
     ChoiceView, GeneralField, GeneralView, RestartFields, StatusKind, StatusLine, TomlPanel,
 };
@@ -60,7 +61,7 @@ pub struct GeneralForm {
     focus: GeneralField,
     caret: usize,
     memo: String,
-    distros: Vec<String>,
+    distros: Distros,
     conflict: bool,
     io_error: Option<String>,
     toml: String,
@@ -145,7 +146,7 @@ impl GeneralForm {
             focus: GeneralField::FontFamily,
             caret: 0,
             memo: String::new(),
-            distros: Vec::new(),
+            distros: Distros::default(),
             conflict: false,
             io_error: None,
             toml: String::new(),
@@ -165,7 +166,7 @@ impl GeneralForm {
         &self.saved
     }
 
-    pub fn set_distros(&mut self, distros: Vec<String>) {
+    pub fn set_distros(&mut self, distros: Distros) {
         self.distros = distros;
         self.dropdown = None;
     }
@@ -828,13 +829,13 @@ mod tests {
     #[test]
     fn the_shell_select_opens_a_list_with_the_mouse_and_the_keyboard() {
         let (_d, mut f) = form_for(None, "list");
-        f.set_distros(vec!["Ubuntu-24.04".into()]);
+        f.set_distros(Distros::new(vec!["Ubuntu-24.04".into()], None));
         f.click(GeneralField::Shell);
         assert_eq!(f.draft.shell, None, "opening changes nothing");
         let d = f.view(0).dropdown.unwrap();
         assert_eq!(
             d.options[..3],
-            ["Default", "WSL (default distro)", "wsl:Ubuntu-24.04"]
+            ["Default", "WSL (default: Ubuntu-24.04)", "wsl:Ubuntu-24.04"]
         );
         assert_eq!(d.options.last().map(String::as_str), Some("Other…"));
         assert_eq!(d.current, 0);

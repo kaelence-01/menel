@@ -102,7 +102,8 @@ system's bar. See *The title bar* below ([ADR-0020](../adr/0020-integrated-title
   focus to the next tab of the same project in sidebar order, else the previous one; another
   project takes it only when the closed tab was the last of its own. After the session
   tabs, the **Settings tab** (`⚙ Settings`, when open) is a view tab with no session (see
-  [The Settings tab](#the-settings-tab)); a `+` after it opens a new tab in the project. On the
+  [The Settings tab](#the-settings-tab)); a `+` after it opens a new tab in the project, with the
+  default shell when one is set. On the
   right, the **preset switcher** (Focus, Main + stack,
   Columns, Grid) as one segmented control: an OBSIDIAN track with the current preset on
   NEBULA_2 in STAR; a layout the user shaped by hand shows
@@ -138,11 +139,12 @@ system's bar. See *The title bar* below ([ADR-0020](../adr/0020-integrated-title
     SCRIM and a pad of four arrows. The arrow keys or a click on an arrow open a new tab like
     **New tab here** on that side of the pane; `Esc` or a click elsewhere cancels, and no key
     reaches the terminal meanwhile.
-- The sidebar is headed **Projects** (with `+ New` for an ungrouped session) and holds one
+- The sidebar is headed **Projects** (with a `+` for an ungrouped session; on Windows it opens
+  a `dropdown` of the WSL distros and PowerShell, on the default shell) and holds one
   **block** per project, with no frame: the block that holds the focused tab is an OBSIDIAN
   surface, and a coloured project has a left edge in its colour. The block header has a chevron
   (`▾` open, `▸` collapsed), the monogram tile, the name with `N tabs` in META, and a `+` that
-  opens a new tab in that project. A project with declared sessions (from a `menel.toml`) also
+  opens a new tab in that project, like the one of the tab bar. A project with declared sessions (from a `menel.toml`) also
   has a `⋯` left of the `+` that opens its workspace in Settings › Workspaces. An open block shows
   a summary line (`2 working`, `1 waiting`, each with its status mark), led by the Git chip of the
   project's first top-level tab when it has one (`⎇ develop ●3 · 1 working`; the statuses that do

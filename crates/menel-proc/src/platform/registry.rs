@@ -30,8 +30,14 @@ fn os_err(code: WIN32_ERROR) -> io::Error {
 
 /// See [`crate::platform::user_path`].
 pub(super) fn user_path() -> io::Result<Option<String>> {
-    let sub = wide("Environment");
-    let name = wide("Path");
+    user_string("Environment", "Path")
+}
+
+/// The text of `name` under `subkey` of `HKCU`, without expanding `%VAR%`; `Ok(None)` when the
+/// key or the value does not exist.
+pub(super) fn user_string(subkey: &str, name: &str) -> io::Result<Option<String>> {
+    let sub = wide(subkey);
+    let name = wide(name);
     let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
     let mut bytes = 0u32;
     // SAFETY: both names are NUL-terminated UTF-16 that outlive the call; with no data buffer the
@@ -167,6 +173,12 @@ mod tests {
     #[test]
     fn user_path_reads() {
         assert!(super::user_path().is_ok());
+    }
+
+    #[test]
+    fn a_missing_key_reads_as_none() {
+        let key = format!(r"Software\menel-test-does-not-exist-{}", std::process::id());
+        assert_eq!(super::user_string(&key, "X").unwrap(), None);
     }
 
     #[test]

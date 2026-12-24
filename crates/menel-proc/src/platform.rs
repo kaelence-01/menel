@@ -45,7 +45,7 @@ pub fn hide_console_window(cmd: &mut std::process::Command) {
 }
 
 /// Names of the installed WSL distros, in the order `wsl.exe -l -q` prints them. That list does
-/// not mark the default distro, so this cannot tell which one it is. Empty when WSL is missing,
+/// not mark the default distro: see [`wsl_default_distro`]. Empty when WSL is missing,
 /// the call fails or times out, and on every platform but Windows.
 pub fn wsl_distros() -> Vec<String> {
     #[cfg(windows)]
@@ -64,6 +64,33 @@ pub fn wsl_distros() -> Vec<String> {
     {
         Vec::new()
     }
+}
+
+/// Name of the distro `wsl.exe` starts when none is named, from the registry: `wsl.exe -l -v` marks
+/// it too, but in a table meant for people. `None` when it is not known, and on every platform but
+/// Windows.
+pub fn wsl_default_distro() -> Option<String> {
+    #[cfg(windows)]
+    {
+        const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
+        let id = registry::user_string(LXSS, "DefaultDistribution").ok()??;
+        registry::user_string(&format!(r"{LXSS}\{id}"), "DistributionName")
+            .ok()?
+            .filter(|n| !n.is_empty())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Whether a folder of `PATH` has the file `exe` (with its extension). Links are not followed: the
+/// Microsoft Store installs `pwsh.exe` as an app alias, which cannot be opened like a file.
+pub fn on_path(exe: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path)
+            .any(|dir| dir.join(exe).symlink_metadata().is_ok_and(|m| !m.is_dir()))
+    })
 }
 
 /// The distro names in the raw output of `wsl.exe -l -q`: UTF-16LE with an optional BOM, one name
@@ -331,6 +358,7 @@ mod tests {
     #[test]
     fn wsl_distros_is_empty_off_windows() {
         assert!(super::wsl_distros().is_empty());
+        assert_eq!(super::wsl_default_distro(), None);
     }
 
     #[test]

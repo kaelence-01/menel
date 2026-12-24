@@ -15,6 +15,7 @@ use menel_workspace::{
 
 use crate::dropdown::{self, Dropdown, Step};
 use crate::input::{Key, Mods};
+use crate::shells::Distros;
 use crate::view::vm::{
     ChoiceView, EditorField, EditorHit, EditorView, FieldProblem, ProjectForm, SessionForm,
     SessionItem, StatusKind, StatusLine,
@@ -30,8 +31,9 @@ pub(crate) const DEFAULT_LABEL: &str = "Default";
 /// The last slot of a select with free text: a value typed beside it.
 pub(crate) const OTHER_LABEL: &str = "Other…";
 
-/// Values and labels of the shell choices without the distros, in the order of the select.
-const WSL: (&str, &str) = ("wsl", "WSL (default distro)");
+/// The shell choices without the distros, in the order of the select; `shell_choices` labels WSL
+/// with the default distro.
+const WSL: &str = "wsl";
 const NATIVE: [(&str, &str); 3] = [
     ("pwsh", "PowerShell 7 (pwsh)"),
     ("powershell", "PowerShell"),
@@ -220,7 +222,7 @@ pub struct Editor {
     sources: Vec<Option<SessionId>>,
     from_open: bool,
     command_raw: Option<(usize, String)>,
-    distros: Vec<String>,
+    distros: Distros,
     memo: String,
     conflict: bool,
     conflict_start: bool,
@@ -264,7 +266,7 @@ impl Editor {
             sources: Vec::new(),
             from_open: false,
             command_raw: None,
-            distros: Vec::new(),
+            distros: Distros::default(),
             memo: String::new(),
             conflict: false,
             conflict_start: false,
@@ -320,7 +322,7 @@ impl Editor {
     }
 
     /// The WSL distros, for the shell selects.
-    pub fn set_distros(&mut self, distros: Vec<String>) {
+    pub fn set_distros(&mut self, distros: Distros) {
         self.distros = distros;
         self.changed();
     }
@@ -1665,10 +1667,15 @@ pub(crate) fn choice_of(
 
 /// The shells every shell select offers, without "Default" and "Other…": WSL, the WSL
 /// `distros`, then the native ones.
-pub(crate) fn shell_choices(distros: &[String]) -> Items {
-    let mut items: Items = vec![(WSL.0.to_owned(), WSL.1.to_owned())];
+pub(crate) fn shell_choices(distros: &Distros) -> Items {
+    let default = distros.default.as_deref();
+    let wsl = default.map_or("WSL (default distro)".to_owned(), |d| {
+        format!("WSL (default: {d})")
+    });
+    let mut items: Items = vec![(WSL.to_owned(), wsl)];
     items.extend(
         distros
+            .names
             .iter()
             .map(|d| (format!("wsl:{d}"), format!("wsl:{d}"))),
     );

@@ -305,12 +305,24 @@ here** then opens a local session in a folder that may not exist.
 
 ### WSL distributions
 
-**New session: WSL** and a shell setting of `wsl` open the distribution Windows marks as default.
-With two or more distributions installed, a `▾` next to **+ New** in the sidebar lists them: pick
-one (click, or Up/Down and Enter; Esc closes) and the session opens there. The command palette
-offers the same choice. Docker Desktop's internal distributions are not listed. A distribution
-needs `menel-guest` (see [Install and run](#install-and-run)); without it the session fails to
-start and MENEL says so. To always use one, set `default = "wsl:<distro>"` under `[shell]`.
+On Windows the `+` next to **Projects** in the sidebar lists the shells of a new session: each WSL
+distribution, PowerShell, and PowerShell 7 when it is installed. The list opens on your default
+shell, so `+` and Enter opens it; pick another with a click, or Up/Down and Enter (Esc closes). On
+Linux and macOS the `+` opens the default shell at once. The command palette has the same
+distributions and marks the one Windows uses by default. Docker Desktop's internal distributions
+are not listed. A distribution needs `menel-guest` (see [Install and run](#install-and-run));
+without it the session fails to start and MENEL says so.
+
+A shell setting of `wsl` opens the distribution Windows marks as default, even if that changes. To
+always use one, set `default = "wsl:<distro>"` under `[shell]`.
+
+### The `+` of a project
+
+The `+` of the tab bar and of each project opens a tab in that project with your default shell, set
+in Settings › General or under `[shell]`. It keeps the folder of the project's tab when that shell
+can open it: `C:\src` becomes `/mnt/c/src` in WSL, but a WSL folder does not exist for PowerShell, so
+that tab starts in your home. With no default shell set, it opens the same kind of shell as the
+project's tab, as Ctrl+Shift+T always does.
 
 ### Command palette
 
@@ -319,8 +331,8 @@ in the name), move with Up/Down and run with Enter or a click. Esc or a click ou
 Besides the shortcuts above it has:
 
 - **New session: WSL / PowerShell / PowerShell 7 / Command Prompt** (Windows): a session with
-  that shell, whatever the default is. With two or more WSL distributions there is also one
-  **New session: WSL \<distro\>** per distribution (see [WSL distributions](#wsl-distributions)).
+  that shell, whatever the default is. WSL shows as one **New session: WSL \<distro\>** per
+  distribution (see [WSL distributions](#wsl-distributions)).
 - **New session here**: a session with the focused session's kind of shell (the same WSL
   distribution, or a Windows shell) in its folder. Only there once the shell reports its folder
   (see [Session folder](#session-folder)).

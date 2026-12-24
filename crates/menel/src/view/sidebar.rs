@@ -9,7 +9,7 @@ use super::theme::{
     CYAN, NEBULA_2, OBSIDIAN, SILVER, WAITING, format_mem, project_color, project_tint, radius,
     size, space, status_color, text,
 };
-use super::ui::{self, ButtonKind, Glyph};
+use super::ui::{self, Glyph};
 use super::update;
 use super::vm::{Dot, Hit, HostStatus, ProjectView, SessionRow, ViewModel, monogram};
 
@@ -220,18 +220,7 @@ pub(crate) fn draw(
 
     let band = ui::section_heading(c, below, "Projects");
     let right = band.x + band.w - c.px(space::L);
-    let arrow = vm.wsl.offered.then(|| {
-        let r = ui::icon_button(c, right, band.y + band.h / 2.0, "▾");
-        c.hit(r, Hit::NewSessionDistro);
-        r
-    });
-    let new = ui::button(
-        c,
-        arrow.map_or(right, |r| r.x - c.px(space::XS)),
-        band.y + (band.h - c.px(size::CONTROL_H)) / 2.0,
-        "+ New",
-        ButtonKind::Secondary,
-    );
+    let new = ui::icon_button(c, right, band.y + band.h / 2.0, "+");
     c.hit(new, Hit::NewSession);
     let toggle = ui::glyph_button(
         c,
@@ -288,10 +277,10 @@ pub(crate) fn draw(
         );
     }
     // Last, so its rows win the clicks over the session list under them.
-    if let Some(menu) = &vm.wsl.menu {
+    if let Some(menu) = &vm.shell_menu {
         let anchor = rect(area.x + pad, new.y, (area.w - 2.0 * pad).max(0.0), new.h);
         for (i, r) in ui::dropdown(c, anchor, menu, area) {
-            c.hit(r, Hit::Distro(i));
+            c.hit(r, Hit::NewSessionShell(i));
         }
     }
     chip
@@ -760,7 +749,7 @@ mod tests {
             drop_preview: None,
             tab_insert: None,
             picker: None,
-            wsl: Default::default(),
+            shell_menu: None,
             settings: None,
         }
     }

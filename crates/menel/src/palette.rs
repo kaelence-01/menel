@@ -8,6 +8,7 @@ use crate::config::Profile;
 use crate::input::{Key, Mods};
 use crate::keys::{self, Shortcut};
 use crate::settings::Section;
+use crate::shells::Distros;
 use crate::state::Here;
 use crate::switcher::{Branches, Seed, Switcher};
 use crate::view::vm::{PaletteItem, PaletteView};
@@ -277,31 +278,34 @@ pub fn entries(
     list
 }
 
-/// The distros a session can be opened in: Docker's internal ones are not for shells.
-pub fn session_distros(mut all: Vec<String>) -> Vec<String> {
-    all.retain(|d| !d.starts_with("docker-desktop"));
-    all
-}
-
-/// Adds one "New session" entry per distro under "New session: WSL", which keeps opening the
-/// default one. With fewer than two distros there is nothing to choose.
-pub fn add_distro_entries(list: &mut Vec<Entry>, distros: &[String]) {
+/// Replaces "New session: WSL" with one entry per distro, as it opens one of them. It stays while
+/// the distros are not known.
+pub fn name_distros(list: &mut Vec<Entry>, distros: &Distros) {
     let Some(at) = list.iter().position(|e| e.label == "New session: WSL") else {
         return;
     };
-    if distros.len() < 2 {
+    if distros.names.is_empty() {
         return;
     }
-    let entries = distros.iter().map(|d| {
+    let entries = distros.names.iter().map(|d| {
         let action = Action::NewSession {
             shell: format!("wsl:{d}"),
             cwd: None,
             name: None,
             group: None,
         };
-        entry(&format!("New session: WSL {d}"), "", EntryKind::Run(action))
+        let hint = if distros.is_default(d) {
+            "default distro"
+        } else {
+            ""
+        };
+        entry(
+            &format!("New session: WSL {d}"),
+            hint,
+            EntryKind::Run(action),
+        )
     });
-    list.splice(at + 1..at + 1, entries);
+    list.splice(at..=at, entries);
 }
 
 /// "Restart lost sessions", first in the list, for `lost` sessions; the app adds it while there
@@ -867,38 +871,6 @@ impl Palette {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn each_distro_gets_its_own_entry_under_the_default_one() {
-        let mut list = entries("wsl", &[], "windows", None, false);
-        let distros = session_distros(
-            ["Ubuntu", "docker-desktop", "Ubuntu-26.04"]
-                .map(str::to_owned)
-                .to_vec(),
-        );
-        add_distro_entries(&mut list, &distros);
-        let labels: Vec<_> = list[1..4].iter().map(|e| e.label.as_str()).collect();
-        assert_eq!(
-            labels,
-            [
-                "New session: WSL",
-                "New session: WSL Ubuntu",
-                "New session: WSL Ubuntu-26.04"
-            ]
-        );
-        assert!(matches!(
-            &list[3].what,
-            EntryKind::Run(Action::NewSession { shell, .. }) if shell == "wsl:Ubuntu-26.04"
-        ));
-    }
-
-    #[test]
-    fn one_distro_adds_no_entry() {
-        let mut list = entries("wsl", &[], "windows", None, false);
-        let before = list.len();
-        add_distro_entries(&mut list, &["Ubuntu".to_owned()]);
-        assert_eq!(list.len(), before);
-    }
-
     use super::*;
 
     const NONE: Mods = Mods {
@@ -909,6 +881,36 @@ mod tests {
 
     fn labels(p: &Palette) -> Vec<String> {
         p.view().items.into_iter().map(|i| i.label).collect()
+    }
+
+    #[test]
+    fn the_distros_take_the_place_of_plain_wsl() {
+        let mut list = entries("wsl", &[], "windows", None, false);
+        let names = ["Ubuntu", "Ubuntu-26.04"].map(str::to_owned).to_vec();
+        name_distros(&mut list, &Distros::new(names, Some("Ubuntu".into())));
+        let rows: Vec<_> = list[1..4]
+            .iter()
+            .map(|e| (e.label.as_str(), e.hint.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("New session: WSL Ubuntu", "default distro"),
+                ("New session: WSL Ubuntu-26.04", ""),
+                ("New session: PowerShell", "")
+            ]
+        );
+        assert!(matches!(
+            &list[2].what,
+            EntryKind::Run(Action::NewSession { shell, .. }) if shell == "wsl:Ubuntu-26.04"
+        ));
+    }
+
+    #[test]
+    fn plain_wsl_stays_while_the_distros_are_not_known() {
+        let mut list = entries("wsl", &[], "windows", None, false);
+        name_distros(&mut list, &Distros::default());
+        assert_eq!(list[1].label, "New session: WSL");
     }
 
     fn type_text(p: &mut Palette, text: &str) {

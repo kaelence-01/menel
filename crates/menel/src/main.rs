@@ -33,6 +33,7 @@ mod search;
 mod selection;
 mod selftest;
 mod settings;
+mod shells;
 mod state;
 mod switcher;
 mod update;

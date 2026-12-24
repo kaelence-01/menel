@@ -298,19 +298,11 @@ pub struct ViewModel {
     pub tab_insert: Option<f32>,
     /// The pane over which the split direction picker is open.
     pub picker: Option<SessionId>,
-    /// The distro choice next to "+ New".
-    pub wsl: WslPicker,
+    /// The open list of shells under the `+` of the sidebar. The app fills it in.
+    pub shell_menu: Option<DropdownView>,
     /// The Settings tab (ADR-0017): its tab in the tab bar while it is open, and the centre area
     /// instead of the panes while it is focused.
     pub settings: Option<SettingsView>,
-}
-
-/// The `▾` next to "+ New" and its open list. The app fills it in.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct WslPicker {
-    /// There are at least two distros to choose from, so the `▾` is drawn.
-    pub offered: bool,
-    pub menu: Option<DropdownView>,
 }
 
 /// The version mark next to the wordmark, the update chip in the command line and its popover
@@ -870,12 +862,10 @@ pub enum Hit {
     Session(SessionId),
     /// Focus this pane (click inside a pane).
     Pane(SessionId),
-    /// Start a new shell session.
+    /// The `+` of the sidebar: open the list of shells, or a session where there is no choice.
     NewSession,
-    /// The `▾` next to "+ New": open the list of WSL distros.
-    NewSessionDistro,
     /// An option of that list, by position.
-    Distro(usize),
+    NewSessionShell(usize),
     /// Collapse or expand the project block of this group.
     ToggleProject(String),
     /// New tab in this group (the `+` of its block); empty for the ungrouped block.

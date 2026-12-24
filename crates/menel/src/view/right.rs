@@ -303,7 +303,7 @@ mod tests {
             drop_preview: None,
             tab_insert: None,
             picker: None,
-            wsl: Default::default(),
+            shell_menu: None,
             settings: None,
         }
     }
