@@ -41,6 +41,7 @@ fn main() {
         launcher: GuestLauncher::Wsl {
             wsl_exe: arg("--wsl-exe").unwrap_or_else(|| "wsl.exe".into()),
             guest_path,
+            guest_copy: None,
         },
     });
     let spec = SessionSpec {

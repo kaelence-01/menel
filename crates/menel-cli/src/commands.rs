@@ -69,7 +69,7 @@ Commands:
   status [PATH|NAME] [--json]      declared vs running sessions of a workspace
   update [--check] [--yes] [--json]
                                    check for a new MENEL release and install it
-  setup path add|remove DIR | setup guest FILE
+  setup path add|remove DIR | setup guest [FILE] [--distro NAME]
                                    used by the Windows setup
 
 Options:
@@ -153,7 +153,7 @@ session is a declared one (started by `menel-cli up`, named by menel.toml).
             "Usage: menel-cli update [--check] [--yes] [--json]\n\nLooks for a newer MENEL release on GitHub and installs it into the folder of this\nmenel-cli. It stops the session host first only when the new release speaks another\nprotocol, which ends the running sessions; it says so and asks before doing it.\n  --check   only report whether a newer release exists\n  --yes     install without asking\n  --json    with --check: print {\"current\",\"latest\",\"restarts_host\",\"notes\"}\n"
         }
         "setup" => {
-            "Usage: menel-cli setup path add|remove DIR\n       menel-cli setup guest FILE\n\nSteps the Windows setup runs (ADR-0011). `path` adds or removes DIR on the user's Path.\n`guest` installs the Linux menel-guest FILE into every WSL distro that has one, or into the\ndefault distro.\n"
+            "Usage: menel-cli setup path add|remove DIR\n       menel-cli setup guest [FILE] [--distro NAME]\n\nSteps the Windows setup runs (ADR-0011). `path` adds or removes DIR on the user's Path.\n`guest` installs the Linux menel-guest FILE (default: the copy next to menel-cli) into every\nWSL distro but Docker Desktop's, or only into NAME with --distro. Exit 1 when no distro got it.\n"
         }
         _ => return None,
     })

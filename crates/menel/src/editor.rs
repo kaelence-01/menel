@@ -330,6 +330,16 @@ impl Editor {
         &self.baseline.name
     }
 
+    /// The workspace's name in the file on disk.
+    pub fn saved_name(&self) -> &str {
+        &self.saved.name
+    }
+
+    /// There is a file to delete and no load or save is under way.
+    pub fn can_delete(&self) -> bool {
+        self.exists && self.phase == Phase::Ready
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.draft != self.saved
     }
@@ -1563,6 +1573,7 @@ impl Editor {
                 })
                 .collect(),
             header: self.header,
+            can_delete: self.can_delete(),
             selected: (!self.header && !self.draft.sessions.is_empty()).then_some(self.selected),
             detail,
             status: self.status(),

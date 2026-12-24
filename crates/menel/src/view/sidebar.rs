@@ -219,9 +219,15 @@ pub(crate) fn draw(
     }
 
     let band = ui::section_heading(c, below, "Projects");
+    let right = band.x + band.w - c.px(space::L);
+    let arrow = vm.wsl.offered.then(|| {
+        let r = ui::icon_button(c, right, band.y + band.h / 2.0, "▾");
+        c.hit(r, Hit::NewSessionDistro);
+        r
+    });
     let new = ui::button(
         c,
-        band.x + band.w - c.px(space::L),
+        arrow.map_or(right, |r| r.x - c.px(space::XS)),
         band.y + (band.h - c.px(size::CONTROL_H)) / 2.0,
         "+ New",
         ButtonKind::Secondary,
@@ -280,6 +286,13 @@ pub(crate) fn draw(
             text::META,
             Some(area.w - 2.0 * pad),
         );
+    }
+    // Last, so its rows win the clicks over the session list under them.
+    if let Some(menu) = &vm.wsl.menu {
+        let anchor = rect(area.x + pad, new.y, (area.w - 2.0 * pad).max(0.0), new.h);
+        for (i, r) in ui::dropdown(c, anchor, menu, area) {
+            c.hit(r, Hit::Distro(i));
+        }
     }
     chip
 }
@@ -747,6 +760,7 @@ mod tests {
             drop_preview: None,
             tab_insert: None,
             picker: None,
+            wsl: Default::default(),
             settings: None,
         }
     }

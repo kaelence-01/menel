@@ -34,6 +34,8 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::config::{self, Config, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::config_edit::General;
+use crate::delete;
+use crate::dropdown::{Dropdown, Step};
 use crate::editor::{self, Adoption, Editor, RestartScope, SaveOutcome};
 use crate::editor_io::{self, KnownList, Opened, ReloadDone, SaveDone};
 use crate::follow::{self, Follow, Stamp};
@@ -54,7 +56,7 @@ use crate::update::{FirstStart, Updater, first_start};
 use crate::view;
 use crate::view::vm::{
     CaptionKind, EditorHit, Hit, HitRegion, SettingsHit, TitleBarView, UpdateState, UpdateView,
-    UpdatesFocus, UpdatesView, ViewConfig,
+    UpdatesFocus, UpdatesView, ViewConfig, WslPicker,
 };
 use crate::workspace;
 use crate::workspace::Seed;
@@ -93,6 +95,7 @@ enum UserEvent {
         ticket: u64,
         distros: Vec<String>,
     },
+    Distros(Vec<String>),
     EditorSaved {
         ticket: u64,
         done: Box<SaveDone>,
@@ -101,6 +104,7 @@ enum UserEvent {
         ticket: u64,
         done: Box<ReloadDone>,
     },
+    WorkspaceDeleted(Box<delete::Done>),
     /// The workspace file of the form opened as `ticket` was looked at.
     Followed {
         ticket: u64,
@@ -232,6 +236,8 @@ fn spawn_known_workspaces(want: Option<String>, proxy: EventLoopProxy<UserEvent>
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OpenWhat {
     File(PathBuf),
+    /// Like `File`, then asks to confirm its deletion.
+    Delete(PathBuf),
     Dir {
         dir: String,
         home: Option<String>,
@@ -258,12 +264,22 @@ impl OpenWhat {
     /// The path the sheet shows while it loads.
     fn shown(&self) -> PathBuf {
         match self {
-            Self::File(path) => path.clone(),
+            Self::File(path) | Self::Delete(path) => path.clone(),
             Self::Dir { dir, .. } => Path::new(dir).join(menel_workspace::FILE_NAME),
             Self::Home { file, .. } | Self::SaveAs { file, .. } => file.clone(),
             Self::Add { path, .. } => path.clone(),
         }
     }
+}
+
+/// `wsl.exe` can take seconds, so the list is read off the UI thread.
+fn spawn_distro_list(proxy: EventLoopProxy<UserEvent>) {
+    std::thread::spawn(move || {
+        let distros = palette::session_distros(menel_proc::wsl_distros());
+        if !distros.is_empty() {
+            let _ = proxy.send_event(UserEvent::Distros(distros));
+        }
+    });
 }
 
 /// Opens the editor's file, then lists the WSL distros, which can take seconds.
@@ -283,7 +299,7 @@ fn spawn_editor_open(ticket: u64, what: OpenWhat, proxy: EventLoopProxy<UserEven
             })
         };
         let result = match &what {
-            OpenWhat::File(path) => open_known(path),
+            OpenWhat::File(path) | OpenWhat::Delete(path) => open_known(path),
             OpenWhat::Add {
                 path,
                 session,
@@ -336,6 +352,16 @@ fn spawn_editor_reload(ticket: u64, job: editor::ReloadJob, proxy: EventLoopProx
             ticket,
             done: Box::new(done),
         });
+    });
+}
+
+fn spawn_workspace_delete(ask: delete::Ask, proxy: EventLoopProxy<UserEvent>) {
+    thread::spawn(move || {
+        let os = std::env::consts::OS;
+        let done = delete::run(os, ask, menel_proc::move_to_trash, &|p| {
+            config::forget_workspace(os, p)
+        });
+        let _ = proxy.send_event(UserEvent::WorkspaceDeleted(Box::new(done)));
     });
 }
 
@@ -406,6 +432,9 @@ struct App {
     window_title: String,
     held: Option<Held>,
     picker: Option<SessionId>,
+    /// Last known distros; refreshed each time they are about to be offered.
+    distros: Vec<String>,
+    distro_menu: Option<Dropdown>,
     last_motion: Option<(SessionId, (u16, u16))>,
     hover_probe: Option<(SessionId, (u16, u16))>,
     pointer_cursor: bool,
@@ -437,6 +466,10 @@ struct App {
     settings: Option<Settings>,
     pending_open: Option<OpenWhat>,
     editor_ticket: u64,
+    /// The ticket of the form that opens to confirm its deletion.
+    delete_on_open: Option<u64>,
+    /// Sessions of deleted workspaces that wait to end before they are forgotten.
+    forgets: delete::Forgets,
     /// What the Settings tab last saw of the open workspace file; `None` until the next look.
     follow_seen: Option<(PathBuf, Stamp)>,
     /// A look at the workspace file is on a worker.
@@ -485,6 +518,8 @@ impl App {
             window_title: String::new(),
             held: None,
             picker: None,
+            distros: Vec::new(),
+            distro_menu: None,
             last_motion: None,
             hover_probe: None,
             pointer_cursor: false,
@@ -521,6 +556,8 @@ impl App {
             settings: None,
             pending_open: None,
             editor_ticket: 0,
+            delete_on_open: None,
+            forgets: delete::Forgets::default(),
             follow_seen: None,
             follow_inflight: false,
             follow_due: None,
@@ -666,6 +703,7 @@ impl App {
         }
         if closed {
             self.client = None;
+            self.forgets.clear();
             self.lost_noticed = false;
             self.state
                 .on_disconnected("connection to the host was lost".into());
@@ -686,6 +724,9 @@ impl App {
         }
         if !self.restarts.is_empty() {
             out.extend(self.restarts.update(&self.state.infos()));
+        }
+        if !self.forgets.is_empty() {
+            out.extend(self.forgets.update(&self.state.infos()));
         }
         for (id, text) in self.state.take_clipboard() {
             let from = self.state.sessions.get(&id).map(|s| s.info.name.clone());
@@ -1158,6 +1199,7 @@ impl App {
     // ----- command palette -------------------------------------------------------------------
 
     fn toggle_palette(&mut self) {
+        self.distro_menu = None;
         if self.palette.take().is_none() {
             let env_shell = std::env::var("SHELL").ok();
             let here = self.state.here(
@@ -1172,6 +1214,8 @@ impl App {
                 here,
                 self.state.focused_has_git(),
             );
+            palette::add_distro_entries(&mut entries, &self.distros);
+            spawn_distro_list(self.proxy.clone());
             let lost = self.state.restart_lost().len();
             if lost > 0 {
                 entries.insert(0, palette::restart_lost_entry(lost));
@@ -1244,6 +1288,10 @@ impl App {
             Action::OpenSettings(section) => self.open_settings(Some(section)),
             Action::EditWorkspace => self.edit_workspace(self.state.focused_declared_group()),
             Action::OpenWorkspaceFile { path } => self.route(OpenWhat::File(path)),
+            Action::PickWorkspaceToDelete => {
+                self.pick_workspace(Palette::workspaces_to_delete(), None);
+            }
+            Action::DeleteWorkspace { path } => self.delete_from_list(path),
             Action::OpenWorkspaceDir { dir } => {
                 let shell = self.new_workspace_shell();
                 self.route(OpenWhat::Dir {
@@ -1353,6 +1401,7 @@ impl App {
         }
         self.state.close_search();
         self.picker = None;
+        self.distro_menu = None;
         self.palette = Some(Palette::workspaces_to_add());
         self.cancel_held();
         self.last_motion = None;
@@ -1381,9 +1430,14 @@ impl App {
     /// "Edit workspace…" and the `⋯` of a project: the palette lists the known workspaces while
     /// a worker reads them, and the one named `want` opens straight away when it is listed.
     fn edit_workspace(&mut self, want: Option<String>) {
+        self.pick_workspace(Palette::workspaces(), want);
+    }
+
+    fn pick_workspace(&mut self, palette: Palette, want: Option<String>) {
         self.state.close_search();
         self.picker = None;
-        self.palette = Some(Palette::workspaces());
+        self.distro_menu = None;
+        self.palette = Some(palette);
         self.cancel_held();
         self.last_motion = None;
         self.update_hover();
@@ -1448,6 +1502,7 @@ impl App {
         }
         self.state.close_search();
         self.picker = None;
+        self.distro_menu = None;
         self.cancel_held();
         self.last_motion = None;
         self.clear_hover();
@@ -1515,7 +1570,10 @@ impl App {
                 self.pending_open = Some(what);
                 self.redraw();
             }
-            Route::Busy => self.banner("Wait for the save to finish".to_owned()),
+            Route::Busy => {
+                let what = if s.is_deleting() { "delete" } else { "save" };
+                self.banner(format!("Wait for the {what} to finish"));
+            }
         }
     }
 
@@ -1523,6 +1581,9 @@ impl App {
     fn open_editor(&mut self, what: OpenWhat) {
         self.editor_ticket += 1;
         self.follow_seen = None;
+        if matches!(what, OpenWhat::Delete(_)) {
+            self.delete_on_open = Some(self.editor_ticket);
+        }
         let Some(s) = self.settings.as_mut() else {
             return;
         };
@@ -1564,6 +1625,9 @@ impl App {
                 if let Some(s) = self.settings.as_mut() {
                     s.follow_selection();
                 }
+                if self.delete_on_open == Some(ticket) {
+                    self.ask_delete();
+                }
             }
             Err(e) => {
                 if let Some(s) = self.settings.as_mut() {
@@ -1573,6 +1637,74 @@ impl App {
             }
         }
         self.redraw();
+    }
+
+    // ----- deleting a workspace --------------------------------------------------------------
+
+    /// "Delete workspace…" of the palette, once a workspace is picked. The one the form already
+    /// shows keeps its draft.
+    fn delete_from_list(&mut self, path: PathBuf) {
+        let shown = self
+            .settings
+            .as_ref()
+            .and_then(Settings::editor)
+            .is_some_and(|e| e.path() == path && e.can_delete());
+        if shown {
+            self.open_settings(Some(Section::Workspaces));
+            self.ask_delete();
+        } else {
+            self.route(OpenWhat::Delete(path));
+        }
+    }
+
+    fn ask_delete(&mut self) {
+        let os = std::env::consts::OS;
+        let home = menel_workspace::home(os, &|k| std::env::var(k).ok());
+        if let Some(s) = self.settings.as_mut() {
+            s.ask_delete(os, home.as_deref());
+        }
+        self.redraw();
+    }
+
+    fn confirm_delete(&mut self) {
+        if let Some(ask) = self.settings.as_mut().and_then(Settings::confirm_delete) {
+            spawn_workspace_delete(ask, self.proxy.clone());
+        }
+        self.redraw();
+    }
+
+    fn workspace_deleted(&mut self, done: delete::Done) {
+        if let Some(s) = self.settings.as_mut()
+            && s.finish_delete(&done)
+        {
+            self.editor_ticket += 1;
+            self.follow_seen = None;
+        }
+        if done.result.is_ok() {
+            let name = &done.ask.name;
+            if done.ask.stop_sessions {
+                // Whatever would spawn a session of it again goes first.
+                self.pending
+                    .replace(name, workspace::PendingChildren::default());
+                self.forgets.add(self.restarts.cancel(name));
+            }
+            let infos = self.state.infos();
+            self.forgets.add(done.ended_sessions(&infos));
+            let mut msgs = self.forgets.stop(done.sessions_to_stop(&infos));
+            msgs.extend(self.forgets.update(&infos));
+            self.send(msgs);
+            // A name no workspace has: the reload fills the tree without opening one.
+            spawn_known_workspaces(Some(String::new()), self.proxy.clone());
+        }
+        self.banner(done.banner());
+        self.redraw();
+    }
+
+    /// The form takes no input: its delete is being confirmed or is under way.
+    fn delete_blocks_form(&self) -> bool {
+        self.settings.as_ref().is_some_and(|s| {
+            s.asking_delete().is_some() || (s.section() == Section::Workspaces && s.is_deleting())
+        })
     }
 
     fn editor_effect(&mut self, effect: editor::Effect) {
@@ -1629,6 +1761,26 @@ impl App {
             }
             return;
         }
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|s| s.asking_delete().is_some())
+        {
+            match key {
+                Key::Enter => self.confirm_delete(),
+                Key::Escape => {
+                    if let Some(s) = self.settings.as_mut() {
+                        s.cancel_delete();
+                    }
+                    self.redraw();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.delete_blocks_form() {
+            return;
+        }
         let section = self.settings.as_ref().map(Settings::section);
         if section == Some(Section::Updates) {
             return self.updates_key(&key);
@@ -1653,6 +1805,9 @@ impl App {
 
     /// Committed text for the form of the section that is shown.
     fn settings_insert(&mut self, text: &str) {
+        if self.delete_blocks_form() {
+            return;
+        }
         if self.settings.as_ref().map(Settings::section) == Some(Section::General) {
             if let Some(g) = self.settings.as_mut().and_then(Settings::general_mut) {
                 g.insert_text(text);
@@ -1672,7 +1827,8 @@ impl App {
 
     /// A click on a control of the form.
     fn editor_hit(&mut self, hit: EditorHit) {
-        if self.settings.as_ref().and_then(Settings::asking).is_some() {
+        if self.settings.as_ref().and_then(Settings::asking).is_some() || self.delete_blocks_form()
+        {
             return;
         }
         if let Some(effect) = self.editor_mut().map(|e| e.click(&hit)) {
@@ -1687,6 +1843,22 @@ impl App {
             SettingsHit::Discard => return self.settings_discard(true),
             SettingsHit::KeepEditing => return self.settings_discard(false),
             _ if self.settings.as_ref().and_then(Settings::asking).is_some() => return,
+            SettingsHit::ConfirmDelete => return self.confirm_delete(),
+            SettingsHit::CancelDelete => {
+                if let Some(s) = self.settings.as_mut() {
+                    s.cancel_delete();
+                }
+            }
+            SettingsHit::DeleteToggle(which) => {
+                if let Some(s) = self.settings.as_mut() {
+                    s.toggle_delete(which);
+                }
+            }
+            _ if self
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.asking_delete().is_some()) => {}
+            SettingsHit::DeleteWorkspace => self.ask_delete(),
             SettingsHit::Section(section) => {
                 if let Some(s) = self.settings.as_mut() {
                     s.set_section(section);
@@ -2168,6 +2340,7 @@ impl App {
         };
         self.follow_due = Some(Instant::now() + FOLLOW_EVERY);
         let polled = s.general_mut().map(GeneralForm::poll);
+        let deleting = s.is_deleting();
         let watch = s
             .editor()
             .filter(|e| e.is_ready() && e.exists())
@@ -2188,7 +2361,7 @@ impl App {
             Some(Polled::Nothing) => {}
             None => self.ensure_general(),
         }
-        if let Some(path) = watch.filter(|_| !self.follow_inflight) {
+        if let Some(path) = watch.filter(|_| !self.follow_inflight && !deleting) {
             self.follow_inflight = true;
             let seen = self
                 .follow_seen
@@ -2630,6 +2803,9 @@ impl App {
             }
             // Handled by `picker_click` while the picker is open, the only time it is drawn.
             Hit::SplitTo(_) => {}
+            Hit::NewSessionDistro => self.open_distro_menu(),
+            // Handled by `distro_menu_click`, as the split picker's.
+            Hit::Distro(_) => {}
             Hit::CloseTab(id) => {
                 if self.state.focus(id) {
                     self.after_change(Vec::new());
@@ -2898,6 +3074,60 @@ impl App {
         }
     }
 
+    // ----- distro menu -----------------------------------------------------------------------
+
+    fn open_distro_menu(&mut self) {
+        let default = self.default_shell();
+        let current = default
+            .strip_prefix("wsl:")
+            .and_then(|d| self.distros.iter().position(|x| x == d))
+            .unwrap_or(0);
+        self.state.close_search();
+        self.cancel_held();
+        self.last_motion = None;
+        self.picker = None;
+        self.distro_menu = Some(Dropdown::new(self.distros.clone(), current));
+        self.update_hover();
+        spawn_distro_list(self.proxy.clone());
+        self.redraw();
+    }
+
+    fn distro_menu_key(&mut self, key: &Key) {
+        let Some(menu) = self.distro_menu.as_mut() else {
+            return;
+        };
+        match menu.key(key) {
+            Step::Stay => self.redraw(),
+            Step::Pick(i) => self.choose_distro(i),
+            Step::Close => {
+                self.distro_menu = None;
+                self.redraw();
+            }
+        }
+    }
+
+    fn distro_menu_click(&mut self, button: MouseButton) {
+        let (x, y) = self.cursor;
+        match self.hit_at(x, y) {
+            Some(Hit::Distro(i)) if button == MouseButton::Left => self.choose_distro(i),
+            _ => {
+                self.distro_menu = None;
+                self.redraw();
+            }
+        }
+    }
+
+    fn choose_distro(&mut self, index: usize) {
+        let Some(menu) = self.distro_menu.take() else {
+            return;
+        };
+        if let Some(distro) = menu.options.get(index) {
+            self.leave_settings();
+            self.spawn(&format!("wsl:{distro}"), None, None, None);
+        }
+        self.redraw();
+    }
+
     // ----- split picker ----------------------------------------------------------------------
 
     fn open_picker(&mut self) {
@@ -2983,6 +3213,12 @@ impl App {
         if self.palette.is_some() {
             if st == ElementState::Pressed && button == MouseButton::Left {
                 self.palette_click();
+            }
+            return;
+        }
+        if self.distro_menu.is_some() {
+            if st == ElementState::Pressed {
+                self.distro_menu_click(button);
             }
             return;
         }
@@ -3101,6 +3337,7 @@ impl App {
         if btn == MouseBtn::Left
             && self.in_settings()
             && self.settings.as_ref().and_then(Settings::asking).is_none()
+            && !self.delete_blocks_form()
             && let Some(Hit::Settings(SettingsHit::TreeHandle(n))) = self.hit_at(cx, cy)
         {
             if let Some(s) = self.settings.as_mut() {
@@ -3227,6 +3464,7 @@ impl App {
             Some(_) => None,
             None if self.palette.is_some()
                 || self.picker.is_some()
+                || self.distro_menu.is_some()
                 || self.updater.popover_open() =>
             {
                 None
@@ -3249,8 +3487,10 @@ impl App {
 
     fn pointer_moved(&mut self) {
         self.update_cursor();
-        let overlay =
-            self.palette.is_some() || self.updater.popover_open() || self.picker.is_some();
+        let overlay = self.palette.is_some()
+            || self.updater.popover_open()
+            || self.picker.is_some()
+            || self.distro_menu.is_some();
         let (x, y) = self.cursor;
         let hover = match self.hit_at(x, y) {
             Some(Hit::Caption(kind)) if !overlay => Some(kind),
@@ -3417,7 +3657,7 @@ impl App {
             }
             return;
         }
-        if self.palette.is_some() || self.updater.popover_open() {
+        if self.palette.is_some() || self.updater.popover_open() || self.distro_menu.is_some() {
             return;
         }
         if self.in_settings() && self.wheel_toml(delta) {
@@ -3533,6 +3773,10 @@ impl App {
             self.picker = None;
         }
         vm.picker = self.picker;
+        vm.wsl = WslPicker {
+            offered: self.distros.len() >= 2,
+            menu: self.distro_menu.as_ref().map(Dropdown::view),
+        };
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
@@ -3721,6 +3965,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.size = (size.width.max(1), size.height.max(1));
         self.window = Some(window);
         self.renderer = Some(renderer);
+        spawn_distro_list(self.proxy.clone());
         if let Some(warning) = self.apply_font_family() {
             let text = match &self.state.banner {
                 Some((prev, _)) => format!("{prev}; {warning}"),
@@ -3779,8 +4024,14 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw();
                 }
             }
+            UserEvent::Distros(distros) => {
+                // An open list keeps its options, so a click cannot land on a moved row.
+                self.distros = distros;
+                self.redraw();
+            }
             UserEvent::EditorSaved { ticket, done } => self.editor_saved(ticket, *done),
             UserEvent::EditorReloaded { ticket, done } => self.editor_reloaded(ticket, *done),
+            UserEvent::WorkspaceDeleted(done) => self.workspace_deleted(*done),
             UserEvent::Followed {
                 ticket,
                 path,
@@ -3871,6 +4122,8 @@ impl ApplicationHandler<UserEvent> for App {
                     self.update_key(&key);
                 } else if self.palette.is_some() {
                     self.palette_key(key);
+                } else if self.distro_menu.is_some() {
+                    self.distro_menu_key(&key);
                 } else if self.in_settings() {
                     self.settings_key(key);
                 } else if self.picker.is_some() {
@@ -3894,7 +4147,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Ime(Ime::Commit(_))
-                if self.updater.popover_open() || self.picker.is_some() => {}
+                if self.updater.popover_open()
+                    || self.picker.is_some()
+                    || self.distro_menu.is_some() => {}
             WindowEvent::Ime(Ime::Commit(s)) if self.palette.is_some() => {
                 if let Some(p) = self.palette.as_mut() {
                     p.insert_text(&s);

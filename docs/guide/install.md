@@ -15,7 +15,8 @@ WSL sessions need it.
 The setup does everything the manual steps below do:
 
 - puts `menel.exe`, `menel-host.exe` and `menel-cli.exe` in `%LOCALAPPDATA%\menel\bin`;
-- installs `menel-guest` inside WSL;
+- keeps a copy of `menel-guest` in the same folder and installs it into every WSL distro
+  (Docker Desktop's own are skipped); a distro you add later gets it on its first WSL session;
 - adds MENEL to the Start menu and `menel-cli` to your `Path`;
 - registers MENEL under *Settings → Apps*.
 
@@ -41,7 +42,7 @@ release and must stay together — the host and the guest check each other's pro
 | `menel.exe` | `%LOCALAPPDATA%\menel\bin` | the terminal window |
 | `menel-host.exe` | `%LOCALAPPDATA%\menel\bin` | the session host; it keeps your sessions alive after the window closes |
 | `menel-cli.exe` | `%LOCALAPPDATA%\menel\bin` | the command-line client |
-| `menel-guest` | `~/.local/share/menel/bin/` **inside your WSL distro** | runs WSL sessions |
+| `menel-guest` | `%LOCALAPPDATA%\menel\bin`, and from there into each WSL distro | runs WSL sessions |
 
 ### First install
 
@@ -50,14 +51,20 @@ In PowerShell, from the folder you unpacked:
 ```powershell
 $bin = "$env:LOCALAPPDATA\menel\bin"
 New-Item -ItemType Directory -Force $bin | Out-Null
-Copy-Item menel.exe, menel-host.exe, menel-cli.exe $bin -Force
+Copy-Item menel.exe, menel-host.exe, menel-cli.exe, menel-guest $bin -Force
 $env:Path += ";$bin"
 ```
 
-Then put the WSL guest in place, from the same folder:
+Then install the WSL guest into every distro:
 
 ```powershell
-wsl.exe -- sh -c 'mkdir -p ~/.local/share/menel/bin && cp "$(wslpath "'"$PWD"'")/menel-guest" ~/.local/share/menel/bin/ && chmod +x ~/.local/share/menel/bin/menel-guest'
+menel-cli setup guest
+```
+
+To install it into one distro only, for example to repair it:
+
+```powershell
+menel-cli setup guest --distro <name>
 ```
 
 To have `menel-cli` on your path in every new terminal, add it to your profile once:
@@ -104,9 +111,9 @@ To turn the automatic check off, add this to `%APPDATA%\menel\config.toml`:
 check = false
 ```
 
-The WSL guest is updated in every distro that already has it. If that step fails, MENEL says so
-and the Windows programs are still updated; copy `menel-guest` by hand as in
-[First install](#first-install).
+The WSL guest is updated in every distro. If that step fails in one, MENEL says so, and the
+others and the Windows programs are still updated; run `menel-cli setup guest --distro <name>`
+for the one that failed.
 
 ## If Windows warns about the download
 

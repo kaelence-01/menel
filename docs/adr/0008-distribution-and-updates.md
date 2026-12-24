@@ -1,6 +1,6 @@
 # ADR-0008 — Distribution and updates: tagged releases, MENEL updates itself
 
-- **Status:** Accepted; points 3 and 4 (how MENEL updates itself) superseded by [ADR-0010](0010-in-app-updates.md); point 5 (no installer) amended by [ADR-0011](0011-windows-setup.md)
+- **Status:** Accepted; points 3 and 4 (how MENEL updates itself) superseded by [ADR-0010](0010-in-app-updates.md); point 5 (no installer) amended by [ADR-0011](0011-windows-setup.md); the guest goes into every WSL distro (amendment of 2026-12-23, below)
 - **Date:** 2026-11-27
 
 ## Context
@@ -80,3 +80,35 @@ installers can place a Linux binary inside WSL.
 - MENEL gains users who are not the owner: the token requirement stops being acceptable.
 - The guest stops being version-locked to the host: the archive could then be split per platform.
 - Windows gains a way to replace a running binary: the session-ending step could go.
+
+## Amendment (2026-12-23): the guest goes into every WSL distro
+
+Issue #114: a WSL session in `Ubuntu-26.04` failed with *menel-guest did not start*. Setup and
+updates put the guest only into the distros that already had it, or, when none did, into the
+default distro. The guest itself was a temporary file, deleted after setup. So a distro that was
+not the default, or that was installed after MENEL, never got it, and the error told the user to
+run `make dev-install`.
+
+The user never places the guest by hand:
+
+1. **Setup and every update install the guest into every WSL distro** listed by `wsl.exe -l -q`.
+   - Docker Desktop's own distros (`docker-desktop`, `docker-desktop-data`) are skipped.
+   - One failing distro does not stop the others. The result lists the distros installed and
+     the ones that failed, with the reason.
+   - It is an error only when no distro could be installed.
+2. **A copy of the guest stays on Windows**, as `menel-guest` next to `menel-host.exe` in the
+   install folder. Setup places it, updates replace it with the other binaries, and uninstall
+   deletes it.
+3. **The host installs the guest on demand.** A WSL session may fail to start because its distro
+   has no guest, for example a distro installed after MENEL. In that case the host copies the
+   guest from the install folder into that distro and tries once more. The copy is the same one
+   setup uses, and it is logged.
+4. **The error, when all of that fails,** speaks to users and not to developers. It names the
+   distro, gives the reason, and suggests `menel-cli setup guest --distro <name>`.
+5. **`menel-cli setup guest [FILE] [--distro NAME]`**:
+   - `FILE` defaults to the copy in the install folder;
+   - `--distro` installs into that one distro, whether or not it already has a guest.
+
+The `wsl.exe` argument builders move to `menel-proc`, so `menel-host` and `menel-update` share
+them. Guest and host stay version-locked: every copy comes from the same release.
+

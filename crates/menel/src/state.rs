@@ -2486,6 +2486,7 @@ impl State {
             drop_preview: None,
             tab_insert: None,
             picker: None,
+            wsl: Default::default(),
             // The workspace editor belongs to the app, like the palette.
             settings: None,
         }

@@ -137,8 +137,6 @@ FunctionEnd
 !macroend
 
 Section "MENEL"
-  InitPluginsDir
-
   ; In-place update: a running host must stop first because its sessions end.
   IfFileExists "$INSTDIR\bin\menel-cli.exe" 0 programs
     nsExec::ExecToStack '"$INSTDIR\bin\menel-cli.exe" ls'
@@ -156,6 +154,8 @@ Section "MENEL"
   !insertmacro InstallProgram "menel.exe"
   !insertmacro InstallProgram "menel-host.exe"
   !insertmacro InstallProgram "menel-cli.exe"
+  ; Kept on Windows: the host installs it into distros added later.
+  File "${STAGE}\menel-guest"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
@@ -181,16 +181,14 @@ Section "MENEL"
     DetailPrint "$(PathFailed) $1"
 
   DetailPrint "$(GuestDetail)"
-  SetOutPath "$PLUGINSDIR"
-  File "${STAGE}\menel-guest"
-  nsExec::ExecToStack /TIMEOUT=300000 '"$INSTDIR\bin\menel-cli.exe" setup guest "$PLUGINSDIR\menel-guest"'
+  nsExec::ExecToStack /TIMEOUT=300000 '"$INSTDIR\bin\menel-cli.exe" setup guest "$INSTDIR\bin\menel-guest"'
   Pop $0
   Pop $1
+  ; Printed on success too: it names any distro that failed.
+  DetailPrint "$1"
   StrCmp $0 "0" guestdone 0
-    DetailPrint "$1"
     MessageBox MB_ICONINFORMATION "$(GuestFailedTop)$\r$\n$\r$\n$1$\r$\n$\r$\n$(GuestFailedBottom)" /SD IDOK
   guestdone:
-  SetOutPath "$INSTDIR\bin"
 SectionEnd
 
 Section "Uninstall"
@@ -222,6 +220,7 @@ Section "Uninstall"
   Delete "$INSTDIR\bin\menel.exe"
   Delete "$INSTDIR\bin\menel-host.exe"
   Delete "$INSTDIR\bin\menel-cli.exe"
+  Delete "$INSTDIR\bin\menel-guest"
   ; Leftovers of in-app updates; any of them keeps `bin` from being removed.
   Delete "$INSTDIR\bin\*.old"
   Delete "$INSTDIR\bin\*.new"

@@ -139,6 +139,7 @@ fn sample() -> ViewModel {
         drop_preview: None,
         tab_insert: None,
         picker: None,
+        wsl: Default::default(),
         settings: None,
     }
 }
@@ -1826,6 +1827,7 @@ fn settings_form() -> EditorView {
             ws_item("worker", 1, false),
         ],
         header: false,
+        can_delete: false,
         selected: Some(1),
         detail: Some(SessionForm {
             name: "api".into(),
@@ -1865,6 +1867,7 @@ fn settings_view(section: SettingsSection, focused: bool) -> SettingsView {
         section,
         update_available: false,
         discard: false,
+        delete: None,
         workspaces: WorkspacesView {
             rows: vec![
                 WorkspaceRow {
@@ -2228,6 +2231,54 @@ fn the_discard_question_has_its_buttons_over_the_tab() {
             .iter()
             .any(|t| t.text == "Discard changes?")
     );
+}
+
+#[test]
+fn the_delete_question_has_its_title_lines_and_switches() {
+    let mut s = settings_view(SettingsSection::Workspaces, true);
+    s.delete = Some(DeleteView {
+        name: "echo".into(),
+        file_note: "The file goes to the trash.".into(),
+        unsaved: true,
+        delete_file: Some(false),
+        stop_sessions: Some((1, true)),
+    });
+    let (frame, hits) = build(&with_settings(s), W, H, &cfg(1.0), &mut measure);
+    for hit in [
+        SettingsHit::ConfirmDelete,
+        SettingsHit::CancelDelete,
+        SettingsHit::DeleteToggle(DeleteSwitch::File),
+        SettingsHit::DeleteToggle(DeleteSwitch::Sessions),
+    ] {
+        assert!(has_hit(&hits, Hit::Settings(hit)), "{hit:?}");
+    }
+    for text in [
+        "Delete workspace \"echo\"?",
+        "The file goes to the trash.",
+        "Unsaved changes are lost.",
+        "Also delete menel.toml",
+        "Stop its 1 running session",
+    ] {
+        assert!(frame.popup.texts.iter().any(|t| t.text == text), "{text}");
+    }
+}
+
+#[test]
+fn the_workspace_form_offers_to_delete_only_a_workspace_with_a_file() {
+    let button = Hit::Settings(SettingsHit::DeleteWorkspace);
+    let mut s = settings_view(SettingsSection::Workspaces, true);
+    if let Some(e) = s.workspaces.editor.as_mut() {
+        e.header = true;
+        e.detail = None;
+        e.can_delete = false;
+    }
+    let (_, hits) = build(&with_settings(s.clone()), W, H, &cfg(1.0), &mut measure);
+    assert!(!has_hit(&hits, button.clone()));
+    if let Some(e) = s.workspaces.editor.as_mut() {
+        e.can_delete = true;
+    }
+    let (_, hits) = build(&with_settings(s), W, H, &cfg(1.0), &mut measure);
+    assert!(has_hit(&hits, button));
 }
 
 #[test]
@@ -2730,4 +2781,36 @@ fn caption_layout_is_empty_without_a_title_bar() {
     let (_, hits) = build(&tb_vm(true), W, H, &cfg(1.0), &mut measure);
     let l = super::caption_layout(&hits);
     assert!(l.drag.is_empty() && l.maximize.is_none());
+}
+
+#[test]
+fn the_distro_arrow_is_drawn_only_when_there_is_a_choice() {
+    let mut vm = sample();
+    let arrow = |vm: &ViewModel| {
+        build(vm, W, H, &cfg(1.0), &mut measure)
+            .1
+            .iter()
+            .any(|h| h.hit == Hit::NewSessionDistro)
+    };
+    assert!(!arrow(&vm));
+    vm.wsl.offered = true;
+    assert!(arrow(&vm));
+}
+
+#[test]
+fn the_open_distro_list_registers_a_row_per_distro() {
+    let mut vm = sample();
+    vm.wsl.offered = true;
+    vm.wsl.menu = Some(DropdownView {
+        options: vec!["Ubuntu".into(), "Ubuntu-26.04".into()],
+        highlighted: 0,
+        current: 0,
+    });
+    let (_, hits) = build(&vm, W, H, &cfg(1.0), &mut measure);
+    for i in 0..2 {
+        let row = hits.iter().find(|h| h.hit == Hit::Distro(i)).unwrap();
+        let (x, y) = (row.rect.x + row.rect.w / 2.0, row.rect.y + row.rect.h / 2.0);
+        let top = hits.iter().rev().find(|h| h.rect.contains(x, y)).unwrap();
+        assert_eq!(top.hit, Hit::Distro(i));
+    }
 }

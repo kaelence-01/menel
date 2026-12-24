@@ -10,7 +10,7 @@ use super::canvas::{Canvas, rect};
 use super::theme::{DIM, FAILED, NEBULA, SILVER, WAITING, size, space, text};
 use super::ui::{self, ButtonKind};
 use super::vm::{
-    ChoiceView, Dot, EditorField, EditorHit, EditorView, Hit, SessionForm, StatusKind,
+    ChoiceView, Dot, EditorField, EditorHit, EditorView, Hit, SessionForm, SettingsHit, StatusKind,
 };
 
 /// Heights and gaps of the form, in physical px.
@@ -228,7 +228,7 @@ pub(super) fn draw(c: &mut Canvas<'_>, e: &EditorView, area: Rect) -> Option<Rec
     }
     let bottom = footer_top - m.group;
     if e.header {
-        project(c, &form, inner.x, top, inner.w);
+        project(c, &form, inner.x, top, inner.w, bottom);
     } else if let Some(d) = &e.detail {
         session(c, &form, d, inner.x, top, inner.w, bottom);
     } else {
@@ -287,8 +287,8 @@ fn header(c: &mut Canvas<'_>, e: &EditorView, inner: Rect) -> f32 {
     y + rule + c.px(space::L)
 }
 
-/// The workspace's own fields.
-fn project(c: &mut Canvas<'_>, f: &Form<'_>, x: f32, y: f32, w: f32) {
+/// The workspace's own fields, and the button that deletes it at `bottom`.
+fn project(c: &mut Canvas<'_>, f: &Form<'_>, x: f32, y: f32, w: f32, bottom: f32) {
     let (e, m) = (f.e, f.m);
     let title = ui::group_title(c, x, y, w, "Project");
     let mut grid = Grid::new(c, &m, x, title.y + title.h + m.gap, w);
@@ -334,6 +334,12 @@ fn project(c: &mut Canvas<'_>, f: &Form<'_>, x: f32, y: f32, w: f32) {
         EditorField::DefaultShellOther,
     );
     f.problem_under(c, r, grid.col_w, &[EditorField::DefaultShellOther]);
+
+    if e.can_delete {
+        let cy = bottom - c.px(size::SEGMENT_H) / 2.0;
+        let b = ui::text_button(c, x, cy, "Delete workspace…", true, false);
+        c.hit(b, Hit::Settings(SettingsHit::DeleteWorkspace));
+    }
 }
 
 /// The selected session's fields, its environment and the buttons that act on it, down to
@@ -634,6 +640,7 @@ mod tests {
                 },
             ],
             header: false,
+            can_delete: false,
             selected: Some(1),
             detail: Some(SessionForm {
                 name: "api".into(),

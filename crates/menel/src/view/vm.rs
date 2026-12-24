@@ -298,9 +298,19 @@ pub struct ViewModel {
     pub tab_insert: Option<f32>,
     /// The pane over which the split direction picker is open.
     pub picker: Option<SessionId>,
+    /// The distro choice next to "+ New".
+    pub wsl: WslPicker,
     /// The Settings tab (ADR-0017): its tab in the tab bar while it is open, and the centre area
     /// instead of the panes while it is focused.
     pub settings: Option<SettingsView>,
+}
+
+/// The `▾` next to "+ New" and its open list. The app fills it in.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WslPicker {
+    /// There are at least two distros to choose from, so the `▾` is drawn.
+    pub offered: bool,
+    pub menu: Option<DropdownView>,
 }
 
 /// The version mark next to the wordmark, the update chip in the command line and its popover
@@ -571,6 +581,8 @@ pub struct EditorView {
     pub sessions: Vec<SessionItem>,
     /// The workspace's own row is selected, not a session: the form shows `project`.
     pub header: bool,
+    /// The workspace has a file: its form offers "Delete workspace…".
+    pub can_delete: bool,
     pub selected: Option<usize>,
     pub detail: Option<SessionForm>,
     pub status: StatusLine,
@@ -664,6 +676,31 @@ pub enum SettingsHit {
     Discard,
     /// The "Keep editing" button of the unsaved-changes question.
     KeepEditing,
+    /// "Delete workspace…" of the workspace form.
+    DeleteWorkspace,
+    DeleteToggle(DeleteSwitch),
+    ConfirmDelete,
+    CancelDelete,
+}
+
+/// A switch of the delete confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteSwitch {
+    File,
+    Sessions,
+}
+
+/// The confirmation before a workspace is deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteView {
+    pub name: String,
+    pub file_note: String,
+    /// The form has unsaved changes.
+    pub unsaved: bool,
+    /// "Also delete menel.toml"; `None` when the file goes to the trash anyway.
+    pub delete_file: Option<bool>,
+    /// How many sessions run and whether they are stopped; `None` when none does.
+    pub stop_sessions: Option<(usize, bool)>,
 }
 
 /// A workspace of the tree in the Settings tab's left column.
@@ -809,6 +846,7 @@ pub struct SettingsView {
     pub update_available: bool,
     /// The unsaved-changes question is open.
     pub discard: bool,
+    pub delete: Option<DeleteView>,
     pub workspaces: WorkspacesView,
     pub updates: UpdatesView,
     pub general: GeneralState,
@@ -834,6 +872,10 @@ pub enum Hit {
     Pane(SessionId),
     /// Start a new shell session.
     NewSession,
+    /// The `▾` next to "+ New": open the list of WSL distros.
+    NewSessionDistro,
+    /// An option of that list, by position.
+    Distro(usize),
     /// Collapse or expand the project block of this group.
     ToggleProject(String),
     /// New tab in this group (the `+` of its block); empty for the ungrouped block.
