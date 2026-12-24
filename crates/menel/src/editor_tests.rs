@@ -388,7 +388,7 @@ fn default_shell(e: &Editor) -> Option<&str> {
 #[test]
 fn the_default_shell_select_cycles_through_the_choices_and_other() {
     let (_d, mut e) = editor();
-    e.set_distros(vec!["Ubuntu".into(), "Debian".into()]);
+    e.set_distros(Distros::new(vec!["Ubuntu".into(), "Debian".into()], None));
     focus(&mut e, EditorField::DefaultShell);
     let mut seen = vec![default_shell(&e).map(str::to_owned)];
     for _ in 0..8 {
@@ -548,7 +548,7 @@ fn the_agent_select_offers_claude_codex_and_other() {
 #[test]
 fn a_click_on_a_select_opens_its_list_on_the_value_and_an_option_sets_it() {
     let (_d, mut e) = editor();
-    e.set_distros(vec!["Ubuntu-24.04".into()]);
+    e.set_distros(Distros::new(vec!["Ubuntu-24.04".into()], None));
     e.click(&EditorHit::Header);
     e.click(&EditorHit::Field(EditorField::DefaultShell));
     assert_eq!(default_shell(&e), Some("wsl"), "opening changes nothing");
@@ -557,7 +557,7 @@ fn a_click_on_a_select_opens_its_list_on_the_value_and_an_option_sets_it() {
         d.options,
         [
             "Default",
-            "WSL (default distro)",
+            "WSL (default: Ubuntu-24.04)",
             "wsl:Ubuntu-24.04",
             "PowerShell 7 (pwsh)",
             "PowerShell",
@@ -678,7 +678,7 @@ fn the_list_closes_when_the_form_changes_under_it() {
     let (_d, mut e) = editor();
     e.click(&EditorHit::Header);
     e.click(&EditorHit::Field(EditorField::DefaultShell));
-    e.set_distros(vec!["Debian".into()]);
+    e.set_distros(Distros::new(vec!["Debian".into()], None));
     assert!(!e.dropdown_open(), "new distros make its options stale");
     e.click(&EditorHit::Field(EditorField::DefaultShell));
     e.click(&EditorHit::Session(0));

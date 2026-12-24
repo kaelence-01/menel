@@ -45,6 +45,8 @@ enum SceneKind {
     Grid,
     /// The grid with the compact sidebar (ADR-0021).
     Compact,
+    /// The grid with the list of shells open under the `+` of the sidebar.
+    ShellMenu,
     FocusPalette,
     Switcher,
     SwitcherError,
@@ -139,6 +141,7 @@ pub fn run(dir: &Path) -> ExitCode {
 /// Every scene by base name; each is rendered at [`SCALES`].
 const SCENES: &[(&str, SceneKind)] = &[
     ("window-grid", SceneKind::Grid),
+    ("window-shell-menu", SceneKind::ShellMenu),
     ("window-focus-palette", SceneKind::FocusPalette),
     ("window-switcher", SceneKind::Switcher),
     ("window-switcher-error", SceneKind::SwitcherError),
@@ -232,6 +235,11 @@ fn render_all(dir: &Path) -> Result<(), String> {
                 SceneKind::Compact => {
                     let mut vm = grid_scene(&cfg, w, h, &theme);
                     vm.banner = Some("Session lost (WSL stopped or the host restarted)".into());
+                    Some(vm)
+                }
+                SceneKind::ShellMenu => {
+                    let mut vm = grid_scene(&cfg, w, h, &theme);
+                    vm.shell_menu = Some(shell_menu());
                     Some(vm)
                 }
                 SceneKind::FocusPalette => Some(focus_palette_scene(&cfg, w, h, &theme)),
@@ -457,7 +465,7 @@ fn base_vm() -> ViewModel {
         drop_preview: None,
         tab_insert: None,
         picker: None,
-        wsl: Default::default(),
+        shell_menu: None,
         settings: None,
     }
 }
@@ -1191,7 +1199,7 @@ fn settings_workspaces_scene(
 fn settings_select_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
     let options = [
         "Inherit from tyt",
-        "WSL (default distro)",
+        "WSL (default: Ubuntu)",
         "wsl:Ubuntu",
         "wsl:Debian",
         "PowerShell 7 (pwsh)",
@@ -1368,6 +1376,20 @@ fn settings_general_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &The
     );
     settings.general = GeneralState::Ready(Box::new(general));
     settings_scene(cfg, width, height, theme, true, settings)
+}
+
+fn shell_menu() -> DropdownView {
+    let options = [
+        "WSL Ubuntu (default)",
+        "WSL Ubuntu-26.04",
+        "PowerShell",
+        "PowerShell 7",
+    ];
+    DropdownView {
+        options: options.map(str::to_owned).to_vec(),
+        highlighted: 0,
+        current: 0,
+    }
 }
 
 fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
