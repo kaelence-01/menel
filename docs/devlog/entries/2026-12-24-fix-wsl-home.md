@@ -5,7 +5,7 @@ type: fix
 author: Marcos Ramos
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.5.2
 ---
 
 # WSL sessions start in the home

@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos
 agents: claude:orchestrator
 pr: pending
-version: unreleased
+version: v0.5.2
 ---
 
 # New session menu, no duplicated distro and the default shell on +
