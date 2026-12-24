@@ -282,7 +282,13 @@ fn spawn(
     let Some(size) = PtySize::new(size.rows, size.cols) else {
         return failed(events, "zero-sized terminal".into());
     };
-    let cwd = cwd.map(|c| PathBuf::from(expand_home(&c, std::env::var("HOME").ok().as_deref())));
+    let home = std::env::var("HOME").ok();
+    let cwd = match cwd {
+        Some(c) => Some(PathBuf::from(expand_home(&c, home.as_deref()))),
+        // Our own folder is the one `wsl.exe` was started from, often `/mnt/c/Windows/System32`.
+        // An unusable home must not fail a spawn that named no folder.
+        None => home.map(PathBuf::from).filter(|h| h.is_dir()),
+    };
     // A missing folder fails the spawn with the same ENOENT as a missing program, which reads as
     // "cannot spawn \"sh\"": name the folder instead.
     if let Some(dir) = cwd.as_ref().filter(|d| !d.is_dir()) {

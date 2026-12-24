@@ -18,7 +18,7 @@ pub enum GuestRequest {
         id: u64,
         /// Program and arguments.
         argv: Vec<String>,
-        /// Working directory.
+        /// Working directory; the guest user's home when `None`.
         cwd: Option<String>,
         /// Extra environment variables.
         env: Vec<(String, String)>,
