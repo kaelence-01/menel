@@ -214,14 +214,11 @@ mod tests {
     #[test]
     fn lists_sorted_folders_and_skips_files() {
         let root = tmp("sort");
-        let mut dirs = vec!["beta", "Alpha", "ünï code", "with space", ".hidden", "a.b"];
-        // Windows folders are case-insensitive: "alpha" would be "Alpha".
-        if OS != "windows" {
-            dirs.push("alpha");
-        }
-        for d in dirs {
+        for d in ["beta", "Alpha", "ünï code", "with space", ".hidden", "a.b"] {
             std::fs::create_dir(root.join(d)).unwrap();
         }
+        // Where names ignore case (Windows, and macOS by default) "alpha" is already "Alpha".
+        let both_cases = std::fs::create_dir(root.join("alpha")).is_ok();
         let expected: Vec<&str> = [
             ".hidden",
             "a.b",
@@ -232,7 +229,7 @@ mod tests {
             "ünï code",
         ]
         .into_iter()
-        .filter(|n| OS != "windows" || *n != "alpha")
+        .filter(|n| both_cases || *n != "alpha")
         .collect();
         std::fs::write(root.join("file.txt"), "x").unwrap();
         let l = list(OS, &System::Native, root.to_str()).unwrap();
