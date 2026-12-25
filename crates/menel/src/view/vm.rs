@@ -381,6 +381,60 @@ pub struct PaletteView {
     pub selected: Option<usize>,
     /// The branch switcher; when set it is drawn instead of the prompt, query and `items`.
     pub switcher: Option<SwitcherView>,
+    /// The folder picker; when set it is drawn instead of the prompt, query and `items`.
+    pub folder: Option<FolderView>,
+}
+
+/// The folder picker (ADR-0025), a mode of the palette. `Hit::PaletteItem` indexes `rows`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolderView {
+    pub query: String,
+    /// The systems to switch between; empty when there is nothing to choose.
+    pub systems: Vec<String>,
+    pub system: usize,
+    /// Shown as a chip instead of the switch, when the system is fixed.
+    pub fixed: Option<String>,
+    pub crumbs: Vec<String>,
+    pub places: Vec<String>,
+    pub rows: Vec<FolderRow>,
+    pub selected: Option<usize>,
+    pub note: Option<FolderNote>,
+    /// The folder that would be chosen; empty when there is none.
+    pub target: String,
+    /// Under `target`: the keys, or that the path was converted.
+    pub hint: String,
+    /// Label of the primary button.
+    pub action: String,
+    pub can_use: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderRow {
+    pub label: String,
+    pub detail: String,
+    pub kind: FolderRowKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderRowKind {
+    Up,
+    Folder,
+    Switch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderNote {
+    pub text: String,
+    pub error: bool,
+}
+
+/// A control of the folder picker other than its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderHit {
+    System(usize),
+    Crumb(usize),
+    Place(usize),
+    Use,
 }
 
 /// The branch and worktree switcher (ADR-0014 §5), a mode of the palette.
@@ -478,6 +532,12 @@ pub enum EditorHit {
     Header,
     /// Choose this option of the open select's list.
     Option(usize),
+    /// Focus the Root or Folder field and open the folder picker for it.
+    Browse(EditorField),
+    /// Select session `.0`, then act as `Field(.1)`.
+    SessionField(usize, EditorField),
+    /// Select session `.0`, then open the folder picker for its folder.
+    SessionBrowse(usize),
     Save,
     SaveAndStart,
     /// "Restart now": restart the selected running session with its saved declaration.
@@ -504,6 +564,19 @@ pub struct SessionItem {
     /// A declared session of this name is running in the host.
     pub running: bool,
     pub error: bool,
+    pub shell: ChoiceView,
+    pub folder: String,
+    /// What the empty folder field says: `root`, or `Inherit from <parent>`.
+    pub folder_hint: String,
+    pub opens: OpensIn,
+}
+
+/// Where a session will start, as a note under its folder (ADR-0025 §4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpensIn {
+    pub text: String,
+    /// The shell cannot start in that folder.
+    pub bad: bool,
 }
 
 /// The selected session's fields.
@@ -537,6 +610,8 @@ pub struct ProjectForm {
     pub colour: Option<ProjectColor>,
     pub root: String,
     pub shell: ChoiceView,
+    /// Said when the sessions are in more than one system; `None` otherwise.
+    pub mixed: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -654,7 +729,7 @@ pub enum SettingsHit {
     SaveOpenTabs,
     /// "Open in pane ↗" of the TOML column: the file of the section in a new session.
     OpenInPane,
-    /// The handle of the tree row of this session: a press starts a drag.
+    /// The handle of the card of this session: a press starts a drag.
     TreeHandle(usize),
     /// On a narrow window: show the TOML (true) or the form (false) in the centre column.
     ShowToml(bool),
@@ -779,7 +854,7 @@ pub enum GeneralState {
     Ready(Box<GeneralView>),
 }
 
-/// Where a dragged tree row would land: the row under the pointer and the part of it.
+/// Where a dragged session would land: the part of the card under the pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeZone {
     Into,
@@ -787,12 +862,12 @@ pub enum TreeZone {
     After,
 }
 
-/// A drag of a session row in progress.
+/// A drag of a session card in progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TreeDrag {
     /// Index of the dragged session in [`EditorView::sessions`].
     pub session: usize,
-    /// Where it would drop: a session index and the part of its row. `None` over no valid row.
+    /// Where it would drop: a session index and the part of its card. `None` over no valid row.
     pub target: Option<(usize, TreeZone)>,
 }
 
@@ -800,8 +875,10 @@ pub struct TreeDrag {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspacesView {
     pub rows: Vec<WorkspaceRow>,
-    /// The row of `rows` that is open: unfolded into its sessions, with its form in the centre.
+    /// The row of `rows` that is open, with its form in the centre.
     pub open: Option<usize>,
+    /// First block of the form's body shown.
+    pub scroll: usize,
     pub editor: Option<EditorView>,
     pub toml: TomlPanel,
 }
@@ -894,6 +971,8 @@ pub enum Hit {
     PaletteAction(usize),
     /// A click outside the palette box: close the palette.
     PaletteDismiss,
+    /// A control of the folder picker.
+    Folder(FolderHit),
     /// A Git chip: open the branch switcher of this session.
     GitChip(SessionId),
     /// The `⋯` button of a declared project's header: edit its `menel.toml`.

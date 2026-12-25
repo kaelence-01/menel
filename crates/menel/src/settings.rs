@@ -1,5 +1,5 @@
 //! Model of the Settings tab (ADR-0017): which section is shown, the workspaces listed in its
-//! tree, the workspace form being edited and the question before unsaved changes are dropped.
+//! list, the workspace form being edited and the question before unsaved changes are dropped.
 //!
 //! The tab has no session. The app owns it next to the terminals, draws it instead of the panes
 //! while it is focused, and feeds the form's file work through `editor_io` as before.
@@ -14,6 +14,7 @@ use crate::editor::{Editor, Place};
 use crate::editor_io::Known;
 use crate::general::GeneralForm;
 use crate::shells::Distros;
+use crate::view::FormLayout;
 use crate::view::vm::{
     DeleteSwitch, DeleteView, GeneralState, SettingsView, TomlPanel, TreeDrag, TreeZone,
     UpdateView, UpdatesFocus, UpdatesView, WorkspaceRow, WorkspacesView,
@@ -48,7 +49,7 @@ pub enum Route {
     Busy,
 }
 
-/// A session row being dragged in the tree.
+/// A session card being dragged.
 #[derive(Debug, Clone, Copy)]
 struct Drag {
     session: usize,
@@ -94,6 +95,10 @@ pub struct Settings {
     toml_scroll: usize,
     /// The panel must bring the selected session's block into view before the next frame.
     reveal: bool,
+    /// First block of the form's body shown.
+    form_scroll: usize,
+    /// The form must bring the focused field into view before the next frame.
+    form_reveal: bool,
     /// The control of the Updates section that has the keyboard focus.
     updates_focus: Option<UpdatesFocus>,
     /// Why the last write of `[updates] check` failed.
@@ -121,6 +126,8 @@ impl Settings {
             deleting: None,
             toml_scroll: 0,
             reveal: true,
+            form_scroll: 0,
+            form_reveal: true,
             updates_focus: None,
             updates_error: None,
             general: None,
@@ -164,11 +171,15 @@ impl Settings {
         self.distros = distros;
     }
 
+    pub fn centre_toml(&self) -> bool {
+        self.centre_toml
+    }
+
     pub fn set_centre_toml(&mut self, toml: bool) {
         self.centre_toml = toml;
     }
 
-    // ----- dragging a session in the tree -----------------------------------------------------
+    // ----- dragging a session card ------------------------------------------------------------
 
     pub fn begin_drag(&mut self, session: usize) {
         self.drag = Some(Drag {
@@ -182,8 +193,8 @@ impl Settings {
         self.drag.is_some()
     }
 
-    /// The pointer moved over `row`, a session index with how far down its row it is (0 to 1), or
-    /// over no session row. A drop that would make a cycle shows no target.
+    /// The pointer moved over `row`, a session index with how far down its card it is (0 to 1),
+    /// or over no card. A drop that would make a cycle shows no target.
     pub fn drag_over(&mut self, row: Option<(usize, f32)>) {
         let Some(d) = self.drag.as_mut() else {
             return;
@@ -220,7 +231,7 @@ impl Settings {
                     .editor
                     .as_mut()
                     .is_some_and(|e| e.move_to(d.session, to, place));
-                self.reveal = true;
+                self.follow_selection();
                 if moved {
                     Dragged::Dropped
                 } else {
@@ -350,6 +361,8 @@ impl Settings {
         self.delete = None;
         self.toml_scroll = 0;
         self.reveal = true;
+        self.form_scroll = 0;
+        self.form_reveal = true;
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -482,10 +495,29 @@ impl Settings {
         self.reveal = false;
     }
 
-    /// Asks the panel to show the selected session's block after the next change of selection or
-    /// text.
+    /// Asks the panel to show the selected session's block, and the form the focused field, after
+    /// the next change of selection, focus or text.
     pub fn follow_selection(&mut self) {
         self.reveal = true;
+        self.form_reveal = true;
+    }
+
+    /// Moves the form by `blocks`, down when positive. It stops following the focus until the
+    /// next change.
+    pub fn scroll_form(&mut self, blocks: isize) {
+        self.form_scroll = self.form_scroll.saturating_add_signed(blocks);
+        self.form_reveal = false;
+    }
+
+    /// Settles the form's offset for the next frame, laid out as `layout`: inside its range and,
+    /// while it follows the focus, showing it. A drag keeps what is under the pointer.
+    pub(crate) fn settle_form(&mut self, layout: &FormLayout) -> usize {
+        self.form_scroll = if self.form_reveal && self.drag.is_none() {
+            layout.reveal(self.form_scroll)
+        } else {
+            layout.clamp(self.form_scroll)
+        };
+        self.form_scroll
     }
 
     /// Scrolls the panel, when it is following the selection, so the selected session's block
@@ -588,6 +620,7 @@ impl Settings {
             workspaces: WorkspacesView {
                 rows,
                 open,
+                scroll: self.form_scroll,
                 editor,
                 toml,
             },
@@ -601,7 +634,7 @@ impl Settings {
                 ),
             },
             centre_toml: self.centre_toml,
-            drag: self.drag.map(|d| TreeDrag {
+            drag: self.drag.filter(|d| d.moved).map(|d| TreeDrag {
                 session: d.session,
                 target: d.over,
             }),

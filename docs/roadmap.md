@@ -94,6 +94,7 @@ V7 (keyboard and accessibility) and V8 (refinement) finish before M6.
 - [x] Quiet surfaces (ADR-0019): neutral palette, fewer borders, discreet focus; Settings errors under their field, sentence-case titles
 - [x] Title bar (ADR-0020): dark native caption, tabs and caption buttons in the title bar on Windows and macOS, `[window] title_bar = "native"` as the way back
 - [x] Session folder: OSC 7 / OSC 9;9 tracked by the host (protocol 2), shown in the pane header, **New session here**, `menel-cli ls`/`watch`; shell lines in the alpha guide
+- [x] Folder picker (ADR-0025): browse Windows and WSL folders instead of typing paths; the sessions of a workspace are cards in the form, with the folder each one opens in
 - [x] Releases: `make release-prep` → `make promote` → `make release` publishes a tagged GitHub Release with the binaries ([releasing guide](guide/releasing.md))
 - [x] In-app updates (ADR-0010): version mark in the header, update dialog, *Check for updates* / *Update MENEL*, `menel-cli update`, sessions kept when the protocol is unchanged
 - [x] First public release: v0.1.0

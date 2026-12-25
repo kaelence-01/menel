@@ -38,6 +38,9 @@ use crate::delete;
 use crate::dropdown::{Dropdown, Step};
 use crate::editor::{self, Adoption, Editor, RestartScope, SaveOutcome};
 use crate::editor_io::{self, KnownList, Opened, ReloadDone, SaveDone};
+use crate::folder_io;
+use crate::folder_picker::{self, FolderPicker, ListRequest, PickFor};
+use crate::folders::{self, Place, System};
 use crate::follow::{self, Follow, Stamp};
 use crate::general::{GeneralForm, Outcome as GeneralOutcome, Polled};
 use crate::input::{self, Key, Mods, MouseBtn, MouseEvent};
@@ -120,6 +123,17 @@ enum UserEvent {
         group: String,
         names: Vec<String>,
         result: Result<Vec<DeclaredSession>, String>,
+    },
+    /// A folder of the folder picker was listed; `ticket` is the request's.
+    FolderListed {
+        ticket: u64,
+        result: Result<folder_io::Listing, String>,
+    },
+    FolderPlaces(Vec<Place>),
+    /// Which folders of the workspace form are not on disk.
+    FoldersChecked {
+        ticket: u64,
+        missing: Vec<String>,
     },
 }
 
@@ -233,6 +247,37 @@ fn spawn_known_workspaces(want: Option<String>, proxy: EventLoopProxy<UserEvent>
     thread::spawn(move || {
         let list = editor_io::load_known(std::env::consts::OS);
         let _ = proxy.send_event(UserEvent::KnownWorkspaces { want, list });
+    });
+}
+
+/// Lists a folder for the folder picker. Reading it can wait on a distro that is starting.
+fn spawn_folder_list(request: ListRequest, proxy: EventLoopProxy<UserEvent>) {
+    thread::spawn(move || {
+        let result = folder_io::list(
+            std::env::consts::OS,
+            &request.system,
+            request.dir.as_deref(),
+        );
+        let _ = proxy.send_event(UserEvent::FolderListed {
+            ticket: request.ticket,
+            result,
+        });
+    });
+}
+
+/// Looks for the folders the sessions of the workspace form would start in.
+fn spawn_folder_check(ticket: u64, paths: Vec<String>, proxy: EventLoopProxy<UserEvent>) {
+    thread::spawn(move || {
+        let missing = folder_io::missing(paths);
+        let _ = proxy.send_event(UserEvent::FoldersChecked { ticket, missing });
+    });
+}
+
+/// Reads the folders of the known workspaces for the folder picker.
+fn spawn_known_places(proxy: EventLoopProxy<UserEvent>) {
+    thread::spawn(move || {
+        let places = folder_io::known_places(std::env::consts::OS);
+        let _ = proxy.send_event(UserEvent::FolderPlaces(places));
     });
 }
 
@@ -446,6 +491,8 @@ struct App {
     sent_regions: Option<Option<menel_window::CaptionRegions>>,
     window_title: String,
     held: Option<Held>,
+    /// Where the handle of a session card was pressed, until the pointer leaves the slop.
+    tree_press: Option<(f32, f32)>,
     picker: Option<SessionId>,
     /// Last known distros; refreshed each time they are about to be offered.
     distros: Distros,
@@ -483,6 +530,9 @@ struct App {
     settings: Option<Settings>,
     pending_open: Option<OpenWhat>,
     editor_ticket: u64,
+    /// The form and the folders last looked for, and whether the answer is still to come.
+    folder_check: Option<(u64, Vec<String>)>,
+    folder_check_running: bool,
     /// The ticket of the form that opens to confirm its deletion.
     delete_on_open: Option<u64>,
     /// Sessions of deleted workspaces that wait to end before they are forgotten.
@@ -534,6 +584,7 @@ impl App {
             sent_regions: None,
             window_title: String::new(),
             held: None,
+            tree_press: None,
             picker: None,
             distros: Distros::default(),
             pwsh: false,
@@ -574,6 +625,8 @@ impl App {
             settings: None,
             pending_open: None,
             editor_ticket: 0,
+            folder_check: None,
+            folder_check_running: false,
             delete_on_open: None,
             forgets: delete::Forgets::default(),
             follow_seen: None,
@@ -1315,8 +1368,22 @@ impl App {
                 self.pick_workspace(Palette::workspaces_to_delete(), None);
             }
             Action::DeleteWorkspace { path } => self.delete_from_list(path),
-            Action::OpenWorkspaceDir { dir } => {
-                let shell = self.new_workspace_shell();
+            Action::PickFolder(purpose) => self.pick_folder(purpose),
+            Action::ListFolder(request) => spawn_folder_list(request, self.proxy.clone()),
+            Action::SetWorkspaceRoot(place) => {
+                if let Some(ed) = self.editor_mut() {
+                    ed.set_root_folder(place);
+                }
+                self.settings_changed();
+            }
+            Action::SetSessionFolder(place) => {
+                if let Some(ed) = self.editor_mut() {
+                    ed.set_session_folder(place);
+                }
+                self.settings_changed();
+            }
+            Action::OpenWorkspaceDir { dir, shell } => {
+                let shell = shell.unwrap_or_else(|| self.new_workspace_shell());
                 self.route(OpenWhat::Dir {
                     dir,
                     home: user_home(),
@@ -1349,6 +1416,144 @@ impl App {
                 }
             }
         }
+    }
+
+    // ----- folder picker ---------------------------------------------------------------------
+
+    /// The systems a folder can be picked in: Windows and each distro; one on other platforms.
+    fn folder_systems(&self) -> Vec<System> {
+        if std::env::consts::OS != "windows" {
+            return Vec::new();
+        }
+        std::iter::once(System::Native)
+            .chain(self.distros.names.iter().cloned().map(System::Wsl))
+            .collect()
+    }
+
+    /// The system of a `shell` value, with the default distro named when it is known.
+    fn system_of_shell(&self, shell: &str) -> System {
+        match System::of_shell(shell, std::env::consts::OS) {
+            System::Wsl(d) if d.is_empty() => {
+                System::Wsl(self.distros.default.clone().unwrap_or(d))
+            }
+            s => s,
+        }
+    }
+
+    /// The folders of the open sessions, those of a project first.
+    fn session_places(&self) -> Vec<Place> {
+        let os = std::env::consts::OS;
+        let mut infos = self.state.infos();
+        infos.sort_by_key(|i| i.group.is_none());
+        let mut places: Vec<Place> = Vec::new();
+        for info in infos {
+            let system = match &info.kind {
+                menel_ipc::msg::SessionKind::Native => System::Native,
+                menel_ipc::msg::SessionKind::Wsl { distro } => System::Wsl(distro.clone()),
+            };
+            let Some(cwd) = info.cwd.as_deref().filter(|c| !c.is_empty()) else {
+                continue;
+            };
+            let Some(mut place) = folders::parse(cwd, &system, None, os) else {
+                continue;
+            };
+            if let System::Wsl(d) = &place.system
+                && d.is_empty()
+            {
+                place.system = self.system_of_shell("wsl");
+            }
+            if !places.contains(&place) {
+                places.push(place);
+            }
+        }
+        places
+    }
+
+    /// The shell of a session started in Windows or Linux itself, from the picker.
+    fn native_shell(&self) -> String {
+        let default = self.default_shell();
+        if System::of_shell(&default, std::env::consts::OS) == System::Native {
+            default
+        } else if self.pwsh {
+            "pwsh".to_owned()
+        } else {
+            "powershell".to_owned()
+        }
+    }
+
+    fn pick_folder(&mut self, purpose: PickFor) {
+        let os = std::env::consts::OS;
+        let (system, dir) = match &purpose {
+            PickFor::Session { shell } => (self.system_of_shell(shell), None),
+            _ => {
+                let env_shell = std::env::var("SHELL").ok();
+                let here = self
+                    .state
+                    .here(&self.default_shell(), env_shell.as_deref(), os);
+                match here {
+                    Some(h) => {
+                        let system = self.system_of_shell(&h.shell);
+                        match h.cwd.and_then(|c| folders::parse(&c, &system, None, os)) {
+                            Some(p) => (p.system, Some(p.dir)),
+                            None => (system, None),
+                        }
+                    }
+                    None => (System::Native, None),
+                }
+            }
+        };
+        self.open_folder_picker(folder_picker::Seed {
+            purpose,
+            systems: self.folder_systems(),
+            system,
+            dir,
+            fixed: false,
+            native_shell: self.native_shell(),
+            places: self.session_places(),
+            os: os.to_owned(),
+        });
+    }
+
+    /// The Browse… of the Settings form: the picker opens over it and Settings keeps the focus.
+    fn browse_folder(&mut self, browse: editor::Browse) {
+        let root = browse.purpose == editor::BrowseFor::Root;
+        self.open_folder_picker(folder_picker::Seed {
+            purpose: if root {
+                PickFor::Root
+            } else {
+                PickFor::SessionFolder
+            },
+            systems: if root {
+                self.folder_systems()
+            } else {
+                Vec::new()
+            },
+            system: browse.system,
+            dir: browse.dir,
+            fixed: !root,
+            native_shell: self.native_shell(),
+            places: self.session_places(),
+            os: std::env::consts::OS.to_owned(),
+        });
+    }
+
+    fn open_folder_picker(&mut self, seed: folder_picker::Seed) {
+        let (picker, request) = FolderPicker::new(seed);
+        match self.palette.as_mut() {
+            Some(p) => p.open_folder(picker),
+            None => {
+                self.state.close_search();
+                self.picker = None;
+                self.shell_menu = None;
+                self.palette = Some(Palette::folder(picker));
+                self.cancel_held();
+                self.last_motion = None;
+                self.update_hover();
+            }
+        }
+        spawn_folder_list(request, self.proxy.clone());
+        spawn_known_places(self.proxy.clone());
+        self.redraw();
     }
 
     // ----- workspace editor ------------------------------------------------------------------
@@ -1735,6 +1940,7 @@ impl App {
         match effect {
             editor::Effect::None => {}
             editor::Effect::Restart(scope) => self.restart(scope),
+            editor::Effect::Browse(b) => self.browse_folder(b),
             editor::Effect::Save(job) => spawn_editor_save(self.editor_ticket, job, proxy),
             editor::Effect::Reload(job) => spawn_editor_reload(self.editor_ticket, job, proxy),
         }
@@ -1938,6 +2144,40 @@ impl App {
             }
         }
         self.redraw();
+    }
+
+    /// The wheel over the workspace form: one notch moves one block.
+    fn wheel_form(&mut self, delta: MouseScrollDelta) -> bool {
+        let (x, y) = self.cursor;
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let Some(s) = self.settings.as_ref() else {
+            return false;
+        };
+        if s.section() != Section::Workspaces || s.editor().is_none() {
+            return false;
+        }
+        let area = view::settings_form_area(
+            w,
+            h,
+            self.state.show_right_panel,
+            s.centre_toml(),
+            &self.cfg,
+        );
+        if !area.is_some_and(|a| a.contains(x, y)) {
+            return false;
+        }
+        // An open list stays under its select.
+        if self.dropdown_open() {
+            return true;
+        }
+        let n = self.wheel_notches(delta);
+        if n != 0
+            && let Some(s) = self.settings.as_mut()
+        {
+            s.scroll_form(-(n as isize));
+            self.redraw();
+        }
+        true
     }
 
     /// The wheel over the TOML panel.
@@ -2682,10 +2922,11 @@ impl App {
     fn palette_key(&mut self, key: Key) {
         if keys::shortcut(&key, self.mods) == Some(Shortcut::Paste) {
             let text = self.clipboard().and_then(|cb| cb.get_text().ok());
-            if let (Some(t), Some(p)) = (text, self.palette.as_mut()) {
-                p.insert_text(&t);
-            }
-            self.redraw();
+            let outcome = match (text, self.palette.as_mut()) {
+                (Some(t), Some(p)) => p.insert_text(&t),
+                _ => Outcome::Stay,
+            };
+            self.palette_outcome(outcome);
             return;
         }
         let mods = self.mods;
@@ -2706,6 +2947,7 @@ impl App {
         let outcome = match (hit, self.palette.as_mut()) {
             (Some(Hit::PaletteItem(i)), Some(p)) => p.click(i),
             (Some(Hit::PaletteAction(i)), Some(p)) => p.click_action(i),
+            (Some(Hit::Folder(h)), Some(p)) => p.folder_hit(&h),
             (Some(Hit::PaletteDismiss), _) => Outcome::Close,
             _ => return,
         };
@@ -2858,7 +3100,7 @@ impl App {
                 }
             }
             // Handled by `palette_click` before a click gets here.
-            Hit::PaletteItem(_) | Hit::PaletteAction(_) | Hit::PaletteDismiss => {}
+            Hit::PaletteItem(_) | Hit::PaletteAction(_) | Hit::PaletteDismiss | Hit::Folder(_) => {}
             Hit::GitChip(session) => self.open_switcher(session),
             Hit::EditWorkspace(group) => self.edit_workspace(Some(group)),
             Hit::Editor(hit) => self.editor_hit(hit),
@@ -3367,6 +3609,7 @@ impl App {
             if let Some(s) = self.settings.as_mut() {
                 s.begin_drag(n);
             }
+            self.tree_press = Some((cx, cy));
             return self.redraw();
         }
         if btn == MouseBtn::Left {
@@ -3510,6 +3753,13 @@ impl App {
     }
 
     fn pointer_moved(&mut self) {
+        if self.palette.is_some() {
+            let (x, y) = self.cursor;
+            self.pointer_cursor = matches!(
+                self.hit_at(x, y),
+                Some(Hit::PaletteItem(_) | Hit::PaletteAction(_) | Hit::Folder(_))
+            );
+        }
         self.update_cursor();
         let overlay = self.palette.is_some()
             || self.updater.popover_open()
@@ -3552,10 +3802,17 @@ impl App {
         }
     }
 
-    /// A session row of the Settings tree is being dragged: the row under the pointer and the part
-    /// of it say where it would drop.
+    /// A session card is being dragged: the card under the pointer and the part of it say where it
+    /// would drop.
     fn drag_tree(&mut self) {
         let (x, y) = self.cursor;
+        // The cards collapse once a drag starts: a click that jitters must not move them.
+        if let Some((sx, sy)) = self.tree_press {
+            if (x - sx).hypot(y - sy) <= DRAG_SLOP * self.cfg.scale {
+                return;
+            }
+            self.tree_press = None;
+        }
         let row = self.hits.iter().rev().find_map(|h| match h.hit {
             Hit::Editor(EditorHit::Session(n)) if h.rect.contains(x, y) => {
                 Some((n, (y - h.rect.y) / h.rect.h.max(1.0)))
@@ -3684,7 +3941,7 @@ impl App {
         if self.palette.is_some() || self.updater.popover_open() || self.shell_menu.is_some() {
             return;
         }
-        if self.in_settings() && self.wheel_toml(delta) {
+        if self.in_settings() && (self.wheel_toml(delta) || self.wheel_form(delta)) {
             return;
         }
         let Some((id, rect, (col, row))) = self.pane_at() else {
@@ -3733,6 +3990,45 @@ impl App {
         }
     }
 
+    /// Looks for the folders of the workspace form when they change, one look at a time, and again
+    /// each time Settings gets the focus back.
+    fn check_folders(&mut self) {
+        let Some(ed) = self
+            .settings
+            .as_ref()
+            .filter(|s| s.is_focused())
+            .and_then(Settings::editor)
+        else {
+            self.folder_check = None;
+            return;
+        };
+        if self.folder_check_running {
+            return;
+        }
+        let infos = self.state.infos();
+        // Reading a folder of a stopped distro would start it.
+        let runs = |distro: &str| {
+            infos.iter().any(|i| {
+                matches!(i.state, menel_ipc::msg::SessionState::Running)
+                    && matches!(&i.kind, menel_ipc::msg::SessionKind::Wsl { distro: d }
+                        if self.distros.same(d, distro))
+            })
+        };
+        let paths: Vec<String> = ed
+            .folders_to_check()
+            .into_iter()
+            .filter(|(distro, _)| distro.as_deref().is_none_or(runs))
+            .map(|(_, path)| path)
+            .collect();
+        let check = (self.editor_ticket, paths);
+        if self.folder_check.as_ref() == Some(&check) {
+            return;
+        }
+        spawn_folder_check(check.0, check.1.clone(), self.proxy.clone());
+        self.folder_check = Some(check);
+        self.folder_check_running = true;
+    }
+
     /// Adds the Settings tab to the view model: its tab in the tab bar of every project, which
     /// then shows no focused session while the tab has the focus, and its content.
     fn settings_view(&mut self, vm: &mut view::vm::ViewModel) {
@@ -3750,6 +4046,7 @@ impl App {
         {
             s.reveal_selection(visible);
         }
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
         let infos = self.state.infos();
         let now = Instant::now();
         let mut update = self.updater.view(now);
@@ -3766,6 +4063,18 @@ impl App {
             focus: None,
             error: None,
         });
+        if let Some(renderer) = self.renderer.as_mut()
+            && let Some(layout) = view::settings_form_layout(
+                &view,
+                w,
+                h,
+                self.state.show_right_panel,
+                &self.cfg,
+                &mut |t, s, r, wt, tr| renderer.measure(t, s, r, wt, tr),
+            )
+        {
+            view.workspaces.scroll = s.settle_form(&layout);
+        }
         vm.settings = Some(view);
         let bar = vm.tab_bar.get_or_insert_with(|| view::vm::TabBarView {
             project: String::new(),
@@ -3786,6 +4095,7 @@ impl App {
         let now = Instant::now();
         let mut vm = self.state.view_model(now);
         vm.palette = self.palette.as_ref().map(Palette::view);
+        self.check_folders();
         self.settings_view(&mut vm);
         vm.update = self.update_view(now);
         vm.drop_preview = self.drop_preview();
@@ -4052,6 +4362,31 @@ impl ApplicationHandler<UserEvent> for App {
                     self.distros = distros;
                 }
                 self.pwsh = pwsh;
+                let systems = self.folder_systems();
+                if let Some(p) = self.palette.as_mut() {
+                    p.set_folder_systems(systems);
+                    self.redraw();
+                }
+            }
+            UserEvent::FolderListed { ticket, result } => {
+                let outcome = self
+                    .palette
+                    .as_mut()
+                    .map_or(Outcome::Stay, |p| p.set_listing(ticket, result));
+                self.palette_outcome(outcome);
+            }
+            UserEvent::FoldersChecked { ticket, missing } => {
+                self.folder_check_running = false;
+                if let Some(ed) = self.editor_for(ticket) {
+                    ed.set_missing_folders(missing);
+                }
+                self.redraw();
+            }
+            UserEvent::FolderPlaces(places) => {
+                if let Some(p) = self.palette.as_mut() {
+                    p.add_folder_places(places);
+                    self.redraw();
+                }
             }
             UserEvent::EditorSaved { ticket, done } => self.editor_saved(ticket, *done),
             UserEvent::EditorReloaded { ticket, done } => self.editor_reloaded(ticket, *done),
@@ -4175,10 +4510,11 @@ impl ApplicationHandler<UserEvent> for App {
                     || self.picker.is_some()
                     || self.shell_menu.is_some() => {}
             WindowEvent::Ime(Ime::Commit(s)) if self.palette.is_some() => {
-                if let Some(p) = self.palette.as_mut() {
-                    p.insert_text(&s);
-                }
-                self.redraw();
+                let outcome = self
+                    .palette
+                    .as_mut()
+                    .map_or(Outcome::Stay, |p| p.insert_text(&s));
+                self.palette_outcome(outcome);
             }
             WindowEvent::Ime(Ime::Commit(s)) if self.in_settings() => {
                 self.settings_insert(&s);

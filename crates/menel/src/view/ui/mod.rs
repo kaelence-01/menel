@@ -39,6 +39,8 @@ pub(crate) enum ButtonKind {
     /// CYAN fill: the one main action of a card or dialog.
     Primary,
     Secondary,
+    /// Not available: NEBULA fill and DIM label, like a disabled [`text_button`].
+    Disabled,
 }
 
 /// A card: an OBSIDIAN surface with `radius::CARD` and no border; the change of surface
@@ -187,6 +189,7 @@ const GIT_GLYPH: &str = "⎇";
 
 /// A button whose right edge is `right` and top is `top`, `size::CONTROL_H` high, label in
 /// `text::LABEL`. Primary: CYAN fill, VOID label. Secondary: NEBULA fill, no border, STAR label.
+/// Disabled: NEBULA fill, DIM label.
 pub(crate) fn button(
     c: &mut Canvas<'_>,
     right: f32,
@@ -207,6 +210,10 @@ pub(crate) fn button(
         ButtonKind::Secondary => {
             c.fill(r, NEBULA, radius::CONTROL);
             STAR
+        }
+        ButtonKind::Disabled => {
+            c.fill(r, NEBULA, radius::CONTROL);
+            DIM
         }
     };
     c.text(r.x + pad, top + h / 2.0, label, st.color(label_color), None);
@@ -443,6 +450,14 @@ pub(crate) fn tab(
     r
 }
 
+/// The width [`segmented`] takes for `labels`, track included.
+pub(crate) fn segmented_width(c: &mut Canvas<'_>, labels: &[&str]) -> f32 {
+    let st = chip_label_style();
+    let pad = c.px(space::M);
+    let total: f32 = labels.iter().map(|l| c.width(l, st) + 2.0 * pad).sum();
+    total + 2.0 * c.px(size::SEGMENT_INSET)
+}
+
 /// A segmented control, `labels` left to right, ending at `right` and centred on `cy`: one
 /// OBSIDIAN track behind the segments, the `selected` one on NEBULA_2 with STAR text, the others
 /// SILVER on the track. Returns one rectangle per label.
@@ -502,6 +517,8 @@ pub(crate) enum Glyph {
     PanelRight,
     /// A window with its left side filled: the sidebar.
     SidebarLeft,
+    /// A folder outline with its tab.
+    Folder,
 }
 
 impl Glyph {
@@ -539,6 +556,18 @@ pub(crate) fn glyph(c: &mut Canvas<'_>, cx: f32, cy: f32, g: Glyph, ink: Rgba) {
             for (i, j) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
                 block(c, i * (w + gap), j * (w + gap), w, w);
             }
+        }
+        Glyph::Folder => {
+            let line = c.px(size::BORDER).max(1.0);
+            let h = (b * 0.78).round();
+            let top = ((b - h) / 2.0).round();
+            let tab = (b * 0.22).round().max(2.0 * line);
+            block(c, 0.0, top, (b * 0.42).round(), tab);
+            let (body_y, body_h) = (top + tab, h - tab);
+            block(c, 0.0, body_y, b, line);
+            block(c, 0.0, body_y + body_h - line, b, line);
+            block(c, 0.0, body_y, line, body_h);
+            block(c, b - line, body_y, line, body_h);
         }
         Glyph::PanelRight | Glyph::SidebarLeft => {
             let line = c.px(size::BORDER).max(1.0);
@@ -743,7 +772,13 @@ pub(crate) fn error_block(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, message: &
 
 /// The value of a field clipped to `room` physical px. When `tail` the end is kept, so the caret
 /// stays visible while typing; otherwise the start is kept and the cut shows `…`.
-fn clip_value(c: &mut Canvas<'_>, value: &str, st: Style, room: f32, tail: bool) -> String {
+pub(crate) fn clip_value(
+    c: &mut Canvas<'_>,
+    value: &str,
+    st: Style,
+    room: f32,
+    tail: bool,
+) -> String {
     if !tail || c.width(value, st) <= room {
         return value.to_owned();
     }
@@ -1015,6 +1050,11 @@ pub(crate) fn key_value_row_at(
     (key_r, value_r, remove)
 }
 
+/// The width [`text_button`] takes for `label`.
+pub(crate) fn text_button_width(c: &mut Canvas<'_>, label: &str) -> f32 {
+    c.width(label, chip_label_style()) + 2.0 * c.px(space::M)
+}
+
 /// A small button from its left edge `x`, `size::SEGMENT_H` high and centred on `cy`, for actions
 /// that sit next to a list or a form row: NEBULA fill, `text::LABEL`, a CYAN border only when
 /// `focused`; a disabled one has DIM text. Returns the button.
@@ -1083,64 +1123,20 @@ pub(crate) enum TreeDrop {
     After,
 }
 
-/// Where a [`tree_row`] drew its parts, for hit regions.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TreeRowRects {
-    pub row: Rect,
-    pub handle: Rect,
-}
-
-/// A row of a session tree in `r`: [`list_row`], a six-dot drag handle in DIM at the left, then the
-/// content indented `depth` times `size::TREE_INDENT`: the status mark of `dot` when there is one,
-/// and `label` in `text::BODY`, after `↳` below the root. A `focused` selected row is ringed in
-/// CYAN. `drop` previews a drag: `Into` as [`drop_preview`], `Before` and `After` as a CYAN line
-/// on the top or bottom edge that starts at the row's indent.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one argument per visual state of a tree row"
-)]
-pub(crate) fn tree_row(
-    c: &mut Canvas<'_>,
-    r: Rect,
-    label: &str,
-    depth: u8,
-    dot: Option<Dot>,
-    selected: bool,
-    focused: bool,
-    drop: TreeDrop,
-) -> TreeRowRects {
-    list_row(c, r, selected);
-    if selected && focused {
-        c.ring(r, CYAN, radius::CONTROL, size::BORDER);
-    }
-    let cy = r.y + r.h / 2.0;
-    let handle = rect(r.x, r.y, c.px(size::TREE_HANDLE_W), r.h);
-    grip(c, handle, DIM);
-
-    let (gap, mark) = (c.px(space::S), c.px(size::STATUS_MARK));
-    let indent = handle.x + handle.w + f32::from(depth) * c.px(size::TREE_INDENT);
-    let mut x = indent;
-    if let Some(dot) = dot {
-        status_mark(c, x + mark / 2.0, cy, dot);
-        x += mark + gap;
-    }
-    let shown = tab_label(label, depth);
-    let room = (r.x + r.w - c.px(space::L) - x).max(0.0);
-    c.text(x, cy, &shown, text::BODY, Some(room));
-
+/// The preview of `drop` on a row or card `r`; the lines of `Before` and `After` start at `from`.
+pub(crate) fn drop_mark(c: &mut Canvas<'_>, r: Rect, from: f32, drop: TreeDrop) {
     let line = c.px(size::FOCUS_RING);
-    let edge = |y| rect(indent, y, (r.x + r.w - indent).max(0.0), line);
+    let edge = |y| rect(from, y, (r.x + r.w - from).max(0.0), line);
     match drop {
         TreeDrop::None => {}
         TreeDrop::Into => drop_preview(c, r),
         TreeDrop::Before => c.fill(edge(r.y), CYAN, 0.0),
         TreeDrop::After => c.fill(edge(r.y + r.h - line), CYAN, 0.0),
     }
-    TreeRowRects { row: r, handle }
 }
 
 /// Two columns of three dots, centred in `r`. Drawn as fills: the UI font has no `⋮`.
-fn grip(c: &mut Canvas<'_>, r: Rect, color: Rgba) {
+pub(crate) fn grip(c: &mut Canvas<'_>, r: Rect, color: Rgba) {
     let (dot, pitch) = (c.px(size::FOCUS_RING), c.px(space::XS));
     let (w, h) = (pitch + dot, 2.0 * pitch + dot);
     let (x0, y0) = (r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0);

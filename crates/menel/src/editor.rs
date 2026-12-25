@@ -6,6 +6,7 @@
 //! The model owns the [`Document`] except while a worker has it: a save or reload moves the
 //! document into a job and the form takes no input until the answer brings it back.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use menel_ipc::msg::{ProjectColor, SessionId};
@@ -14,11 +15,12 @@ use menel_workspace::{
 };
 
 use crate::dropdown::{self, Dropdown, Step};
+use crate::folders::{self, System};
 use crate::input::{Key, Mods};
 use crate::shells::Distros;
 use crate::view::vm::{
-    ChoiceView, EditorField, EditorHit, EditorView, FieldProblem, ProjectForm, SessionForm,
-    SessionItem, StatusKind, StatusLine,
+    ChoiceView, EditorField, EditorHit, EditorView, FieldProblem, OpensIn, ProjectForm,
+    SessionForm, SessionItem, StatusKind, StatusLine,
 };
 use crate::workspace::unique_name;
 
@@ -64,6 +66,23 @@ pub enum Effect {
     Save(SaveJob),
     Reload(ReloadJob),
     Restart(RestartScope),
+    Browse(Browse),
+}
+
+/// The folder picker to open for a field of the form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Browse {
+    pub purpose: BrowseFor,
+    /// The system the folder is for: the shell of the session, or where the root is.
+    pub system: System,
+    /// Where to start; `None` is the home of `system`.
+    pub dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowseFor {
+    Root,
+    SessionFolder,
 }
 
 /// Which running sessions a restart covers.
@@ -229,6 +248,13 @@ pub struct Editor {
     io_error: Option<String>,
     /// The open list of the focused select.
     dropdown: Option<Dropdown>,
+    /// `std::env::consts::OS`; a field so tests can run the Windows rules anywhere.
+    os: String,
+    /// The folder the picker chose for the root and the text it wrote. While the root still reads
+    /// that text, a change of shells may write the folder in the other WSL form.
+    root_pick: Option<(folders::Place, String)>,
+    /// Folders the app looked for and did not find, as this process opens them.
+    missing: HashSet<String>,
 }
 
 fn empty_draft() -> Draft {
@@ -272,6 +298,9 @@ impl Editor {
             conflict_start: false,
             io_error: None,
             dropdown: None,
+            os: std::env::consts::OS.to_owned(),
+            root_pick: None,
+            missing: HashSet::new(),
         }
     }
 
@@ -292,6 +321,7 @@ impl Editor {
         self.sources = vec![None; self.draft.sessions.len()];
         self.from_open = false;
         self.command_raw = None;
+        self.root_pick = None;
         self.set_focus(EditorField::Name);
         self.recheck();
     }
@@ -463,6 +493,31 @@ impl Editor {
         self.edit(TextOp::Insert(&line));
     }
 
+    /// Writes the folder chosen in the picker as the root of the workspace.
+    pub fn set_root_folder(&mut self, place: folders::Place) {
+        if self.phase != Phase::Ready || place.dir.is_empty() {
+            return;
+        }
+        let text = self.root_text(&place);
+        self.draft.root = text.clone();
+        self.root_pick = Some((place, text.unwrap_or_default()));
+        self.changed();
+    }
+
+    /// Writes the folder chosen in the picker as the folder of the selected session.
+    pub fn set_session_folder(&mut self, place: folders::Place) {
+        if self.phase != Phase::Ready || self.header || place.dir.is_empty() {
+            return;
+        }
+        let at = self.selected;
+        if at >= self.draft.sessions.len() {
+            return;
+        }
+        let text = self.session_folder_text(at, &place);
+        self.draft.sessions[at].cwd = text;
+        self.changed();
+    }
+
     pub fn click(&mut self, hit: &EditorHit) -> Effect {
         if self.phase != Phase::Ready {
             return Effect::None;
@@ -496,6 +551,25 @@ impl Editor {
                 self.set_focus(EditorField::SessionList);
                 Effect::None
             }
+            EditorHit::Browse(f) => {
+                self.set_focus(f);
+                self.browse(f)
+            }
+            EditorHit::SessionField(i, f) => {
+                if i >= self.draft.sessions.len() {
+                    return Effect::None;
+                }
+                self.select(i);
+                self.click(&EditorHit::Field(f))
+            }
+            EditorHit::SessionBrowse(i) => {
+                if i >= self.draft.sessions.len() {
+                    return Effect::None;
+                }
+                self.select(i);
+                self.set_focus(EditorField::SessionFolder);
+                self.browse(EditorField::SessionFolder)
+            }
             EditorHit::Header => {
                 self.select_header();
                 self.set_focus(EditorField::SessionList);
@@ -521,6 +595,9 @@ impl Editor {
                 Key::Char(s) if !mods.ctrl && !mods.alt => {
                     let s: String = s.chars().filter(|c| !c.is_control()).collect();
                     self.edit(TextOp::Insert(&s));
+                }
+                Key::Down if matches!(f, EditorField::Root | EditorField::SessionFolder) => {
+                    return self.browse(f);
                 }
                 Key::Backspace => self.edit(TextOp::Backspace),
                 Key::Delete => self.edit(TextOp::Delete),
@@ -581,25 +658,17 @@ impl Editor {
     fn order(&self) -> Vec<EditorField> {
         use EditorField::*;
         let shells = self.shell_items();
-        let mut v = vec![SessionList, AddSession];
-        if self.header {
-            v.extend([Name, Colour, Root, DefaultShell]);
-            if is_other(self.draft.default_shell.as_deref(), &shells) {
-                v.push(DefaultShellOther);
-            }
-        } else if let Some(s) = self.session() {
-            v.extend([
-                RemoveSession,
-                MoveUp,
-                MoveDown,
-                SessionName,
-                SessionParent,
-                SessionShell,
-            ]);
+        let mut v = vec![Name, Colour, Root, DefaultShell];
+        if is_other(self.draft.default_shell.as_deref(), &shells) {
+            v.push(DefaultShellOther);
+        }
+        v.push(SessionList);
+        if let Some(s) = self.session().filter(|_| !self.header) {
+            v.extend([SessionShell, SessionFolder, SessionName, SessionParent]);
             if is_other(s.shell.as_deref(), &shells) {
                 v.push(SessionShellOther);
             }
-            v.extend([SessionFolder, SessionRuns]);
+            v.push(SessionRuns);
             match &s.run {
                 Run::Shell => {}
                 Run::Agent(a) => {
@@ -613,8 +682,9 @@ impl Editor {
             for i in 0..s.env.len() {
                 v.extend([EnvKey(i), EnvValue(i), EnvRemove(i)]);
             }
-            v.push(AddVariable);
+            v.extend([AddVariable, RemoveSession, MoveUp, MoveDown]);
         }
+        v.push(AddSession);
         if self.conflict {
             v.extend([Reload, Overwrite]);
         }
@@ -834,6 +904,7 @@ impl Editor {
             .min(self.draft.sessions.len().saturating_sub(1));
         self.header |= self.draft.sessions.is_empty();
         self.io_error = None;
+        self.rewrite_picked_root();
         self.fix_focus();
         self.recheck();
     }
@@ -1322,6 +1393,7 @@ impl Editor {
                 self.sources = vec![None; self.draft.sessions.len()];
                 self.from_open = false;
                 self.command_raw = None;
+                self.root_pick = None;
                 self.kept = self
                     .doc
                     .as_ref()
@@ -1426,14 +1498,14 @@ impl Editor {
         }
         match p.session.and_then(|i| self.draft.sessions.get(i)) {
             Some(s) => format!("Session \"{}\" needs a fix before saving.", s.name),
-            None => "The workspace needs a fix before saving.".to_owned(),
+            None => text.to_owned(),
         }
     }
 
     /// The problem when its field is on the form that shows.
     fn shown_problem(&self) -> Option<&Problem> {
         self.marks.problem.as_ref().filter(|p| match p.session {
-            None => self.header,
+            None => true,
             Some(i) => !self.header && i == self.selected,
         })
     }
@@ -1509,15 +1581,7 @@ impl Editor {
                 ),
                 Run::Command(_) => (None, self.command_text()),
             };
-            let mut shell = self.choice(s.shell.as_deref(), &shells, true, marks.shell);
-            let mut folder_hint = "root".to_owned();
-            if let Some(parent) = &s.parent {
-                let inherit = format!("Inherit from {parent}");
-                if s.shell.is_none() {
-                    shell.label.clone_from(&inherit);
-                }
-                folder_hint = inherit;
-            }
+            let (shell, folder_hint) = self.shell_and_hint(self.selected, marks.shell);
             SessionForm {
                 name: s.name.clone(),
                 name_error: marks.name,
@@ -1561,17 +1625,26 @@ impl Editor {
                     true,
                     self.marks.shell,
                 ),
+                mixed: self.mixed_note(),
             },
             sessions: self
                 .draft
                 .sessions
                 .iter()
                 .enumerate()
-                .map(|(i, s)| SessionItem {
-                    name: s.name.clone(),
-                    depth: self.depth(i),
-                    running: running.contains(&s.name),
-                    error: self.marks.sessions.get(i).is_some_and(|m| m.any),
+                .map(|(i, s)| {
+                    let shell_error = self.marks.sessions.get(i).is_some_and(|m| m.shell);
+                    let (shell, folder_hint) = self.shell_and_hint(i, shell_error);
+                    SessionItem {
+                        name: s.name.clone(),
+                        depth: self.depth(i),
+                        running: running.contains(&s.name),
+                        error: self.marks.sessions.get(i).is_some_and(|m| m.any),
+                        shell,
+                        folder: s.cwd.clone().unwrap_or_default(),
+                        folder_hint,
+                        opens: self.opens_in(i),
+                    }
                 })
                 .collect(),
             header: self.header,
@@ -1597,6 +1670,452 @@ impl Editor {
                 .filter(|_| self.phase == Phase::Ready)
                 .map(Dropdown::view),
         }
+    }
+}
+
+// ----- folders (ADR-0025) -------------------------------------------------------------------
+
+/// How the shell of a session sees its folder.
+enum Opens {
+    Dir(String),
+    /// The shell could start there, but the folder is not on disk.
+    Missing(String),
+    /// A native Windows shell and a Linux path of no named distro.
+    NotInWindows,
+    CmdWsl,
+    CmdNetwork,
+    WrongDistro {
+        folder: String,
+        shell: String,
+    },
+    /// A folder that cannot be placed (`~`, a network share seen from WSL): shown as written.
+    Raw(String),
+}
+
+impl Opens {
+    fn into_view(self) -> OpensIn {
+        let good = |dir: String| OpensIn {
+            text: format!("Opens in {dir}"),
+            bad: false,
+        };
+        let bad = |text: String| OpensIn { text, bad: true };
+        match self {
+            Opens::Dir(d) | Opens::Raw(d) => good(d),
+            Opens::Missing(d) => bad(format!("{d} does not exist yet.")),
+            Opens::NotInWindows => {
+                bad("This folder is in WSL, not in Windows. Browse for one in Windows.".to_owned())
+            }
+            Opens::CmdWsl => bad(
+                "Command Prompt cannot start in a WSL folder. Use PowerShell or a Windows folder."
+                    .to_owned(),
+            ),
+            Opens::CmdNetwork => bad("Command Prompt cannot start in a network folder.".to_owned()),
+            Opens::WrongDistro { folder, shell } => bad(format!(
+                "This folder is in WSL {folder}, not in WSL {shell}. Browse for one in WSL {shell}."
+            )),
+        }
+    }
+}
+
+/// True for `/x`, `~`, `\\server\x`, `X:\x` and `X:/x`: the rule of `menel_workspace`.
+fn is_absolute_like(p: &str) -> bool {
+    let b = p.as_bytes();
+    p.starts_with(['/', '~', '\\'])
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
+}
+
+fn is_cmd(shell: &str) -> bool {
+    shell.eq_ignore_ascii_case("cmd") || shell.eq_ignore_ascii_case("cmd.exe")
+}
+
+impl Editor {
+    fn windows(&self) -> bool {
+        self.os == "windows"
+    }
+
+    /// Only Windows has more than one system (ADR-0025 §1).
+    fn shell_system(&self, shell: &str) -> System {
+        if self.windows() {
+            System::of_shell(shell, &self.os)
+        } else {
+            System::Native
+        }
+    }
+
+    fn same_system(&self, a: &System, b: &System) -> bool {
+        match (a, b) {
+            (System::Wsl(x), System::Wsl(y)) => self.distros.same(x, y),
+            _ => a.same(b),
+        }
+    }
+
+    fn windows_style(&self, system: &System) -> bool {
+        self.windows() && *system == System::Native
+    }
+
+    /// The name of a distro, the default one for `""`; `None` when that is not known.
+    fn distro_name<'a>(&'a self, distro: &'a str) -> Option<&'a str> {
+        match distro {
+            "" => self.distros.default.as_deref(),
+            d => Some(d),
+        }
+    }
+
+    /// Session `i` and its ancestors, nearest first.
+    fn lineage(&self, i: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut at = Some(i).filter(|i| *i < self.draft.sessions.len());
+        while let Some(n) = at {
+            if out.len() > self.draft.sessions.len() {
+                break;
+            }
+            out.push(n);
+            at = self.draft.sessions[n]
+                .parent
+                .as_deref()
+                .and_then(|p| self.draft.sessions.iter().position(|s| s.name == p));
+        }
+        out
+    }
+
+    fn workspace_shell(&self) -> String {
+        self.draft
+            .default_shell
+            .clone()
+            .unwrap_or_else(|| menel_workspace::default_shell_for(&self.os, None))
+    }
+
+    /// As `Workspace::sessions` resolves it: own, nearest ancestor, `defaults.shell`, the app's.
+    fn effective_shell(&self, i: usize) -> String {
+        self.lineage(i)
+            .into_iter()
+            .find_map(|n| self.draft.sessions[n].shell.clone())
+            .unwrap_or_else(|| self.workspace_shell())
+    }
+
+    fn effective_cwd(&self, i: usize) -> Option<String> {
+        self.lineage(i)
+            .into_iter()
+            .find_map(|n| self.draft.sessions[n].cwd.clone())
+    }
+
+    /// The folder of the file, which a relative root is joined to.
+    fn file_place(&self) -> Option<folders::Place> {
+        let raw = self.path.to_string_lossy().into_owned();
+        let abs = if is_absolute_like(&raw) {
+            raw
+        } else {
+            std::path::absolute(&self.path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(raw)
+        };
+        let dir = match abs.rfind(['\\', '/'])? {
+            0 => "/".to_owned(),
+            i => abs[..i].to_owned(),
+        };
+        folders::parse(&dir, &System::Native, None, &self.os)
+    }
+
+    fn below(&self, base: &folders::Place, relative: &str) -> folders::Place {
+        let relative = relative.strip_prefix("./").unwrap_or(relative);
+        let relative = if self.windows_style(&base.system) {
+            relative.to_owned()
+        } else {
+            relative.replace('\\', "/")
+        };
+        folders::Place {
+            system: base.system.clone(),
+            dir: folders::join(&base.system, &base.dir, &relative, &self.os),
+        }
+    }
+
+    /// The root as `Workspace::root` reads it; `None` for `~`, which only a shell can expand.
+    fn root_place(&self) -> Option<folders::Place> {
+        match self
+            .draft
+            .root
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+        {
+            "" | "." => self.file_place(),
+            t if t.starts_with('~') => None,
+            t if is_absolute_like(t) => folders::parse(t, &System::Native, None, &self.os),
+            t => Some(self.below(&self.file_place()?, t)),
+        }
+    }
+
+    fn session_place(&self, i: usize) -> Option<folders::Place> {
+        let root = self.root_place()?;
+        match self.effective_cwd(i).as_deref().map(str::trim) {
+            None | Some("" | ".") => Some(root),
+            Some(c) if c.starts_with('~') => None,
+            Some(c) if is_absolute_like(c) => {
+                let system = self.shell_system(&self.effective_shell(i));
+                folders::parse(c, &system, None, &self.os)
+            }
+            Some(c) => Some(self.below(&root, c)),
+        }
+    }
+
+    /// The folder as a native Windows process opens it, or as `std::fs` would for a distro.
+    fn reach(&self, place: &folders::Place) -> Option<String> {
+        match &place.system {
+            System::Wsl(d) if self.windows() => {
+                let named = folders::Place {
+                    system: System::Wsl(self.distro_name(d)?.to_owned()),
+                    dir: place.dir.clone(),
+                };
+                Some(folders::reachable(&named, &self.os))
+            }
+            _ => Some(place.dir.clone()),
+        }
+    }
+
+    /// `place` as `system` writes it, going through `\\wsl.localhost` when a native Windows shell
+    /// has no other way in.
+    fn written_for(&self, place: &folders::Place, system: &System) -> Option<String> {
+        folders::seen_from(place, system, &self.os).or_else(|| {
+            (self.windows_style(system) && matches!(place.system, System::Wsl(_)))
+                .then(|| self.reach(place))
+                .flatten()
+        })
+    }
+
+    fn opens(&self, shell: &str, place: &folders::Place) -> Opens {
+        let system = self.shell_system(shell);
+        if !self.windows() {
+            return Opens::Dir(place.dir.clone());
+        }
+        match (&system, &place.system) {
+            (System::Native, _) => {
+                if let Some(d) = folders::seen_from(place, &system, &self.os) {
+                    if is_cmd(shell) && d.starts_with("\\\\") {
+                        return Opens::CmdNetwork;
+                    }
+                    return Opens::Dir(d);
+                }
+                match &place.system {
+                    System::Wsl(d) if d.is_empty() => Opens::NotInWindows,
+                    System::Wsl(_) if is_cmd(shell) => Opens::CmdWsl,
+                    System::Wsl(_) => self
+                        .reach(place)
+                        .map_or_else(|| Opens::Raw(place.dir.clone()), Opens::Dir),
+                    System::Native => Opens::Raw(place.dir.clone()),
+                }
+            }
+            (System::Wsl(b), System::Wsl(a)) => {
+                let (named_a, named_b) = (self.distro_name(a), self.distro_name(b));
+                let reachable = self.distros.same(a, b)
+                    || folders::seen_from(place, &system, &self.os).is_some();
+                match (named_a, named_b) {
+                    (Some(fa), Some(fb)) if !reachable => Opens::WrongDistro {
+                        folder: fa.to_owned(),
+                        shell: fb.to_owned(),
+                    },
+                    _ => Opens::Dir(place.dir.clone()),
+                }
+            }
+            (System::Wsl(_), System::Native) => folders::seen_from(place, &system, &self.os)
+                .map_or_else(|| Opens::Raw(place.dir.clone()), Opens::Dir),
+        }
+    }
+
+    /// The folders the sessions would start in, as this process opens them, for the app to look for
+    /// on a worker thread. The distro is the one that has to be running to read the folder.
+    pub fn folders_to_check(&self) -> Vec<(Option<String>, String)> {
+        let mut out = Vec::new();
+        for i in 0..self.draft.sessions.len() {
+            let Some(place) = self.session_place(i) else {
+                continue;
+            };
+            if !matches!(self.opens(&self.effective_shell(i), &place), Opens::Dir(_)) {
+                continue;
+            }
+            let Some(path) = self.reach(&place) else {
+                continue;
+            };
+            let distro = match &place.system {
+                System::Wsl(d) if path.starts_with("\\\\") => Some(d.clone()),
+                _ => None,
+            };
+            if !out.iter().any(|(_, p)| *p == path) {
+                out.push((distro, path));
+            }
+        }
+        out
+    }
+
+    pub fn set_missing_folders(&mut self, missing: Vec<String>) {
+        self.missing = missing.into_iter().collect();
+    }
+
+    fn opens_in(&self, i: usize) -> OpensIn {
+        let shell = self.effective_shell(i);
+        match self.session_place(i) {
+            Some(place) => match self.opens(&shell, &place) {
+                Opens::Dir(d)
+                    if self
+                        .reach(&place)
+                        .is_some_and(|p| self.missing.contains(&p)) =>
+                {
+                    Opens::Missing(d)
+                }
+                opens => opens,
+            }
+            .into_view(),
+            None => {
+                let written = self
+                    .effective_cwd(i)
+                    .filter(|c| !c.is_empty())
+                    .or_else(|| self.draft.root.clone())
+                    .unwrap_or_else(|| ".".to_owned());
+                Opens::Raw(written).into_view()
+            }
+        }
+    }
+
+    fn mixed_note(&self) -> Option<String> {
+        if !self.windows() {
+            return None;
+        }
+        let systems: Vec<System> = (0..self.draft.sessions.len())
+            .map(|i| self.shell_system(&self.effective_shell(i)))
+            .collect();
+        let first = systems.first()?;
+        if systems.iter().all(|s| self.same_system(s, first)) {
+            return None;
+        }
+        let tail = match self.root_place().map(|p| p.system) {
+            Some(System::Wsl(d)) => format!(
+                "The root is in {}, so it is saved as \\\\wsl.localhost for the other shells to \
+                 reach it.",
+                System::Wsl(self.distro_name(&d).unwrap_or_default().to_owned()).label(&self.os)
+            ),
+            _ => "A Windows root works for both: WSL sees it under /mnt.".to_owned(),
+        };
+        Some(format!("This workspace mixes systems. {tail}"))
+    }
+
+    fn browse(&self, f: EditorField) -> Effect {
+        match f {
+            EditorField::Root => {
+                let place = self.root_place();
+                let system = place.as_ref().map_or_else(
+                    || self.shell_system(&self.workspace_shell()),
+                    |p| p.system.clone(),
+                );
+                let dir = place.and_then(|p| folders::seen_from(&p, &system, &self.os));
+                Effect::Browse(Browse {
+                    purpose: BrowseFor::Root,
+                    system,
+                    dir,
+                })
+            }
+            EditorField::SessionFolder if !self.header && self.session().is_some() => {
+                let system = self.shell_system(&self.effective_shell(self.selected));
+                let dir = self
+                    .session_place(self.selected)
+                    .and_then(|p| folders::seen_from(&p, &system, &self.os));
+                Effect::Browse(Browse {
+                    purpose: BrowseFor::SessionFolder,
+                    system,
+                    dir,
+                })
+            }
+            _ => Effect::None,
+        }
+    }
+
+    fn all_shells_in(&self, system: &System) -> bool {
+        let n = self.draft.sessions.len();
+        (0..n).all(|i| self.same_system(&self.shell_system(&self.effective_shell(i)), system))
+            && self.same_system(&self.shell_system(&self.workspace_shell()), system)
+    }
+
+    /// What `workspace.root` says for a folder chosen in the picker; `None` is the folder of the
+    /// file.
+    fn root_text(&self, place: &folders::Place) -> Option<String> {
+        if let Some(file) = self.file_place()
+            && self.same_system(&file.system, &place.system)
+            && let Some(rel) =
+                folders::relative(&file.dir, &place.dir, self.windows_style(&place.system))
+        {
+            return (!rel.is_empty()).then_some(rel);
+        }
+        let absolute = match &place.system {
+            System::Wsl(_) if self.windows() && !self.all_shells_in(&place.system) => {
+                self.reach(place)
+            }
+            _ => None,
+        };
+        Some(absolute.unwrap_or_else(|| place.dir.clone()))
+    }
+
+    /// While the root still reads what the picker wrote, a change of shells may call for the
+    /// other form of a WSL folder.
+    fn rewrite_picked_root(&mut self) {
+        let Some((place, text)) = self.root_pick.clone() else {
+            return;
+        };
+        if self.draft.root.clone().unwrap_or_default() != text {
+            self.root_pick = None;
+            return;
+        }
+        let now = self.root_text(&place);
+        if now != self.draft.root {
+            self.root_pick = Some((place, now.clone().unwrap_or_default()));
+            self.draft.root = now;
+        }
+    }
+
+    /// What `cwd` says for a folder chosen in the picker for session `i`.
+    fn session_folder_text(&self, i: usize, place: &folders::Place) -> Option<String> {
+        let system = self.shell_system(&self.effective_shell(i));
+        let inside = self.root_place().and_then(|root| {
+            let (root, dir) = (
+                self.written_for(&root, &system)?,
+                self.written_for(place, &system)?,
+            );
+            folders::relative(&root, &dir, self.windows_style(&system))
+        });
+        match inside {
+            Some(rel) if rel.is_empty() => self.inherits_other_folder(i).then(|| ".".to_owned()),
+            Some(rel) => Some(rel),
+            None => Some(
+                self.written_for(place, &system)
+                    .unwrap_or_else(|| place.dir.clone()),
+            ),
+        }
+    }
+
+    /// An empty `cwd` would give session `i` its parent's folder, which is not the root.
+    fn inherits_other_folder(&self, i: usize) -> bool {
+        let Some(&parent) = self.lineage(i).get(1) else {
+            return false;
+        };
+        !matches!(
+            self.effective_cwd(parent).as_deref().map(str::trim),
+            None | Some("" | ".")
+        )
+    }
+
+    /// The shell select and the empty-folder hint of session `i`, as the form shows them.
+    fn shell_and_hint(&self, i: usize, error: bool) -> (ChoiceView, String) {
+        let s = &self.draft.sessions[i];
+        let mut shell = self.choice(s.shell.as_deref(), &self.shell_items(), true, error);
+        let mut hint = "root".to_owned();
+        if let Some(parent) = &s.parent {
+            let inherit = format!("Inherit from {parent}");
+            if s.shell.is_none() {
+                shell.label.clone_from(&inherit);
+            }
+            hint = inherit;
+        }
+        (shell, hint)
     }
 }
 

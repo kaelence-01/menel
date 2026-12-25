@@ -168,30 +168,34 @@ fn the_focus_order_is_the_reading_order_of_what_is_visible() {
     assert!(e.view(&[]).header, "a workspace opens on its own row");
     assert_eq!(
         e.order(),
-        [SessionList, AddSession, Name, Colour, Root, DefaultShell]
+        [Name, Colour, Root, DefaultShell, SessionList, AddSession]
     );
     select_session(&mut e, 0);
     assert_eq!(
         e.order(),
         [
+            Name,
+            Colour,
+            Root,
+            DefaultShell,
             SessionList,
-            AddSession,
+            SessionShell,
+            SessionFolder,
+            SessionName,
+            SessionParent,
+            SessionRuns,
+            SessionAgent,
+            AddVariable,
             RemoveSession,
             MoveUp,
             MoveDown,
-            SessionName,
-            SessionParent,
-            SessionShell,
-            SessionFolder,
-            SessionRuns,
-            SessionAgent,
-            AddVariable
+            AddSession
         ]
     );
     select_session(&mut e, 1);
     let order = e.order();
     assert_eq!(
-        order[order.len() - 8..],
+        order[order.len() - 12..],
         [
             SessionCommand,
             EnvKey(0),
@@ -200,11 +204,15 @@ fn the_focus_order_is_the_reading_order_of_what_is_visible() {
             EnvKey(1),
             EnvValue(1),
             EnvRemove(1),
-            AddVariable
+            AddVariable,
+            RemoveSession,
+            MoveUp,
+            MoveDown,
+            AddSession
         ]
     );
     e.click(&EditorHit::Header);
-    assert_eq!(e.order().len(), 6, "the session fields are not visible");
+    assert_eq!(e.order().len(), 6, "no card is expanded");
 }
 
 #[test]
@@ -296,16 +304,14 @@ fn tab_and_shift_tab_walk_the_fields_and_wrap() {
     e.key(&Key::Tab, SHIFT);
     assert_eq!(e.focus, Name);
     e.key(&Key::Tab, SHIFT);
-    assert_eq!(e.focus, AddSession);
-    e.key(&Key::Tab, SHIFT);
-    assert_eq!(e.focus, SessionList);
-    e.key(&Key::Tab, SHIFT);
     assert_eq!(
-        e.focus, DefaultShell,
+        e.focus, AddSession,
         "backwards from the first wraps to the last visible"
     );
-    press(&mut e, Key::Tab);
+    e.key(&Key::Tab, SHIFT);
     assert_eq!(e.focus, SessionList);
+    e.key(&Key::Tab, SHIFT);
+    assert_eq!(e.focus, DefaultShell);
 }
 
 #[test]
@@ -1456,13 +1462,14 @@ fn the_parent_select_cycles_through_root_and_the_choices() {
 }
 
 #[test]
-fn tab_reaches_the_parent_right_after_the_name() {
+fn tab_walks_the_card_from_its_shell_and_folder_to_its_fields() {
+    use EditorField::*;
     let (_d, mut e) = editor();
-    focus(&mut e, EditorField::SessionName);
-    press(&mut e, Key::Tab);
-    assert_eq!(e.focus, EditorField::SessionParent);
-    press(&mut e, Key::Tab);
-    assert_eq!(e.focus, EditorField::SessionShell);
+    focus(&mut e, SessionShell);
+    for next in [SessionFolder, SessionName, SessionParent, SessionRuns] {
+        press(&mut e, Key::Tab);
+        assert_eq!(e.focus, next);
+    }
 }
 
 #[test]
@@ -1841,4 +1848,684 @@ fn alt_arrows_nest_and_outdent_only_while_the_tree_has_the_focus() {
     assert!(!e.tree_focused());
     e.key(&Key::Right, ALT);
     assert_eq!(parent_of(&e, 3), None, "a text field keeps its own arrows");
+}
+
+// ----- folders (ADR-0025) -------------------------------------------------------------------
+
+/// `a` and its child `b` run in `wsl:Debian`; `c` runs in PowerShell.
+const FOLDERS: &str = r#"[workspace]
+name = "m"
+
+[defaults]
+shell = "wsl:Debian"
+
+[[session]]
+name = "a"
+
+[[session]]
+name = "b"
+parent = "a"
+
+[[session]]
+name = "c"
+shell = "pwsh"
+"#;
+
+const UNC_DEBIAN: &str = "\\\\wsl.localhost\\Debian\\home\\dev";
+
+/// A form that runs the Windows rules whatever the host is, for a file in `C:\proj`.
+fn windows(text: &str) -> (Tmp, Editor) {
+    let (d, mut e) = editor_for(text);
+    e.os = "windows".to_owned();
+    e.path = PathBuf::from("C:\\proj\\menel.toml");
+    e.set_distros(Distros::new(vec!["Debian".into()], None));
+    (d, e)
+}
+
+fn place(system: System, dir: &str) -> folders::Place {
+    folders::Place {
+        system,
+        dir: dir.to_owned(),
+    }
+}
+
+fn debian(dir: &str) -> folders::Place {
+    place(System::Wsl("Debian".to_owned()), dir)
+}
+
+fn drive(dir: &str) -> folders::Place {
+    place(System::Native, dir)
+}
+
+fn set_shell(e: &mut Editor, session: usize, shell: Option<&str>) {
+    e.draft.sessions[session].shell = shell.map(str::to_owned);
+    e.changed();
+}
+
+fn set_root(e: &mut Editor, root: &str) {
+    e.draft.root = Some(root.to_owned());
+    e.changed();
+}
+
+fn set_cwd(e: &mut Editor, session: usize, cwd: Option<&str>) {
+    e.draft.sessions[session].cwd = cwd.map(str::to_owned);
+    e.changed();
+}
+
+fn opens(e: &Editor, session: usize) -> (String, bool) {
+    let o = e.view(&[]).sessions[session].opens.clone();
+    (o.text, o.bad)
+}
+
+fn browse(effect: Effect) -> Browse {
+    match effect {
+        Effect::Browse(b) => b,
+        other => panic!("expected Browse, got {other:?}"),
+    }
+}
+
+fn root(e: &Editor) -> Option<&str> {
+    e.draft.root.as_deref()
+}
+
+fn cwd(e: &Editor, session: usize) -> Option<&str> {
+    e.draft.sessions[session].cwd.as_deref()
+}
+
+#[test]
+fn browse_for_the_root_starts_in_the_system_and_folder_of_the_root() {
+    let (_d, mut e) = windows(FOLDERS);
+    let b = browse(e.click(&EditorHit::Browse(EditorField::Root)));
+    assert_eq!(b.purpose, BrowseFor::Root);
+    assert_eq!(b.system, System::Native);
+    assert_eq!(
+        b.dir.as_deref(),
+        Some("C:\\proj"),
+        "no root is the file's folder"
+    );
+    assert_eq!(
+        e.focus,
+        EditorField::Root,
+        "the click also focuses the field"
+    );
+
+    set_root(&mut e, "/home/dev");
+    let b = browse(e.click(&EditorHit::Browse(EditorField::Root)));
+    assert_eq!(b.system, System::Wsl(String::new()));
+    assert_eq!(b.dir.as_deref(), Some("/home/dev"));
+
+    set_root(&mut e, UNC_DEBIAN);
+    let b = browse(e.click(&EditorHit::Browse(EditorField::Root)));
+    assert_eq!(b.system, System::Wsl("Debian".into()));
+    assert_eq!(b.dir.as_deref(), Some("/home/dev"));
+
+    set_root(&mut e, "api");
+    let b = browse(e.click(&EditorHit::Browse(EditorField::Root)));
+    assert_eq!(
+        b.dir.as_deref(),
+        Some("C:\\proj\\api"),
+        "relative to the file"
+    );
+}
+
+#[test]
+fn browse_for_the_root_falls_back_to_the_system_of_the_default_shell() {
+    let (_d, mut e) = windows(FOLDERS);
+    set_root(&mut e, "~/work");
+    let b = browse(e.click(&EditorHit::Browse(EditorField::Root)));
+    assert_eq!(b.system, System::Wsl("Debian".into()));
+    assert_eq!(b.dir, None, "a home folder is not known here");
+
+    e.draft.default_shell = Some("pwsh".into());
+    e.changed();
+    let b = browse(e.click(&EditorHit::Browse(EditorField::Root)));
+    assert_eq!(b.system, System::Native);
+}
+
+#[test]
+fn browse_for_a_session_folder_uses_its_effective_shell() {
+    let (_d, mut e) = windows(FOLDERS);
+    let b = browse(e.click(&EditorHit::SessionBrowse(1)));
+    assert_eq!(e.selected_index(), Some(1), "it selects the session first");
+    assert_eq!(e.focus, EditorField::SessionFolder);
+    assert_eq!(b.purpose, BrowseFor::SessionFolder);
+    assert_eq!(b.system, System::Wsl("Debian".into()), "b inherits from a");
+    assert_eq!(b.dir.as_deref(), Some("/mnt/c/proj"));
+
+    let b = browse(e.click(&EditorHit::SessionBrowse(2)));
+    assert_eq!(b.system, System::Native);
+    assert_eq!(b.dir.as_deref(), Some("C:\\proj"));
+
+    set_root(&mut e, "/home/dev");
+    let b = browse(e.click(&EditorHit::SessionBrowse(2)));
+    assert_eq!(b.dir, None, "PowerShell cannot reach a Linux folder");
+}
+
+#[test]
+fn browse_with_the_workspace_row_selected_has_no_session_folder() {
+    let (_d, mut e) = windows(FOLDERS);
+    assert!(e.header);
+    assert!(matches!(
+        e.click(&EditorHit::Browse(EditorField::SessionFolder)),
+        Effect::None
+    ));
+    assert!(matches!(
+        e.click(&EditorHit::Browse(EditorField::Name)),
+        Effect::None
+    ));
+    assert!(matches!(
+        e.click(&EditorHit::SessionBrowse(9)),
+        Effect::None
+    ));
+}
+
+#[test]
+fn down_in_the_root_and_folder_fields_browses_and_elsewhere_does_nothing() {
+    let (_d, mut e) = windows(FOLDERS);
+    focus(&mut e, EditorField::Root);
+    let b = browse(e.key(&Key::Down, NONE));
+    assert_eq!(b.purpose, BrowseFor::Root);
+
+    focus(&mut e, EditorField::SessionFolder);
+    let b = browse(e.key(&Key::Down, NONE));
+    assert_eq!(b.purpose, BrowseFor::SessionFolder);
+
+    focus(&mut e, EditorField::SessionName);
+    assert!(matches!(e.key(&Key::Down, NONE), Effect::None));
+    assert!(!e.is_dirty());
+}
+
+#[test]
+fn a_session_field_hit_selects_the_session_and_then_acts_as_the_field() {
+    let (_d, mut e) = windows(FOLDERS);
+    assert!(e.header);
+    e.click(&EditorHit::SessionField(2, EditorField::SessionShell));
+    assert_eq!(e.selected_index(), Some(2));
+    assert_eq!(e.focus, EditorField::SessionShell);
+    assert!(e.dropdown_open(), "a select opens as with Field");
+
+    e.click(&EditorHit::SessionField(0, EditorField::SessionFolder));
+    assert_eq!(e.selected_index(), Some(0));
+    assert_eq!(e.focus, EditorField::SessionFolder);
+    assert!(!e.dropdown_open());
+
+    let before = e.selected;
+    e.click(&EditorHit::SessionField(9, EditorField::SessionFolder));
+    assert_eq!(e.selected, before, "a missing session changes nothing");
+}
+
+#[test]
+fn a_root_in_or_below_the_file_folder_is_written_relative() {
+    let (_d, mut e) = windows(FOLDERS);
+    e.set_root_folder(drive("C:\\proj\\services\\api"));
+    assert_eq!(root(&e), Some("services/api"));
+    e.set_root_folder(drive("c:\\PROJ"));
+    assert_eq!(
+        root(&e),
+        None,
+        "the file's own folder is the absence of a root"
+    );
+    e.set_root_folder(drive("C:\\projects"));
+    assert_eq!(root(&e), Some("C:\\projects"), "whole components only");
+    e.set_root_folder(drive("D:\\"));
+    assert_eq!(root(&e), Some("D:\\"));
+    assert!(e.is_dirty());
+}
+
+#[test]
+fn a_native_root_on_linux_is_absolute_or_relative_with_slashes() {
+    let (_d, mut e) = editor_for(FOLDERS);
+    let dir = e.file_place().unwrap().dir;
+    e.set_root_folder(place(System::Native, &format!("{dir}/api")));
+    assert_eq!(root(&e), Some("api"));
+    e.set_root_folder(place(System::Native, "/srv/code"));
+    assert_eq!(root(&e), Some("/srv/code"));
+}
+
+#[test]
+fn a_wsl_root_is_plain_while_every_shell_is_that_distro_and_unc_otherwise() {
+    let (_d, mut e) = windows(FOLDERS);
+    e.set_root_folder(debian("/home/dev"));
+    assert_eq!(root(&e), Some(UNC_DEBIAN), "c runs in PowerShell");
+
+    set_shell(&mut e, 2, None);
+    assert_eq!(root(&e), Some("/home/dev"), "now every shell is Debian");
+
+    set_shell(&mut e, 2, Some("pwsh"));
+    assert_eq!(root(&e), Some(UNC_DEBIAN), "and back");
+
+    set_shell(&mut e, 2, Some("wsl"));
+    assert_eq!(
+        root(&e),
+        Some("/home/dev"),
+        "wsl is the default distro, Debian"
+    );
+
+    set_shell(&mut e, 2, Some("cmd"));
+    assert_eq!(root(&e), Some(UNC_DEBIAN));
+}
+
+#[test]
+fn the_default_shell_counts_as_a_shell_of_the_workspace() {
+    let (_d, mut e) = windows(FOLDERS);
+    set_shell(&mut e, 2, None);
+    e.set_root_folder(debian("/home/dev"));
+    assert_eq!(root(&e), Some("/home/dev"));
+    e.draft.default_shell = Some("pwsh".into());
+    e.draft.sessions[0].shell = Some("wsl:Debian".into());
+    e.changed();
+    assert_eq!(
+        root(&e),
+        Some(UNC_DEBIAN),
+        "b inherits from a, c from the default"
+    );
+}
+
+#[test]
+fn a_root_the_user_edited_is_not_rewritten() {
+    let (_d, mut e) = windows(FOLDERS);
+    e.set_root_folder(debian("/home/dev"));
+    focus(&mut e, EditorField::Root);
+    typed(&mut e, "x");
+    let typed_root = format!("{UNC_DEBIAN}x");
+    assert_eq!(root(&e), Some(typed_root.as_str()));
+    set_shell(&mut e, 2, None);
+    assert_eq!(root(&e), Some(typed_root.as_str()));
+
+    e.set_root_folder(debian("/home/dev"));
+    assert_eq!(root(&e), Some("/home/dev"), "a new pick is followed again");
+    set_shell(&mut e, 2, Some("pwsh"));
+    assert_eq!(root(&e), Some(UNC_DEBIAN));
+}
+
+#[test]
+fn a_wsl_root_on_a_windows_drive_is_written_as_the_drive_when_shells_are_mixed() {
+    let (_d, mut e) = windows(FOLDERS);
+    e.set_root_folder(debian("/mnt/c/work"));
+    assert_eq!(
+        root(&e),
+        Some("C:\\work"),
+        "access to /mnt through UNC is refused"
+    );
+    set_shell(&mut e, 2, None);
+    assert_eq!(root(&e), Some("/mnt/c/work"));
+}
+
+#[test]
+fn a_root_in_the_default_distro_is_known_by_its_name() {
+    let (_d, mut e) = windows(FOLDERS);
+    e.set_root_folder(place(System::Wsl(String::new()), "/home/dev"));
+    assert_eq!(root(&e), Some(UNC_DEBIAN));
+    e.set_distros(Distros::default());
+    e.set_root_folder(place(System::Wsl(String::new()), "/home/dev"));
+    assert_eq!(
+        root(&e),
+        Some("/home/dev"),
+        "an unnamed distro cannot be written as UNC"
+    );
+}
+
+#[test]
+fn a_file_inside_a_wsl_share_takes_relative_roots_in_that_distro() {
+    let (_d, mut e) = windows(FOLDERS);
+    e.path = PathBuf::from("\\\\wsl.localhost\\Debian\\home\\dev\\proj\\menel.toml");
+    e.set_root_folder(debian("/home/dev/proj/api"));
+    assert_eq!(root(&e), Some("api"));
+    e.set_root_folder(debian("/home/dev/proj"));
+    assert_eq!(root(&e), None);
+    e.set_root_folder(debian("/home/dev/other"));
+    assert_eq!(
+        root(&e),
+        Some(UNC_DEBIAN.replace("dev", "dev\\other").as_str())
+    );
+    e.set_root_folder(drive("C:\\proj"));
+    assert_eq!(root(&e), Some("C:\\proj"));
+
+    e.set_root_folder(debian("/home/dev/proj"));
+    assert_eq!(
+        opens(&e, 2),
+        (
+            "Opens in \\\\wsl.localhost\\Debian\\home\\dev\\proj".into(),
+            false
+        )
+    );
+    assert_eq!(opens(&e, 0), ("Opens in /home/dev/proj".into(), false));
+}
+
+#[test]
+fn a_session_folder_below_the_root_is_relative_and_the_root_itself_is_empty() {
+    let (_d, mut e) = windows(FOLDERS);
+    e.click(&EditorHit::Session(0));
+    e.set_session_folder(debian("/mnt/c/proj/api/src"));
+    assert_eq!(cwd(&e, 0), Some("api/src"));
+    e.set_session_folder(debian("/mnt/c/proj"));
+    assert_eq!(cwd(&e, 0), None);
+
+    e.click(&EditorHit::Session(2));
+    e.set_session_folder(drive("C:\\proj\\web"));
+    assert_eq!(cwd(&e, 2), Some("web"));
+    e.set_session_folder(drive("C:\\proj"));
+    assert_eq!(cwd(&e, 2), None);
+    assert!(e.view(&[]).detail.is_some());
+}
+
+#[test]
+fn a_session_folder_outside_the_root_is_absolute_in_its_own_system() {
+    let (_d, mut e) = windows(FOLDERS);
+    e.click(&EditorHit::Session(0));
+    e.set_session_folder(debian("/home/dev"));
+    assert_eq!(cwd(&e, 0), Some("/home/dev"));
+    e.set_session_folder(drive("D:\\data"));
+    assert_eq!(cwd(&e, 0), Some("/mnt/d/data"), "as WSL sees it");
+
+    e.click(&EditorHit::Session(2));
+    e.set_session_folder(drive("D:\\data"));
+    assert_eq!(cwd(&e, 2), Some("D:\\data"));
+    e.set_session_folder(debian("/home/dev"));
+    assert_eq!(
+        cwd(&e, 2),
+        Some(UNC_DEBIAN),
+        "PowerShell enters WSL through UNC"
+    );
+}
+
+#[test]
+fn a_session_folder_is_relative_to_a_unc_root_for_powershell() {
+    let (_d, mut e) = windows(FOLDERS);
+    e.set_root_folder(debian("/home/dev"));
+    e.click(&EditorHit::Session(2));
+    e.set_session_folder(debian("/home/dev/api"));
+    assert_eq!(cwd(&e, 2), Some("api"));
+    assert_eq!(
+        opens(&e, 2).0,
+        "Opens in \\\\wsl.localhost\\Debian\\home\\dev\\api"
+    );
+}
+
+#[test]
+fn a_child_session_at_the_root_writes_a_dot_when_its_parent_is_elsewhere() {
+    let (_d, mut e) = windows(FOLDERS);
+    e.click(&EditorHit::Session(1));
+    e.set_session_folder(debian("/mnt/c/proj"));
+    assert_eq!(cwd(&e, 1), None, "the parent is at the root too");
+
+    set_cwd(&mut e, 0, Some("api"));
+    e.set_session_folder(debian("/mnt/c/proj"));
+    assert_eq!(cwd(&e, 1), Some("."), "None would inherit api");
+    assert_eq!(opens(&e, 1).0, "Opens in /mnt/c/proj");
+
+    e.set_session_folder(debian("/mnt/c/proj/api/x"));
+    assert_eq!(cwd(&e, 1), Some("api/x"));
+}
+
+#[test]
+fn the_setters_go_through_the_checks_and_ignore_a_form_that_is_not_ready() {
+    let (_d, mut e) = windows(FOLDERS);
+    e.set_root_folder(drive("C:\\proj\\a"));
+    assert!(e.toml().0.contains("root = \"a\""));
+    e.set_session_folder(drive("C:\\proj\\a"));
+    assert_eq!(root(&e), Some("a"));
+    assert!(e.draft.sessions.iter().all(|s| s.cwd.is_none()));
+    e.phase = Phase::Saving;
+    e.set_root_folder(drive("C:\\elsewhere"));
+    assert_eq!(root(&e), Some("a"));
+}
+
+#[test]
+fn a_native_shell_cannot_open_a_linux_folder() {
+    let (_d, mut e) = windows(FOLDERS);
+    set_root(&mut e, "/home/dev");
+    assert_eq!(opens(&e, 0), ("Opens in /home/dev".into(), false));
+    assert_eq!(
+        opens(&e, 2),
+        (
+            "This folder is in WSL, not in Windows. Browse for one in Windows.".into(),
+            true
+        )
+    );
+    set_shell(&mut e, 2, Some("cmd"));
+    assert!(opens(&e, 2).1);
+    assert!(
+        !matches!(e.check, Check::Failed(_)),
+        "it is a note, saving stays possible"
+    );
+}
+
+#[test]
+fn opens_in_follows_the_root_the_session_folder_and_the_shell() {
+    let (_d, mut e) = windows(FOLDERS);
+    assert_eq!(opens(&e, 0), ("Opens in /mnt/c/proj".into(), false));
+    assert_eq!(opens(&e, 2), ("Opens in C:\\proj".into(), false));
+    set_cwd(&mut e, 2, Some("api/web"));
+    assert_eq!(opens(&e, 2).0, "Opens in C:\\proj\\api\\web");
+    set_cwd(&mut e, 2, Some("D:\\x"));
+    assert_eq!(opens(&e, 2).0, "Opens in D:\\x");
+    set_cwd(&mut e, 0, Some("D:\\x"));
+    assert_eq!(opens(&e, 0).0, "Opens in /mnt/d/x");
+    set_cwd(&mut e, 0, Some("./src"));
+    assert_eq!(opens(&e, 0).0, "Opens in /mnt/c/proj/src");
+    set_cwd(&mut e, 0, Some("."));
+    assert_eq!(opens(&e, 0).0, "Opens in /mnt/c/proj");
+}
+
+#[test]
+fn a_child_opens_where_the_nearest_ancestor_with_a_folder_says() {
+    let (_d, mut e) = windows(FOLDERS);
+    set_cwd(&mut e, 0, Some("api"));
+    assert_eq!(opens(&e, 1), ("Opens in /mnt/c/proj/api".into(), false));
+    set_cwd(&mut e, 1, Some("web"));
+    assert_eq!(opens(&e, 1).0, "Opens in /mnt/c/proj/web");
+    set_shell(&mut e, 0, Some("pwsh"));
+    assert_eq!(
+        opens(&e, 1).0,
+        "Opens in C:\\proj\\web",
+        "b inherits the shell too"
+    );
+}
+
+#[test]
+fn command_prompt_cannot_start_in_a_wsl_or_a_network_folder() {
+    let (_d, mut e) = windows(FOLDERS);
+    set_shell(&mut e, 2, Some("cmd"));
+    assert_eq!(opens(&e, 2), ("Opens in C:\\proj".into(), false));
+
+    set_root(&mut e, UNC_DEBIAN);
+    assert_eq!(
+        opens(&e, 2),
+        (
+            "Command Prompt cannot start in a WSL folder. Use PowerShell or a Windows folder."
+                .into(),
+            true
+        )
+    );
+    set_shell(&mut e, 2, Some("pwsh"));
+    assert_eq!(opens(&e, 2), (format!("Opens in {UNC_DEBIAN}"), false));
+
+    set_shell(&mut e, 2, Some("cmd"));
+    set_root(&mut e, "\\\\srv\\share\\code");
+    assert_eq!(
+        opens(&e, 2),
+        (
+            "Command Prompt cannot start in a network folder.".into(),
+            true
+        )
+    );
+    set_shell(&mut e, 2, Some("pwsh"));
+    assert_eq!(opens(&e, 2).0, "Opens in \\\\srv\\share\\code");
+
+    set_shell(&mut e, 2, Some("cmd"));
+    set_root(&mut e, "C:\\proj");
+    set_cwd(&mut e, 2, Some("/mnt/c/proj/x"));
+    assert_eq!(
+        opens(&e, 2),
+        ("Opens in C:\\proj\\x".into(), false),
+        "/mnt is a drive"
+    );
+    set_cwd(&mut e, 2, Some("/home/x"));
+    assert!(opens(&e, 2).1, "a bare Linux path is not Windows");
+}
+
+#[test]
+fn a_wsl_shell_of_another_distro_cannot_open_a_folder_of_this_one() {
+    let (_d, mut e) = windows(FOLDERS);
+    e.set_distros(Distros::new(
+        vec!["Debian".into(), "Ubuntu".into()],
+        Some("Debian".into()),
+    ));
+    set_root(&mut e, UNC_DEBIAN);
+    set_shell(&mut e, 0, Some("wsl:Ubuntu"));
+    let wrong = "This folder is in WSL Debian, not in WSL Ubuntu. Browse for one in WSL Ubuntu.";
+    assert_eq!(opens(&e, 0), (wrong.into(), true));
+    assert_eq!(opens(&e, 1), (wrong.into(), true), "b inherits the shell");
+
+    set_shell(&mut e, 0, Some("wsl"));
+    assert_eq!(
+        opens(&e, 0),
+        ("Opens in /home/dev".into(), false),
+        "wsl is Debian"
+    );
+    set_shell(&mut e, 0, Some("wsl:debian"));
+    assert!(!opens(&e, 0).1, "names compare ignoring case");
+
+    set_root(&mut e, "/home/dev");
+    set_shell(&mut e, 0, Some("wsl:Ubuntu"));
+    assert_eq!(
+        opens(&e, 0),
+        (wrong.into(), true),
+        "a bare path is in the default distro"
+    );
+
+    set_root(&mut e, "\\\\wsl.localhost\\Debian\\mnt\\c\\work");
+    assert!(!opens(&e, 0).1, "/mnt is the same in every distro");
+}
+
+#[test]
+fn a_folder_that_is_not_on_disk_is_said_until_it_is_there() {
+    let (_d, mut e) = windows(FOLDERS);
+    set_root(&mut e, "\\\\wsl.localhost\\Debian\\home\\dev");
+    set_shell(&mut e, 0, Some("wsl:Debian"));
+    set_shell(&mut e, 2, Some("pwsh"));
+    set_cwd(&mut e, 0, Some("api"));
+    set_cwd(&mut e, 2, Some("C:\\web"));
+    let api = "\\\\wsl.localhost\\Debian\\home\\dev\\api".to_owned();
+    let asked = e.folders_to_check();
+    assert!(asked.contains(&(Some("Debian".into()), api.clone())));
+    assert!(asked.contains(&(None, "C:\\web".into())));
+    e.set_missing_folders(vec![api]);
+    assert_eq!(
+        opens(&e, 0),
+        ("/home/dev/api does not exist yet.".into(), true)
+    );
+    assert_eq!(opens(&e, 2), ("Opens in C:\\web".into(), false));
+    e.set_missing_folders(Vec::new());
+    assert_eq!(opens(&e, 0), ("Opens in /home/dev/api".into(), false));
+}
+
+#[test]
+fn a_folder_the_shell_cannot_start_in_is_not_looked_for() {
+    let (_d, mut e) = windows("[workspace]\nname = \"m\"\n\n[[session]]\nname = \"a\"\n");
+    set_root(&mut e, "\\\\wsl.localhost\\Debian\\home\\dev");
+    set_shell(&mut e, 0, Some("cmd"));
+    assert!(e.folders_to_check().is_empty());
+}
+
+#[test]
+fn an_unknown_default_distro_never_complains() {
+    let (_d, mut e) = windows(FOLDERS);
+    e.set_distros(Distros::new(vec!["Debian".into(), "Ubuntu".into()], None));
+    set_root(&mut e, "/home/dev");
+    set_shell(&mut e, 0, Some("wsl:Ubuntu"));
+    assert_eq!(opens(&e, 0), ("Opens in /home/dev".into(), false));
+    set_shell(&mut e, 0, Some("wsl"));
+    assert!(!opens(&e, 0).1);
+}
+
+#[test]
+fn a_session_without_a_declared_shell_uses_the_app_default() {
+    let (_d, mut e) = windows(FOLDERS);
+    e.draft.default_shell = None;
+    set_shell(&mut e, 0, None);
+    assert_eq!(opens(&e, 0).0, "Opens in C:\\proj", "powershell on Windows");
+    let b = browse(e.click(&EditorHit::SessionBrowse(0)));
+    assert_eq!(b.system, System::Native);
+
+    let (_d, mut e) = editor_for("[workspace]\nname = \"m\"\n\n[[session]]\nname = \"a\"\n");
+    e.os = "windows".into();
+    e.path = PathBuf::from("C:\\proj\\menel.toml");
+    assert_eq!(opens(&e, 0).0, "Opens in C:\\proj");
+}
+
+#[test]
+fn the_view_gives_every_session_its_shell_folder_and_where_it_opens() {
+    let (_d, mut e) = windows(FOLDERS);
+    set_cwd(&mut e, 2, Some("web"));
+    let v = e.view(&[]);
+    assert_eq!(v.sessions[0].shell.label, "Default");
+    assert_eq!(v.sessions[0].folder_hint, "root");
+    assert_eq!(v.sessions[1].shell.label, "Inherit from a");
+    assert_eq!(v.sessions[1].folder_hint, "Inherit from a");
+    assert_eq!(v.sessions[2].shell.label, "PowerShell 7 (pwsh)");
+    assert_eq!(v.sessions[2].folder, "web");
+    assert_eq!(v.sessions[2].opens.text, "Opens in C:\\proj\\web");
+    assert!(!v.sessions[2].opens.bad);
+}
+
+#[test]
+fn a_workspace_that_mixes_systems_says_how_a_root_reaches_both() {
+    let (_d, mut e) = windows(FOLDERS);
+    let mixed = |e: &Editor| e.view(&[]).project.mixed;
+    assert_eq!(
+        mixed(&e).as_deref(),
+        Some(
+            "This workspace mixes systems. A Windows root works for both: WSL sees it under /mnt."
+        )
+    );
+    e.set_root_folder(debian("/home/dev"));
+    assert_eq!(
+        mixed(&e).as_deref(),
+        Some(
+            "This workspace mixes systems. The root is in WSL Debian, so it is saved as \
+             \\\\wsl.localhost for the other shells to reach it."
+        )
+    );
+    set_shell(&mut e, 2, None);
+    assert_eq!(mixed(&e), None, "every session is in Debian");
+    set_shell(&mut e, 2, Some("wsl:debian"));
+    assert_eq!(mixed(&e), None);
+    set_shell(&mut e, 0, Some("pwsh"));
+    set_shell(&mut e, 2, Some("cmd"));
+    assert_eq!(mixed(&e), None, "PowerShell and cmd are both Windows");
+}
+
+#[test]
+fn the_default_shell_alone_does_not_make_a_workspace_mixed() {
+    let (_d, mut e) = windows(FOLDERS);
+    set_shell(&mut e, 2, None);
+    e.draft.default_shell = Some("pwsh".into());
+    e.draft.sessions[0].shell = Some("wsl".into());
+    e.changed();
+    assert!(
+        e.view(&[]).project.mixed.is_some(),
+        "a is WSL, c is PowerShell"
+    );
+    let (_d, mut e) = editor_for("[workspace]\nname = \"m\"\n");
+    e.os = "windows".into();
+    assert_eq!(e.view(&[]).project.mixed, None, "no sessions");
+}
+
+#[test]
+fn outside_windows_there_is_one_system_and_nothing_to_complain_about() {
+    let (_d, mut e) = editor_for(FOLDERS);
+    e.os = "linux".into();
+    e.path = PathBuf::from("/proj/menel.toml");
+    assert_eq!(e.view(&[]).project.mixed, None);
+    let dir = e.file_place().unwrap().dir;
+    assert_eq!(opens(&e, 0), (format!("Opens in {dir}"), false));
+    assert_eq!(opens(&e, 2), (format!("Opens in {dir}"), false));
+    let b = browse(e.click(&EditorHit::SessionBrowse(0)));
+    assert_eq!(b.system, System::Native);
+    assert_eq!(b.dir.as_deref(), Some(dir.as_str()));
+    e.click(&EditorHit::Session(0));
+    e.set_session_folder(place(System::Native, &format!("{dir}/api")));
+    assert_eq!(cwd(&e, 0), Some("api"));
 }
