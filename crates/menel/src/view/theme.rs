@@ -147,6 +147,13 @@ pub mod size {
     pub const FORM_LINE_H: f32 = 16.0;
     /// Indent of each level of a session tree row.
     pub const TREE_INDENT: f32 = 16.0;
+    /// The name and shell columns of a session card, and the least its folder field gets before
+    /// the shell and the folder move to a second row.
+    pub const SESSION_NAME_W: f32 = 96.0;
+    pub const SESSION_SHELL_W: f32 = 148.0;
+    pub const SESSION_FOLDER_MIN_W: f32 = 84.0;
+    /// The least width of the list of a card's shell select, so its options are not cut.
+    pub const SESSION_SHELL_LIST_W: f32 = 200.0;
     /// The drag handle at the left of a tree row.
     pub const TREE_HANDLE_W: f32 = 18.0;
     /// A toggle switch: the track and its knob.

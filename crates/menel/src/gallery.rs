@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use menel_core::{AlacrittyEngine, TerminalEngine, Theme};
 use menel_ipc::msg::{AttentionId, AttentionKind, ProjectColor, SessionId, SessionState};
-use menel_render::{GridSnapshot, OffscreenRenderer, RenderError, icons};
+use menel_render::{FontRole, FontWeight, GridSnapshot, OffscreenRenderer, RenderError, icons};
 
 use crate::layout::{self, Node, Preset};
 use crate::palette::Palette;
@@ -17,12 +17,12 @@ use crate::settings::session_block_lines;
 use crate::state;
 use crate::view::vm::{
     AttentionRow, CPU_HISTORY, CaptionKind, ChoiceView, DeleteView, Dot, DropdownView, EditorField,
-    EditorView, FieldProblem, GeneralField, GeneralState, GeneralView, GitChip, HostStatus,
-    PaletteItem, PaletteView, PaneView, ProjectForm, ProjectView, ReleaseInfo, ResourceRow,
-    RestartFields, SessionForm, SessionItem, SessionRow, SettingsSection, SettingsView, StatusKind,
-    StatusLine, TabBarView, TabView, TitleBarView, TomlPanel, TreeDrag, TreeZone, UpdateState,
-    UpdateView, UpdatesFocus, UpdatesView, ViewConfig, ViewModel, WorkspaceRow, WorkspacesView,
-    monogram, session_label,
+    EditorView, FieldProblem, FolderNote, FolderRow, FolderRowKind, FolderView, GeneralField,
+    GeneralState, GeneralView, GitChip, HostStatus, OpensIn, PaletteItem, PaletteView, PaneView,
+    ProjectForm, ProjectView, ReleaseInfo, ResourceRow, RestartFields, SessionForm, SessionItem,
+    SessionRow, SettingsSection, SettingsView, StatusKind, StatusLine, TabBarView, TabView,
+    TitleBarView, TomlPanel, TreeDrag, TreeZone, UpdateState, UpdateView, UpdatesFocus,
+    UpdatesView, ViewConfig, ViewModel, WorkspaceRow, WorkspacesView, monogram, session_label,
 };
 use crate::view::{self, pane_rects};
 
@@ -50,10 +50,13 @@ enum SceneKind {
     FocusPalette,
     Switcher,
     SwitcherError,
+    Folder,
+    FolderError,
     Empty,
     Catalogue,
     Update(UpdateScene),
     Workspace,
+    WorkspaceCards,
     WorkspaceError,
     Settings,
     SettingsNarrow,
@@ -145,6 +148,8 @@ const SCENES: &[(&str, SceneKind)] = &[
     ("window-focus-palette", SceneKind::FocusPalette),
     ("window-switcher", SceneKind::Switcher),
     ("window-switcher-error", SceneKind::SwitcherError),
+    ("window-folder", SceneKind::Folder),
+    ("window-folder-error", SceneKind::FolderError),
     ("window-empty", SceneKind::Empty),
     ("catalogue", SceneKind::Catalogue),
     ("window-compact", SceneKind::Compact),
@@ -179,6 +184,7 @@ const SCENES: &[(&str, SceneKind)] = &[
     ),
     ("window-settings-updates", SceneKind::SettingsUpdates),
     ("window-workspace", SceneKind::Workspace),
+    ("window-workspace-cards", SceneKind::WorkspaceCards),
     ("window-workspace-error", SceneKind::WorkspaceError),
     ("window-settings", SceneKind::Settings),
     ("window-settings-narrow", SceneKind::SettingsNarrow),
@@ -245,6 +251,8 @@ fn render_all(dir: &Path) -> Result<(), String> {
                 SceneKind::FocusPalette => Some(focus_palette_scene(&cfg, w, h, &theme)),
                 SceneKind::Switcher => Some(switcher_scene(&cfg, w, h, &theme, false)),
                 SceneKind::SwitcherError => Some(switcher_scene(&cfg, w, h, &theme, true)),
+                SceneKind::Folder => Some(folder_scene(&cfg, w, h, &theme, false)),
+                SceneKind::FolderError => Some(folder_scene(&cfg, w, h, &theme, true)),
                 SceneKind::Empty => Some(empty_scene()),
                 SceneKind::Update(which) => Some(update_scene(&cfg, w, h, &theme, which)),
                 SceneKind::SettingsUpdates => Some(settings_updates_scene(&cfg, w, h, &theme)),
@@ -253,8 +261,15 @@ fn render_all(dir: &Path) -> Result<(), String> {
                 SceneKind::SettingsDisabled => Some(settings_checking_scene(&cfg, w, h, &theme)),
                 SceneKind::SettingsFocus => Some(settings_focus_scene(&cfg, w, h, &theme)),
                 SceneKind::SettingsDelete => Some(settings_delete_scene(&cfg, w, h, &theme)),
-                SceneKind::Workspace => Some(workspace_scene(&cfg, w, h, &theme, false)),
-                SceneKind::WorkspaceError => Some(workspace_scene(&cfg, w, h, &theme, true)),
+                SceneKind::Workspace => {
+                    Some(workspace_scene(&cfg, w, h, &theme, Workspace::Session))
+                }
+                SceneKind::WorkspaceCards => {
+                    Some(workspace_scene(&cfg, w, h, &theme, Workspace::Cards))
+                }
+                SceneKind::WorkspaceError => {
+                    Some(workspace_scene(&cfg, w, h, &theme, Workspace::Error))
+                }
                 SceneKind::Settings => {
                     Some(settings_workspaces_scene(&cfg, w, h, &theme, true, None))
                 }
@@ -283,6 +298,10 @@ fn render_all(dir: &Path) -> Result<(), String> {
                 SceneKind::Catalogue => None,
             };
             let mut measure = |t: &str, s, role, wt, tr| r.measure(t, s, role, wt, tr);
+            let mut vm = vm;
+            if let Some(vm) = vm.as_mut() {
+                settle_form(vm, w, h, &cfg, &mut measure);
+            }
             let frame = match &vm {
                 Some(vm) => view::build(vm, w, h, &cfg, &mut measure).0,
                 None => view::build_catalogue(w, h, scale, &mut measure),
@@ -894,6 +913,7 @@ fn updates_scene(
         WorkspacesView {
             rows: Vec::new(),
             open: None,
+            scroll: 0,
             editor: None,
             toml: TomlPanel {
                 file: String::new(),
@@ -928,24 +948,26 @@ fn choice(label: &str) -> ChoiceView {
 const ACL_TOML: &str = r#"[workspace]
 name = "acl-financiero"
 color = "violet"
+root = 'C:\kaelence\acl-financiero'
 
 [defaults]
-shell = "wsl:Ubuntu"
+shell = "powershell"
 
 [[session]]
-name = "agent"
+name = "main"
+shell = "wsl:Ubuntu"
 agent = "claude"
 
 [[session]]
-name = "api"
-parent = "agent"
-cwd = "services/api"
+name = "sub-api"
+parent = "main"
+shell = "wsl:Ubuntu"
+cwd = "src/api"
 command = ["cargo", "watch", "-x", "test"]
 env = { RUST_LOG = "info" }
 
 [[session]]
-name = "pwsh"
-shell = "pwsh"
+name = "shell"
 "#;
 
 const ECHO_TOML: &str = r#"# echo: the agents of the claudia project
@@ -980,6 +1002,17 @@ fn item(name: &str, depth: u8, running: bool) -> SessionItem {
         depth,
         running,
         error: false,
+        shell: ChoiceView {
+            label: "Default".into(),
+            other: None,
+            error: false,
+        },
+        folder: String::new(),
+        folder_hint: "root".into(),
+        opens: OpensIn {
+            text: "Opens in /home/dev/echo".into(),
+            bad: false,
+        },
     }
 }
 
@@ -1029,27 +1062,65 @@ fn settings_of(section: SettingsSection, workspaces: WorkspacesView) -> Settings
     }
 }
 
-/// The Workspaces section on `acl-financiero`. `error`: the selected session took the name of
-/// another, as the editor's check reports it.
+/// A session card of the gallery's mixed workspace.
+fn card(name: &str, depth: u8, running: bool, shell: &str, folder: &str, dir: &str) -> SessionItem {
+    SessionItem {
+        shell: choice(shell),
+        folder: folder.into(),
+        opens: OpensIn {
+            text: format!("Opens in {dir}"),
+            bad: false,
+        },
+        ..item(name, depth, running)
+    }
+}
+
+/// What a `window-workspace*` scene shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Workspace {
+    /// The second session expanded.
+    Session,
+    /// The expanded session took the name of another, as the editor's check reports it.
+    Error,
+    /// The workspace's own row selected, and a shell that cannot start where the root is.
+    Cards,
+}
+
+/// The Workspaces section on `acl-financiero`, a Windows root with WSL and PowerShell sessions.
 fn workspace_scene(
     cfg: &ViewConfig,
     width: f32,
     height: f32,
     theme: &Theme,
-    error: bool,
+    which: Workspace,
 ) -> ViewModel {
+    const WSL_ROOT: &str = "/mnt/c/kaelence/acl-financiero";
     let mut sessions = vec![
-        item("agent", 0, true),
-        item("api", 1, true),
-        item("pwsh", 0, false),
+        card("main", 0, true, "wsl:Ubuntu", "", WSL_ROOT),
+        card(
+            "sub-api",
+            1,
+            true,
+            "wsl:Ubuntu",
+            "src/api",
+            "/mnt/c/kaelence/acl-financiero/src/api",
+        ),
+        card(
+            "shell",
+            0,
+            false,
+            "Default",
+            "",
+            "C:\\kaelence\\acl-financiero",
+        ),
     ];
     let mut detail = SessionForm {
-        name: "api".into(),
+        name: "sub-api".into(),
         name_error: false,
-        parent: choice("agent"),
-        shell: choice("Inherit from agent"),
-        folder_hint: "Inherit from agent".into(),
-        folder: "services/api".into(),
+        parent: choice("main"),
+        shell: choice("wsl:Ubuntu"),
+        folder_hint: "Inherit from main".into(),
+        folder: "src/api".into(),
         runs: "Command".into(),
         agent: None,
         command: Some("cargo watch -x test".into()),
@@ -1058,29 +1129,58 @@ fn workspace_scene(
         can_move_up: true,
         can_move_down: true,
     };
-    let (focus, caret, status, note) = if error {
-        detail.name = "agent".into();
-        detail.name_error = true;
-        sessions[0].error = true;
-        sessions[1].error = true;
-        sessions[1].name = "agent".into();
-        let status = StatusLine {
-            text: "Fix the field in red to save.".into(),
-            kind: StatusKind::Error,
-        };
-        (EditorField::SessionName, 5, status, String::new())
-    } else {
-        let status = StatusLine {
-            text: "Not saved".into(),
-            kind: StatusKind::Unsaved,
-        };
-        let note = "Changes apply when the session restarts.".into();
-        (EditorField::SessionCommand, 19, status, note)
+    let mut root = "C:\\kaelence\\acl-financiero".to_owned();
+    let mut mixed = "This workspace mixes systems. A Windows root works for both: WSL sees it \
+                     under /mnt.";
+    let unsaved = StatusLine {
+        text: "Not saved".into(),
+        kind: StatusKind::Unsaved,
     };
+    let (focus, caret, status, note) = match which {
+        Workspace::Error => {
+            detail.name = "main".into();
+            detail.name_error = true;
+            sessions[0].error = true;
+            sessions[1].error = true;
+            sessions[1].name = "main".into();
+            let status = StatusLine {
+                text: "Fix the field in red to save.".into(),
+                kind: StatusKind::Error,
+            };
+            (EditorField::SessionName, 4, status, "")
+        }
+        Workspace::Session => (
+            EditorField::SessionFolder,
+            7,
+            unsaved,
+            "Changes apply when the session restarts.",
+        ),
+        Workspace::Cards => {
+            root = "\\\\wsl.localhost\\Ubuntu\\home\\dev\\acl-financiero".into();
+            mixed = "This workspace mixes systems. The root is in WSL Ubuntu, so it is saved as \
+                     \\\\wsl.localhost for the other shells to reach it.";
+            for (s, dir) in sessions.iter_mut().zip([
+                "/home/dev/acl-financiero",
+                "/home/dev/acl-financiero/src/api",
+            ]) {
+                s.opens.text = format!("Opens in {dir}");
+            }
+            sessions[2].shell = choice("Command Prompt");
+            sessions[2].opens = OpensIn {
+                text: "Command Prompt cannot start in a WSL folder. Use PowerShell or a Windows \
+                       folder."
+                    .into(),
+                bad: true,
+            };
+            (EditorField::SessionList, 0, unsaved, "")
+        }
+    };
+    let header = which == Workspace::Cards;
+    let error = which == Workspace::Error;
     let editor = EditorView {
         loading: None,
         name: "acl-financiero".into(),
-        path: "C:\\work\\acl-financiero\\menel.toml".into(),
+        path: "C:\\kaelence\\acl-financiero\\menel.toml".into(),
         kept: "Kept, not editable here: worktree, budget".into(),
         focus,
         caret,
@@ -1088,22 +1188,23 @@ fn workspace_scene(
             name: "acl-financiero".into(),
             name_error: false,
             colour: Some(ProjectColor::Violet),
-            root: String::new(),
-            shell: choice("wsl:Ubuntu"),
+            root,
+            shell: choice("PowerShell"),
+            mixed: Some(mixed.into()),
         },
         sessions,
-        header: false,
+        header,
         can_delete: true,
-        selected: Some(1),
-        detail: Some(detail),
+        selected: (!header).then_some(1),
+        detail: (!header).then_some(detail),
         status,
-        note,
+        note: note.into(),
         restart_selected: false,
         restart_changed: 0,
         conflict: false,
         saving: false,
         toml: ACL_TOML.into(),
-        toml_error_line: error.then_some(11),
+        toml_error_line: error.then_some(15),
         toml_stale: error,
         problem: error.then(|| FieldProblem {
             field: EditorField::SessionName,
@@ -1115,7 +1216,9 @@ fn workspace_scene(
         file: "menel.toml".into(),
         text: ACL_TOML.into(),
         scroll: 0,
-        mark: session_block_lines(ACL_TOML, "api"),
+        mark: (!header)
+            .then(|| session_block_lines(ACL_TOML, "sub-api"))
+            .flatten(),
         error_line: editor.toml_error_line,
         stale: editor.toml_stale,
     };
@@ -1127,6 +1230,7 @@ fn workspace_scene(
     let workspaces = WorkspacesView {
         rows,
         open: Some(0),
+        scroll: 0,
         editor: Some(editor),
         toml,
     };
@@ -1140,9 +1244,28 @@ fn workspace_scene(
     )
 }
 
+/// Scrolls the form to what has the focus, as the app does before a frame.
+fn settle_form(
+    vm: &mut ViewModel,
+    width: f32,
+    height: f32,
+    cfg: &ViewConfig,
+    measure: &mut dyn FnMut(&str, f32, FontRole, FontWeight, f32) -> f32,
+) {
+    let show_right_panel = vm.show_right_panel;
+    let Some(s) = vm.settings.as_mut() else {
+        return;
+    };
+    if let Some(layout) =
+        view::settings_form_layout(s, width, height, show_right_panel, cfg, measure)
+    {
+        s.workspaces.scroll = layout.reveal(s.workspaces.scroll);
+    }
+}
+
 /// The workspace editor with the caret in the selected session's name, not on a button.
 fn settings_focus_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme) -> ViewModel {
-    let mut vm = workspace_scene(cfg, width, height, theme, false);
+    let mut vm = workspace_scene(cfg, width, height, theme, Workspace::Session);
     if let Some(e) = vm
         .settings
         .as_mut()
@@ -1261,17 +1384,25 @@ fn settings_workspaces(drag: Option<TreeDrag>, dropdown: Option<DropdownView>) -
         } else {
             EditorField::SessionFolder
         },
-        caret: 0,
+        caret: "services/api-financiero".len(),
         project: ProjectForm {
             name: "echo".into(),
             name_error: false,
             colour: Some(ProjectColor::Lilac),
             root: "~/work/echo".into(),
             shell: choice("wsl:Ubuntu"),
+            mixed: None,
         },
         sessions: vec![
             item("tyt", 0, true),
-            item("api-financiero", 1, true),
+            SessionItem {
+                folder: "services/api-financiero".into(),
+                opens: OpensIn {
+                    text: "Opens in /home/dev/echo/services/api-financiero".into(),
+                    bad: false,
+                },
+                ..item("api-financiero", 1, true)
+            },
             item("worker-claudia", 1, false),
         ],
         header: false,
@@ -1301,6 +1432,7 @@ fn settings_workspaces(drag: Option<TreeDrag>, dropdown: Option<DropdownView>) -
             ws_row("web-shop", ProjectColor::Orchid, 0),
         ],
         open: Some(0),
+        scroll: 0,
         toml: TomlPanel {
             file: "echo.toml".into(),
             text: ECHO_TOML.into(),
@@ -1363,6 +1495,7 @@ fn settings_general_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &The
         WorkspacesView {
             rows: Vec::new(),
             open: None,
+            scroll: 0,
             editor: None,
             toml: TomlPanel {
                 file: String::new(),
@@ -1423,6 +1556,7 @@ fn focus_palette_scene(cfg: &ViewConfig, width: f32, height: f32, theme: &Theme)
             ],
             selected: Some(0),
             switcher: None,
+            folder: None,
         }),
         ..base_vm()
     }
@@ -1515,6 +1649,92 @@ fn switcher_scene(
         panes: vec![pane(&row, pane_grid(Screen::CargoTest, size, theme), true)],
         show_right_panel: false,
         palette: Some(palette.view()),
+        ..base_vm()
+    }
+}
+
+/// The folder picker over the same window as the switcher, from literal views: the browsing
+/// state of a WSL system, or, with `refused`, a path the shell cannot open.
+fn folder_scene(
+    cfg: &ViewConfig,
+    width: f32,
+    height: f32,
+    theme: &Theme,
+    refused: bool,
+) -> ViewModel {
+    let mut sessions = sessions();
+    sessions[0].visible = true;
+    let row = sessions[0].clone();
+    let tree = Node::Leaf(row.id);
+    let size = pane_sizes(cfg, (width, height), &tree, false)[0];
+    let strings = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let folder_row = |label: &str, detail: &str, kind| FolderRow {
+        label: label.into(),
+        detail: detail.into(),
+        kind,
+    };
+    let places = strings(&["Home", "acl-financiero", "menel", "web-shop", "/", "C:"]);
+    let folder = if refused {
+        FolderView {
+            query: "/home/dev/src".into(),
+            systems: strings(&["PowerShell", "WSL Ubuntu", "WSL Debian"]),
+            system: 0,
+            fixed: None,
+            crumbs: Vec::new(),
+            places,
+            rows: vec![folder_row(
+                "Switch to WSL Ubuntu",
+                "",
+                FolderRowKind::Switch,
+            )],
+            selected: Some(0),
+            note: Some(FolderNote {
+                text: "Windows cannot open this folder: it is in WSL.".into(),
+                error: true,
+            }),
+            target: String::new(),
+            hint: String::new(),
+            action: "Open session here".into(),
+            can_use: false,
+        }
+    } else {
+        FolderView {
+            query: String::new(),
+            systems: strings(&["PowerShell", "WSL Ubuntu", "WSL Debian"]),
+            system: 1,
+            fixed: None,
+            crumbs: strings(&["/", "home", "dev", "src"]),
+            places,
+            rows: vec![
+                folder_row("..", "", FolderRowKind::Up),
+                folder_row("kaelence", "", FolderRowKind::Folder),
+                folder_row("web-shop", "menel.toml", FolderRowKind::Folder),
+            ],
+            selected: Some(1),
+            note: None,
+            target: "/home/dev/src".into(),
+            hint: "Enter opens · Ctrl+Enter chooses · Esc goes back".into(),
+            action: "Open session here".into(),
+            can_use: true,
+        }
+    };
+    ViewModel {
+        overhead: Some(resource("MENEL", 0.6, 71)),
+        title: "web-shop".into(),
+        layout: Some(tree),
+        projects: projects(&sessions),
+        sessions,
+        panes: vec![pane(&row, pane_grid(Screen::CargoTest, size, theme), true)],
+        show_right_panel: false,
+        palette: Some(PaletteView {
+            prompt: "Folder".into(),
+            query: String::new(),
+            placeholder: String::new(),
+            items: Vec::new(),
+            selected: None,
+            switcher: None,
+            folder: Some(folder),
+        }),
         ..base_vm()
     }
 }
@@ -1695,22 +1915,27 @@ mod tests {
 
     #[test]
     fn workspace_scenes_show_the_settings_tab_and_its_error() {
-        let ok = workspace_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel(), false);
+        let scene = |which| workspace_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel(), which);
+        let ok = scene(Workspace::Session);
         let st = ok.settings.expect("the Settings tab is open");
         assert!(st.focused && st.section == SettingsSection::Workspaces);
         let e = st.workspaces.editor.expect("a workspace is open");
         assert_eq!(e.name, "acl-financiero");
         assert_eq!(e.project.colour, Some(ProjectColor::Violet));
-        assert_eq!(e.project.shell.label, "wsl:Ubuntu");
+        assert_eq!(e.project.shell.label, "PowerShell");
+        assert!(e.project.mixed.is_some());
         let names: Vec<_> = e.sessions.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["agent", "api", "pwsh"]);
+        assert_eq!(names, ["main", "sub-api", "shell"]);
         assert!(e.sessions[0].running && !e.sessions[2].running);
         assert!(e.kept.starts_with("Kept, not editable here"));
         assert!(
             !ok.panes.is_empty(),
             "the terminals keep their panes under it"
         );
-        let bad = workspace_scene(&cfg(1.0), WIDTH, HEIGHT, &Theme::menel(), true);
+        let cards = scene(Workspace::Cards);
+        let e = cards.settings.and_then(|s| s.workspaces.editor).unwrap();
+        assert!(e.header && e.detail.is_none() && e.sessions[2].opens.bad);
+        let bad = scene(Workspace::Error);
         let e = bad.settings.and_then(|s| s.workspaces.editor).unwrap();
         assert_eq!(e.status.kind, StatusKind::Error);
         assert!(e.detail.is_some_and(|d| d.name_error));

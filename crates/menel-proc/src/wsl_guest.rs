@@ -53,6 +53,16 @@ pub fn guest_probe_args(distro: &str) -> Vec<String> {
     args
 }
 
+/// Arguments for `wsl.exe` that print `$HOME` of a distro. An empty `distro` is the default one.
+pub fn home_args(distro: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    if !distro.is_empty() {
+        args.extend(["-d".to_string(), distro.to_string()]);
+    }
+    args.extend(["-e", "sh", "-c", "printf %s \"$HOME\""].map(str::to_string));
+    args
+}
+
 /// The distros the guest belongs in: all but Docker Desktop's own, which run no user sessions.
 pub fn guest_targets(list: &[String]) -> Vec<String> {
     list.iter()
@@ -126,6 +136,15 @@ mod tests {
     #[test]
     fn probe_args_for_the_default_distro() {
         assert_eq!(guest_probe_args("")[..3], ["-e", "sh", "-c"]);
+    }
+
+    #[test]
+    fn home_args_name_the_distro_only_when_given() {
+        assert_eq!(
+            home_args("Debian"),
+            ["-d", "Debian", "-e", "sh", "-c", "printf %s \"$HOME\""]
+        );
+        assert_eq!(home_args("")[..3], ["-e", "sh", "-c"]);
     }
 
     #[test]

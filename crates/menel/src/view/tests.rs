@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use menel_ipc::msg::{AttentionId, AttentionKind, SessionId};
-use menel_render::{FontRole, FontWeight, GridSnapshot, Icon, Rect, Rgb};
+use menel_render::{FontRole, FontWeight, Frame, GridSnapshot, Icon, Rect, Rgb};
 
 use super::geometry::{self, regions};
 use super::theme::{self, CYAN, format_cpu, format_mem};
@@ -779,6 +779,7 @@ fn palette(n: usize, query: &str, selected: Option<usize>) -> PaletteView {
             .collect(),
         selected,
         switcher: None,
+        folder: None,
     }
 }
 
@@ -1570,6 +1571,7 @@ fn switcher(body: SwitcherBody) -> ViewModel {
         placeholder: String::new(),
         items: Vec::new(),
         selected: None,
+        folder: None,
         switcher: Some(SwitcherView {
             repo: "api".into(),
             chip: GitChip {
@@ -1798,6 +1800,17 @@ fn ws_item(name: &str, depth: u8, running: bool) -> SessionItem {
         depth,
         running,
         error: false,
+        shell: ChoiceView {
+            label: "Default".into(),
+            other: None,
+            error: false,
+        },
+        folder: String::new(),
+        folder_hint: "root".into(),
+        opens: OpensIn {
+            text: "Opens in /home/dev/echo".into(),
+            bad: false,
+        },
     }
 }
 
@@ -1820,6 +1833,7 @@ fn settings_form() -> EditorView {
             colour: None,
             root: String::new(),
             shell: choice("Default"),
+            mixed: None,
         },
         sessions: vec![
             ws_item("tyt", 0, true),
@@ -1882,6 +1896,7 @@ fn settings_view(section: SettingsSection, focused: bool) -> SettingsView {
                 },
             ],
             open: Some(0),
+            scroll: 0,
             editor: Some(settings_form()),
             toml: TomlPanel {
                 file: "echo.toml".into(),
@@ -1984,12 +1999,13 @@ fn a_focused_settings_tab_replaces_the_panes_and_an_unfocused_one_does_not() {
 }
 
 #[test]
-fn the_tree_offers_every_workspace_the_open_ones_sessions_and_the_buttons() {
+fn the_left_column_lists_workspaces_and_the_form_has_the_session_cards() {
+    let cfg = cfg(1.0);
     let (frame, hits) = build(
         &with_settings(settings_view(SettingsSection::Workspaces, true)),
-        W,
-        H,
-        &cfg(1.0),
+        1800.0,
+        1400.0,
+        &cfg,
         &mut measure,
     );
     let texts = texts_of(&frame);
@@ -1997,8 +2013,8 @@ fn the_tree_offers_every_workspace_the_open_ones_sessions_and_the_buttons() {
         "2 running",
         "stopped",
         "tyt",
-        "↳ api",
-        "↳ worker",
+        "api",
+        "worker",
         "+ Add session",
     ] {
         assert!(texts.contains(&t), "{t}");
@@ -2020,6 +2036,108 @@ fn the_tree_offers_every_workspace_the_open_ones_sessions_and_the_buttons() {
         !has_hit(&hits, Hit::Settings(SettingsHit::Workspace(0))),
         "the open workspace selects its own row instead"
     );
+    let area = super::settings_form_area(1800.0, 1400.0, true, false, &cfg).unwrap();
+    for h in &hits {
+        if matches!(h.hit, Hit::Editor(EditorHit::Session(_))) {
+            assert!(h.rect.x >= area.x, "no session in the left column");
+        }
+    }
+}
+
+/// The Settings tab on a real form over a file with `n` sessions, each with a variable.
+fn settings_over(dir: &std::path::Path, n: usize) -> crate::settings::Settings {
+    let path = dir.join("menel.toml");
+    let mut text = "[workspace]\nname = \"big\"\n".to_owned();
+    for i in 0..n {
+        text += &format!("\n[[session]]\nname = \"s{i}\"\nenv = {{ A = \"1\" }}\n");
+    }
+    std::fs::write(&path, text).unwrap();
+    let (doc, draft, _) = menel_workspace::Document::open(&path).unwrap();
+    let mut editor = crate::editor::Editor::loading(path);
+    editor.opened(doc, draft, true);
+    let mut settings = crate::settings::Settings::new(SettingsSection::Workspaces);
+    settings.set_editor(Some(editor));
+    settings
+}
+
+/// One frame as the app draws it: the form settles its scroll first.
+fn settled_frame(s: &mut crate::settings::Settings, cfg: &ViewConfig) -> Vec<HitRegion> {
+    let mut view = s.view(true, &[], false, &|_| menel_ipc::msg::ProjectColor::Lilac);
+    let layout = super::settings_form_layout(&view, 1500.0, H, true, cfg, &mut measure).unwrap();
+    view.workspaces.scroll = s.settle_form(&layout);
+    build(&with_settings(view), 1500.0, H, cfg, &mut measure).1
+}
+
+#[test]
+fn the_focused_field_is_visible_after_every_tab_through_many_sessions() {
+    use crate::input::{Key, Mods};
+    use EditorField::*;
+    let dir = std::env::temp_dir().join(format!("menel-cards-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = settings_over(&dir, 12);
+    let cfg = cfg(1.0);
+    s.editor_mut().unwrap().click(&EditorHit::Session(9));
+    let mut seen = 0;
+    for step in 0..40 {
+        let editor = s.editor_mut().unwrap();
+        editor.key(&Key::Tab, Mods::default());
+        s.follow_selection();
+        let hits = settled_frame(&mut s, &cfg);
+        let focus = s.editor().unwrap().view(&[]).focus;
+        let wanted = match focus {
+            Colour => EditorHit::Colour(None),
+            SessionList => EditorHit::Session(9),
+            SessionShell | SessionFolder => EditorHit::SessionField(9, focus),
+            f => EditorHit::Field(f),
+        };
+        assert!(has_hit(&hits, Hit::Editor(wanted)), "{step}: {focus:?}");
+        seen += usize::from(matches!(focus, AddSession));
+    }
+    assert!(seen > 0, "the order wrapped");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_wheel_scrolls_the_form_and_the_next_change_brings_the_focus_back() {
+    let dir = std::env::temp_dir().join(format!("menel-wheel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = settings_over(&dir, 12);
+    let cfg = cfg(1.0);
+    let name = Hit::Editor(EditorHit::Field(EditorField::Name));
+    assert!(has_hit(&settled_frame(&mut s, &cfg), name.clone()));
+    s.scroll_form(100);
+    let hits = settled_frame(&mut s, &cfg);
+    assert!(!has_hit(&hits, name.clone()));
+    assert!(has_hit(&hits, Hit::Editor(EditorHit::Session(11))));
+    s.follow_selection();
+    assert!(has_hit(&settled_frame(&mut s, &cfg), name));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_session_card_dragged_onto_another_moves_the_session() {
+    let dir = std::env::temp_dir().join(format!("menel-drag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = settings_over(&dir, 3);
+    let cfg = cfg(1.0);
+    s.begin_drag(2);
+    s.drag_over(Some((2, 0.5)));
+    let hits = settled_frame(&mut s, &cfg);
+    let card = hits
+        .iter()
+        .find(|h| h.hit == Hit::Editor(EditorHit::Session(0)))
+        .unwrap()
+        .rect;
+    assert!(
+        card.h > geometry::px(theme::size::FIELD_H, 1.0),
+        "the whole card"
+    );
+    s.drag_over(Some((0, 0.5)));
+    assert_eq!(s.finish_drag(), crate::settings::Dragged::Dropped);
+    let view = s.editor().unwrap().view(&[]);
+    let moved = view.sessions.iter().find(|i| i.name == "s2").unwrap();
+    assert_eq!(moved.depth, 1, "a child of the card it was dropped into");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -2135,10 +2253,16 @@ fn a_narrow_window_switches_the_centre_between_the_form_and_the_toml() {
 }
 
 #[test]
-fn the_tree_rows_have_a_handle_and_the_drop_target_is_drawn() {
+fn the_session_cards_have_a_handle_and_the_drop_target_is_drawn() {
     let cfg = cfg(1.0);
     let mut view = settings_view(SettingsSection::Workspaces, true);
-    let (_, hits) = build(&with_settings(view.clone()), 1800.0, H, &cfg, &mut measure);
+    let (_, hits) = build(
+        &with_settings(view.clone()),
+        1800.0,
+        1400.0,
+        &cfg,
+        &mut measure,
+    );
     for n in 0..3 {
         assert!(has_hit(&hits, Hit::Settings(SettingsHit::TreeHandle(n))));
         assert!(has_hit(&hits, Hit::Editor(EditorHit::Session(n))));
@@ -2149,13 +2273,20 @@ fn the_tree_rows_have_a_handle_and_the_drop_target_is_drawn() {
             .chain(&f.overlay)
             .any(|p| p.color == super::theme::DROP_FILL)
     };
-    let plain = build(&with_settings(view.clone()), 1800.0, H, &cfg, &mut measure).0;
+    let plain = build(
+        &with_settings(view.clone()),
+        1800.0,
+        1400.0,
+        &cfg,
+        &mut measure,
+    )
+    .0;
     assert!(!has_preview(&plain));
     view.drag = Some(TreeDrag {
         session: 2,
         target: Some((0, TreeZone::Into)),
     });
-    let dragging = build(&with_settings(view), 1800.0, H, &cfg, &mut measure).0;
+    let dragging = build(&with_settings(view), 1800.0, 1400.0, &cfg, &mut measure).0;
     assert!(
         has_preview(&dragging),
         "the Into target shows the drop preview"
@@ -2407,7 +2538,7 @@ fn an_open_select_list_is_on_top_and_its_rows_take_the_click() {
             current: 0,
         });
     }
-    let (frame, hits) = build(&with_settings(s), W, H, &cfg(1.0), &mut measure);
+    let (frame, hits) = build(&with_settings(s), W, 1400.0, &cfg(1.0), &mut measure);
     assert!(frame.popup.texts.iter().any(|t| t.text == "shell-7"));
     let option = |i: usize| Hit::Editor(EditorHit::Option(i));
     for i in 0..8 {
@@ -2801,4 +2932,316 @@ fn the_open_shell_menu_registers_a_row_per_shell() {
         let top = hits.iter().rev().find(|h| h.rect.contains(x, y)).unwrap();
         assert_eq!(top.hit, Hit::NewSessionShell(i));
     }
+}
+
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn folder_row(label: &str, kind: FolderRowKind) -> FolderRow {
+    FolderRow {
+        label: label.into(),
+        detail: String::new(),
+        kind,
+    }
+}
+
+fn folder_view() -> FolderView {
+    FolderView {
+        query: String::new(),
+        systems: strings(&["PowerShell", "WSL Ubuntu"]),
+        system: 1,
+        fixed: None,
+        crumbs: strings(&["/", "home", "dev", "src"]),
+        places: strings(&["Home", "menel", "C:"]),
+        rows: vec![
+            folder_row("..", FolderRowKind::Up),
+            folder_row("kaelence", FolderRowKind::Folder),
+            folder_row("web-shop", FolderRowKind::Folder),
+        ],
+        selected: Some(1),
+        note: None,
+        target: "/home/dev/src".into(),
+        hint: "Enter opens".into(),
+        action: "Open session here".into(),
+        can_use: true,
+    }
+}
+
+fn folder_vm(f: FolderView) -> ViewModel {
+    let mut vm = sample();
+    vm.palette = Some(PaletteView {
+        prompt: "Folder".into(),
+        query: String::new(),
+        placeholder: String::new(),
+        items: Vec::new(),
+        selected: None,
+        switcher: None,
+        folder: Some(f),
+    });
+    vm
+}
+
+fn folder_hits(f: FolderView, w: f32, h: f32, scale: f32) -> (Frame, Vec<HitRegion>) {
+    build(&folder_vm(f), w, h, &cfg(scale), &mut measure)
+}
+
+fn card_of(frame: &Frame) -> Rect {
+    frame
+        .popup
+        .rects
+        .iter()
+        .find(|r| r.color == theme::ELEVATED && r.border.is_some())
+        .expect("the card")
+        .rect
+}
+
+fn folder_controls(hits: &[HitRegion]) -> Vec<Hit> {
+    hits.iter()
+        .skip_while(|h| h.hit != Hit::PaletteDismiss)
+        .filter(|h| h.hit != Hit::PaletteDismiss)
+        .map(|h| h.hit.clone())
+        .collect()
+}
+
+#[test]
+fn folder_picker_registers_each_control_once_in_order() {
+    let (_, hits) = folder_hits(folder_view(), W, H, 1.0);
+    let got = folder_controls(&hits);
+    let system = |i| Hit::Folder(FolderHit::System(i));
+    let crumb = |i| Hit::Folder(FolderHit::Crumb(i));
+    let place = |i| Hit::Folder(FolderHit::Place(i));
+    let mut want = vec![system(0), system(1)];
+    want.extend((0..4).map(crumb));
+    want.extend((0..3).map(place));
+    want.extend((0..3).map(Hit::PaletteItem));
+    want.push(Hit::Folder(FolderHit::Use));
+    assert_eq!(got, want);
+    let first = hits
+        .iter()
+        .position(|h| h.hit == Hit::PaletteDismiss)
+        .unwrap();
+    let hits = &hits[first..];
+    assert_eq!(
+        hits.iter().filter(|h| h.hit == Hit::PaletteDismiss).count(),
+        4
+    );
+    for (i, a) in hits.iter().enumerate() {
+        for b in &hits[i + 1..] {
+            if a.hit != Hit::PaletteDismiss && b.hit != Hit::PaletteDismiss {
+                assert!(!overlaps(&a.rect, &b.rect), "{:?} / {:?}", a.hit, b.hit);
+            }
+        }
+    }
+}
+
+#[test]
+fn folder_picker_hits_are_inside_the_card() {
+    let (frame, hits) = folder_hits(folder_view(), W, H, 1.0);
+    let card = card_of(&frame);
+    let first = hits
+        .iter()
+        .position(|h| h.hit == Hit::PaletteDismiss)
+        .unwrap();
+    for h in hits[first..]
+        .iter()
+        .filter(|h| h.hit != Hit::PaletteDismiss)
+    {
+        assert!(inside(&h.rect, &card), "{:?}", h.hit);
+    }
+}
+
+#[test]
+fn a_disabled_primary_button_has_no_hit() {
+    let mut f = folder_view();
+    f.can_use = false;
+    let (frame, hits) = folder_hits(f, W, H, 1.0);
+    assert!(!hits.iter().any(|h| h.hit == Hit::Folder(FolderHit::Use)));
+    assert!(
+        frame
+            .popup
+            .texts
+            .iter()
+            .any(|t| t.text == "Open session here")
+    );
+    assert!(
+        !frame
+            .popup
+            .rects
+            .iter()
+            .any(|r| r.color == theme::CYAN && r.rect.h > 20.0 && r.rect.w > 60.0)
+    );
+}
+
+#[test]
+fn a_fixed_system_is_a_chip_without_hits() {
+    let mut f = folder_view();
+    f.fixed = Some("WSL Ubuntu".into());
+    let (frame, hits) = folder_hits(f, W, H, 1.0);
+    assert!(
+        !hits
+            .iter()
+            .any(|h| matches!(h.hit, Hit::Folder(FolderHit::System(_))))
+    );
+    assert!(frame.popup.texts.iter().any(|t| t.text == "WSL Ubuntu"));
+}
+
+#[test]
+fn an_error_note_is_above_the_first_row_and_an_info_note_below() {
+    let mut f = folder_view();
+    f.note = Some(FolderNote {
+        text: "Windows cannot open this folder: it is in WSL.".into(),
+        error: true,
+    });
+    let (frame, hits) = folder_hits(f.clone(), W, H, 1.0);
+    let note = frame
+        .popup
+        .texts
+        .iter()
+        .find(|t| t.text.contains("Windows cannot"))
+        .expect("note");
+    let row = hits
+        .iter()
+        .find(|h| h.hit == Hit::PaletteItem(0))
+        .expect("row");
+    assert!(note.y < row.rect.y);
+
+    f.note = Some(FolderNote {
+        text: "Reading…".into(),
+        error: false,
+    });
+    let (frame, hits) = folder_hits(f, W, H, 1.0);
+    let note = frame
+        .popup
+        .texts
+        .iter()
+        .find(|t| t.text == "Reading…")
+        .expect("note");
+    let last = hits
+        .iter()
+        .find(|h| h.hit == Hit::PaletteItem(2))
+        .expect("row");
+    assert!(note.y > last.rect.y + last.rect.h - 1.0);
+}
+
+#[test]
+fn a_long_folder_list_shows_a_window_with_the_selection() {
+    let mut f = folder_view();
+    f.rows = (0..100)
+        .map(|i| folder_row(&format!("dir{i}"), FolderRowKind::Folder))
+        .collect();
+    f.selected = Some(77);
+    let (_, hits) = folder_hits(f, W, H, 1.0);
+    let shown: Vec<usize> = hits
+        .iter()
+        .filter_map(|h| match h.hit {
+            Hit::PaletteItem(i) => Some(i),
+            _ => None,
+        })
+        .collect();
+    assert!(shown.len() <= 10 && shown.contains(&77), "{shown:?}");
+}
+
+#[test]
+fn narrow_and_short_windows_keep_the_footer_inside() {
+    for (w, h, scale) in [
+        (640.0, 700.0, 1.0),
+        (640.0, 300.0, 1.0),
+        (900.0, 260.0, 1.0),
+        (1600.0, 900.0, 1.5),
+        (640.0, 450.0, 1.5),
+    ] {
+        let mut f = folder_view();
+        f.rows = (0..30)
+            .map(|i| folder_row(&format!("dir{i}"), FolderRowKind::Folder))
+            .collect();
+        let (frame, hits) = folder_hits(f, w, h, scale);
+        let card = card_of(&frame);
+        assert!(
+            card.y + card.h <= h,
+            "{w}x{h} at {scale}: card ends at {}",
+            card.y + card.h
+        );
+        let button = hits
+            .iter()
+            .find(|h| h.hit == Hit::Folder(FolderHit::Use))
+            .expect("the button is always there");
+        assert!(inside(&button.rect, &card), "{w}x{h} at {scale}");
+        assert!(card.x >= 0.0 && card.x + card.w <= w);
+    }
+}
+
+#[test]
+fn long_crumbs_keep_the_last_one() {
+    let mut f = folder_view();
+    f.crumbs = strings(&[
+        "/",
+        "home",
+        "dev",
+        "a-very-long-folder-name",
+        "another-long-folder-name",
+        "projects",
+        "web-shop",
+    ]);
+    f.systems = strings(&["PowerShell", "WSL Ubuntu", "WSL Debian"]);
+    let (frame, hits) = folder_hits(f, 640.0, H, 1.0);
+    let texts: Vec<&str> = frame.popup.texts.iter().map(|t| t.text.as_str()).collect();
+    assert!(texts.contains(&"web-shop") && texts.contains(&"…"));
+    assert!(
+        hits.iter()
+            .any(|h| h.hit == Hit::Folder(FolderHit::Crumb(6)))
+    );
+    assert!(
+        !hits
+            .iter()
+            .any(|h| h.hit == Hit::Folder(FolderHit::Crumb(0)))
+    );
+}
+
+#[test]
+fn a_windows_path_separates_its_crumbs_with_backslashes() {
+    let mut f = folder_view();
+    f.crumbs = strings(&["This PC", "C:", "src"]);
+    let (frame, _) = folder_hits(f, W, H, 1.0);
+    let seps = frame.popup.texts.iter().filter(|t| t.text == "\\").count();
+    assert_eq!(seps, 2);
+}
+
+#[test]
+fn the_target_keeps_the_end_of_a_long_path() {
+    let mut f = folder_view();
+    f.target = format!("/home/dev/{}/web-shop", "deeply/nested/folder/".repeat(8));
+    let (frame, _) = folder_hits(f, 640.0, H, 1.0);
+    let target = frame
+        .popup
+        .texts
+        .iter()
+        .find(|t| t.text.ends_with("/web-shop"))
+        .expect("the end of the path");
+    assert!(target.text.starts_with('…'));
+}
+
+#[test]
+fn long_labels_do_not_run_into_their_detail() {
+    let mut f = folder_view();
+    f.rows = vec![FolderRow {
+        label: "a-folder-with-a-very-long-name-that-cannot-fit-in-the-row".into(),
+        detail: "menel.toml".into(),
+        kind: FolderRowKind::Folder,
+    }];
+    let (frame, _) = folder_hits(f, 640.0, H, 1.0);
+    let label = frame
+        .popup
+        .texts
+        .iter()
+        .find(|t| t.text.starts_with("a-folder"))
+        .expect("label");
+    let detail = frame
+        .popup
+        .texts
+        .iter()
+        .find(|t| t.text == "menel.toml")
+        .expect("detail");
+    let label_end = label.x + measure(&label.text, label.size, label.role, label.weight, 0.0);
+    assert!(label_end <= detail.x, "{label_end} > {}", detail.x);
 }

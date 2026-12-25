@@ -146,13 +146,18 @@ their colour and whether their sessions run. Select one to edit it in the centre
 
 - **Save open tabs as workspace** asks for a name and turns the running sessions of the focused
   project into a new file in the workspaces folder. Saving adopts them without restarting them.
-- **Add or change a session:** select the workspace, click **+ Add session**, and fill Name,
-  Shell, Folder, Runs and Environment (or edit the workspace's own name, colour, root and default
-  shell by selecting its header row).
-- **Nest sessions:** drag a session by its handle (six dots) onto another row to make it a child,
-  or drop it between rows to place it at that level. The **Parent** select does the same from the
+- **Add or change a session:** each session of the workspace is a card under the workspace's own
+  name, colour, root and default shell. The card shows its shell, its folder and where it will
+  open. Click it for the rest: Name, Parent, Runs and Environment. **+ Add session** is after the
+  last card.
+- **Choose folders:** **Browse…** opens the [folder picker](#choose-a-folder). A session browses
+  the folders of its own shell, so one workspace can mix Windows and WSL sessions. A Windows root
+  works for both, because WSL sees it under `/mnt`. If a shell cannot start in a folder, the card
+  says so; Command Prompt, for example, cannot start in a WSL folder.
+- **Nest sessions:** drag a card by its handle (six dots) onto another one to make it a child,
+  or drop it between cards to place it at that level. The **Parent** select does the same from the
   keyboard, and so do `Alt+→` (nest under the session above) and `Alt+←` (move up a level) with
-  the tree focused. `Esc` cancels a drag.
+  the cards focused. `Esc` cancels a drag.
 - **Open in pane ↗** opens the file in a new tab running your editor: `[editor] command` in
   `config.toml`, else `$EDITOR`, else `nano` in WSL and `notepad` native. Edit the TOML there by
   hand; the form follows the file on disk.
@@ -258,6 +263,24 @@ it survives a reconnection. Names are up to 64 characters, cannot contain `/` an
 Sessions of a `menel.toml` workspace keep their name, because `menel-cli up`, `down` and `status`
 find them by it. From a shell: `menel-cli rename <id> <name>`.
 
+### Choose a folder
+
+**New session in folder…**, **New workspace in folder…** and **Browse…** in Settings open the same
+picker. It shows the folders of one system at a time: Windows, or one of your WSL distributions.
+
+| Key | Does |
+|---|---|
+| Type | Filters the folders, and finds the ones of your projects from anywhere |
+| Enter | Opens the selected folder |
+| Backspace, with nothing typed | Goes up |
+| Ctrl+Enter, or the button | Chooses the folder shown at the bottom |
+| Tab | Changes between Windows and WSL |
+| Esc | Goes back |
+
+You can also type or paste a whole path; `~` is your home. In WSL, `C:\src` becomes `/mnt/c/src`.
+A path that only exists in WSL offers to switch to it. The first time a stopped distribution is
+opened, it takes a few seconds to start.
+
 ### Session folder
 
 The pane header shows the folder the shell is in (`~/kaelence/menel`), and the palette offers
@@ -337,9 +360,8 @@ Besides the shortcuts above it has:
   distribution, or a Windows shell) in its folder. Only there once the shell reports its folder
   (see [Session folder](#session-folder)).
 - **Profile: \<name\>**: one per `[[profile]]` in the config file.
-- **New session in folder…**: asks for a folder and opens a session with the default shell
-  there. Windows paths work in WSL sessions too (`C:\src` becomes `/mnt/c/src`). `~` is your
-  home on either side, and a relative path is taken from your home.
+- **New session in folder…**: opens the [folder picker](#choose-a-folder) and starts a session in
+  the folder you choose, with the shell of the system you chose it in.
 - **Reload config**: reads the config file again (font, size, default shell, profiles).
 - **Settings**, **Settings: Workspaces**, **Settings: Updates** and **Settings: General**: open
   the Settings tab (see [Settings](#settings)). The old workspace actions (*Edit workspace…*,

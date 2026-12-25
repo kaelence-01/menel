@@ -20,7 +20,7 @@ pub use self::trash::move_to_trash;
 pub use exec::{ExecOutput, git_command, run_limited};
 pub use platform::{
     attach_parent_console, detach_background, hide_console_window, on_path, open_url,
-    wsl_default_distro, wsl_distros,
+    wsl_default_distro, wsl_distros, wsl_home,
 };
 
 /// Operating-system process identifier.

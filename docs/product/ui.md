@@ -29,7 +29,7 @@ de diseño*.
 | --- | --- | --- |
 | Tokens | `crates/menel/src/view/theme.rs` | colours, `space`, `radius`, `size`, `text` roles, `status_color`, `status_icon` |
 | Primitives | `crates/menel/src/view/canvas.rs` | `fill`, `fill_bordered`, `ring`, `icon`, `text`, `text_right`, `text_centred`, `set_popup`, hit regions |
-| Components | `crates/menel/src/view/ui/` | `card`, `section_heading`, `status_mark`, `status_chip`, `button`, `text_button`, `icon_button`, `badge`, `kbd`, `monogram`, `meter`, `sparkline`, `list_row`, `lockup`, `tab`, `segmented`, `git_chip`, `error_block`, `wrap_lines`, `drop_preview`, `direction_picker`, `text_field`, `field_label`, `field_hint`, `field_error`, `select`, `dropdown`, `swatches`, `key_value_row`, `group_title`, `tree_row`, `chip_button`, `popover`, `toml_view`, `switch`, `sheet` |
+| Components | `crates/menel/src/view/ui/` | `card`, `section_heading`, `status_mark`, `status_chip`, `button`, `text_button`, `icon_button`, `badge`, `kbd`, `monogram`, `meter`, `sparkline`, `list_row`, `lockup`, `tab`, `segmented`, `git_chip`, `error_block`, `wrap_lines`, `drop_preview`, `direction_picker`, `text_field`, `field_label`, `field_hint`, `field_error`, `select`, `dropdown`, `swatches`, `key_value_row`, `group_title`, `grip`, `drop_mark`, `chip_button`, `popover`, `toml_view`, `switch`, `sheet` |
 | Screens | `crates/menel/src/view/*.rs` | sidebar (with the brand band and the version mark), panes, right panel, palette, search, the Settings tab (`settings.rs`, with the General form in `general.rs`), update chip and popover, command line |
 | Renderer | `crates/menel-render` | bundled fonts (`assets/fonts/`), weights and tracking, borders, vector icons (`icons.rs`) |
 
@@ -200,6 +200,29 @@ applied at the next start. Gallery: `window-titlebar*.png`.
 - The window title names the focused session (`MENEL — acl-financiero › main`) for the taskbar
   and `Alt+Tab`.
 
+### The folder picker
+
+A mode of the palette card ([ADR-0025](../adr/0025-folder-picker.md)). It opens from *New session
+in folder…*, *New workspace in folder…*, the last row of the workspace list and every **Browse…**
+of Settings › Workspaces.
+
+- **From top to bottom:** the filter (prompt FOLDER), the system switch with the path as crumbs,
+  shortcuts to known folders, the subfolders, and a footer with the folder that would be chosen
+  and the primary button (*Open session here*, *Open workspace here*, *Use as root*, *Use this
+  folder*).
+- **One system at a time.** The switch lists Windows and each distro. For the folder of a
+  session of a workspace a chip replaces it: the system is the one of the session's shell. On
+  Linux and macOS there is no switch.
+- **Keys.** `Enter` opens the selected folder, or chooses the current one when it has no
+  subfolders. `Backspace` on an empty filter goes up and selects the folder it left.
+  `Ctrl+Enter` chooses, `Tab` changes the system, `Esc` goes back.
+- **Typing.** Plain text filters the subfolders and also finds known folders elsewhere. A path is
+  followed as it is typed or pasted. One of another system is converted when this one can reach it
+  (`C:\src` is `/mnt/c/src`), with a note under the target; otherwise a FAILED note says where it
+  is and a row offers to switch. Names that start with `.` or `$` show only when the filter does.
+- Folders are listed on a worker thread. While a distro boots the card says *Starting WSL
+  <distro>…*. When a folder cannot be listed, a typed path can still be chosen.
+
 ### The branch and worktree switcher
 
 A mode of the palette card ([ADR-0014](../adr/0014-git-in-panes.md) §3 and §5), not a second
@@ -277,19 +300,25 @@ is `crates/menel/src/view/settings.rs` (the tab, the tree and the Updates sectio
 
 #### Workspaces
 
-Three columns: the tree, the form and the live TOML.
+Three columns: the workspaces, the form and the live TOML.
 
-- **Left: workspaces and their trees.** Every workspace in the home folder, then the other known
-  files, with its colour swatch, its name and *N running* or *stopped*. The open workspace
-  unfolds into its sessions, children indented with `↳` and preceded by the host's status mark.
-  Below: *+ Add session*, *+ New workspace* and *Save open tabs as workspace*. Known files that
+- **Left: workspaces.** Every workspace in the home folder, then the other known
+  files, with its colour swatch, its name and *N running* or *stopped*. Below:
+  *+ New workspace* and *Save open tabs as workspace*. Known files that
   are gone are forgotten, with a banner; the selected file is read on a worker thread and shows
   *Loading…* until it arrives.
-- **Centre: the form.** It edits the selected session, or the workspace itself when its header
-  row is selected.
-  - Workspace: Name, Colour (Auto and the project swatches), Root folder (placeholder `.`) and
-    Default shell.
-  - Session: Name, Parent (a select of *— (root)* and the sessions that would not make a cycle),
+- **Centre: the form.** The workspace's fields, then one card per session, then *+ Add session*
+  and *Delete workspace…*. It scrolls with the wheel and follows the keyboard focus;
+  *▲ More* and *▼ More* say that a part is out of view.
+  - Workspace: Name, Colour (Auto and the project swatches), Root folder (placeholder `.`) with
+    **Browse…**, and Default shell. When its sessions are in more than one system, a note says
+    how the root is shared.
+  - Session card: the drag handle, the running mark, the name, the shell, the folder with
+    **Browse…**, and *Opens in <path>*. That line is a note: it turns FAILED when the shell cannot
+    start there (Command Prompt in a WSL folder, a folder of another distro) or the folder does
+    not exist yet, and saving is not
+    blocked. Children are indented.
+  - The selected card also shows the rest of its fields: Name, Parent (a select of *— (root)* and the sessions that would not make a cycle),
     Shell, Folder (placeholder `root`; *Inherit from <parent>* for a child), Runs (Shell, Agent
     or Command), the agent (claude, codex, Other…), the command line, and Environment as
     key/value rows with *+ Add variable*. *Remove* and `↑`/`↓` are in the form. Renaming a
@@ -303,10 +332,10 @@ Three columns: the tree, the form and the live TOML.
   in FAILED (`field_error`), and the field is drawn in the error state (a parent error marks
   Parent and every session of a cycle). The row grows to fit the message. A name that breaks the
   rule gets a valid one to try (*Lowercase letters, digits and . _ - only. Try "menel".*). An
-  environment error replaces the *N more* note beside *Environment*.
+  environment error is written beside *Environment*.
 - **Footer.** *Fix the field in red to save.* in FAILED when the error's field is on the form,
-  *Session "x" needs a fix before saving.* when it is on another row (that row is marked in the
-  tree), or the file's own message when no field is named; else the warnings in WAITING, else
+  *Session "x" needs a fix before saving.* when it is on a card that is not open (its name is in
+  FAILED), or the file's own message when no field is named; else the warnings in WAITING, else
   *Saved* or *Not saved*. **Save** (`Ctrl+S`) and **Save and start** (`Ctrl+Enter`, Primary). When a
   running session's declaration changed: *N running session keeps its old settings until
   restarted.* with **Restart now** for that session and **Restart changed (N)**; nothing restarts
@@ -320,14 +349,13 @@ Three columns: the tree, the form and the live TOML.
   read-only.
 - **A narrow window** hides the TOML column and shows a `Form | TOML` switch above the centre
   column.
-- **Building the tree.** Drag a session by its handle (six dots) onto another row: the middle
-  makes it that row's child, the top or bottom edge places it before or after at that level. The
+- **Building the tree.** Drag a session by its handle (six dots) onto another card: the middle
+  makes it that card's child, the top or bottom edge places it before or after at that level. The
   target uses the drop preview of the layouts. A drop that would make a cycle is refused, and
-  `Esc` cancels. From the keyboard, the *Parent* select makes the same change, and with the tree
+  `Esc` cancels. From the keyboard, the *Parent* select makes the same change, and with the cards
   focused `Alt+→` nests the selected session under the one above it and `Alt+←` moves it up one
   level.
-- **Deleting.** **Delete workspace…**, a text button at the bottom of the workspace's form (the
-  header row), and the palette entry of the same name, which lists the known workspaces and
+- **Deleting.** **Delete workspace…**, a text button at the end of the workspace's form, and the palette entry of the same name, which lists the known workspaces and
   opens the picked one with the question already asked. A workspace without a file yet has no
   button. The question is a card like *Discard changes?*, titled *Delete workspace "<name>"?*,
   with **Delete** (`Enter`) and **Cancel** (`Esc`).
@@ -412,9 +440,8 @@ VOID fill: border NEBULA, CYAN when focused, FAILED when in error (error wins ov
 - `key_value_row`: two fields and an `×` icon button, for environment variables.
 - `switch`: a track and knob; CYAN with a VOID knob at the right when on, NEBULA_2 with a STAR
   knob at the left when off, and a CYAN ring when focused.
-- `tree_row`: a six-dot drag handle in DIM, indentation by depth, an optional status mark, `↳`
-  below the root, a selected fill and a CYAN focus ring. A drag previews *into* with
-  `drop_preview`, or *before* / *after* with a CYAN line on the top or bottom edge.
+- `grip` and `drop_mark`: the six-dot drag handle in DIM, and the preview of a drop: *into* with
+  `drop_preview`, *before* / *after* with a CYAN line on the top or bottom edge.
 - `toml_view`: read-only highlighted TOML lines, scrolled, with the selected session's block
   marked by a CYAN edge and a validation error line in FAILED.
 - `sheet`: the modal frame, still available for future modal dialogs. A SCRIM over the area, an
