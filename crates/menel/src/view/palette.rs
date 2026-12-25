@@ -13,6 +13,9 @@ pub(super) fn draw(c: &mut Canvas<'_>, p: &PaletteView, width: f32, height: f32)
     if let Some(sw) = &p.switcher {
         return super::switcher::draw(c, sw, width, height);
     }
+    if let Some(f) = &p.folder {
+        return super::folder::draw(c, f, width, height);
+    }
     c.fill(rect(0.0, 0.0, width, height), SCRIM, 0.0);
 
     let (input_h, row_h) = (c.px(size::ROW_H), c.px(size::SECTION_H));

@@ -829,95 +829,51 @@ fn catalogue_has_a_form_card() {
 
 const ROW_H: f32 = 28.0;
 
-fn tree_at(c: &mut Canvas<'_>, label: &str, depth: u8, drop: TreeDrop) -> TreeRowRects {
-    let r = rect(10.0, 100.0, 300.0, ROW_H);
-    tree_row(c, r, label, depth, Some(Dot::Working), false, false, drop)
-}
-
 fn text_of<'a>(c: &'a Canvas<'_>, s: &str) -> &'a menel_render::TextRun {
     c.frame.texts.iter().find(|t| t.text.contains(s)).unwrap()
 }
 
 #[test]
-fn tree_row_has_a_dim_handle_and_indents_by_depth() {
-    let mut xs = Vec::new();
-    for depth in 0..3 {
-        let mut m = measure;
-        let mut c = Canvas::new(1.0, VOID, &mut m);
-        let rects = tree_at(&mut c, "api", depth, TreeDrop::None);
-        assert_eq!(rects.handle.x, 10.0);
-        assert_eq!(rects.handle.w, size::TREE_HANDLE_W);
-        let dots: Vec<_> = c.frame.rects.iter().filter(|p| p.color == DIM).collect();
-        assert_eq!(dots.len(), 6);
-        for d in dots {
-            let (r, h) = (d.rect, rects.handle);
-            assert!(r.x >= h.x && r.x + r.w <= h.x + h.w);
-            assert!(r.y >= h.y && r.y + r.h <= h.y + h.h);
-        }
-        xs.push(c.frame.icons[0].rect.x);
-    }
-    assert_eq!(xs[1] - xs[0], size::TREE_INDENT);
-    assert_eq!(xs[2] - xs[1], size::TREE_INDENT);
-}
-
-#[test]
-fn tree_row_shows_the_arrow_only_below_the_root() {
-    for depth in 0..3 {
-        let mut m = measure;
-        let mut c = Canvas::new(1.0, VOID, &mut m);
-        tree_at(&mut c, "api", depth, TreeDrop::None);
-        let label = c
-            .frame
-            .texts
-            .iter()
-            .find(|t| t.text.contains("api"))
-            .unwrap();
-        assert_eq!(label.text.starts_with("↳ "), depth > 0, "depth {depth}");
+fn the_grip_is_six_dots_inside_its_rectangle() {
+    let mut m = measure;
+    let mut c = Canvas::new(1.0, VOID, &mut m);
+    let h = rect(10.0, 100.0, size::TREE_HANDLE_W, ROW_H);
+    grip(&mut c, h, DIM);
+    assert_eq!(c.frame.rects.len(), 6);
+    for d in &c.frame.rects {
+        assert!(d.rect.x >= h.x && d.rect.x + d.rect.w <= h.x + h.w);
+        assert!(d.rect.y >= h.y && d.rect.y + d.rect.h <= h.y + h.h);
     }
 }
 
 #[test]
-fn tree_row_without_a_dot_has_no_mark_and_a_selected_one_has_the_fill() {
+fn drop_mark_into_uses_the_drop_preview_style() {
     let mut m = measure;
     let mut c = Canvas::new(1.0, VOID, &mut m);
-    let r = rect(0.0, 0.0, 200.0, ROW_H);
-    tree_row(&mut c, r, "docs", 0, None, true, true, TreeDrop::None);
-    assert!(c.frame.icons.is_empty());
-    assert!(c.frame.rects.iter().any(|p| p.color == NEBULA));
-    assert_eq!(c.frame.overlay.len(), 1);
-}
-
-#[test]
-fn tree_drop_into_uses_the_drop_preview_style() {
-    let mut m = measure;
-    let mut c = Canvas::new(1.0, VOID, &mut m);
-    tree_at(&mut c, "api", 1, TreeDrop::Into);
+    drop_mark(
+        &mut c,
+        rect(10.0, 100.0, 300.0, ROW_H),
+        10.0,
+        TreeDrop::Into,
+    );
     assert!(c.frame.rects.iter().any(|p| p.color == theme::DROP_FILL));
     assert_eq!(c.frame.overlay[0].border.map(|b| b.color), Some(CYAN));
 }
 
 #[test]
-fn tree_drop_lines_sit_on_the_edges_from_the_row_indent() {
-    for (drop, bottom) in [(TreeDrop::Before, false), (TreeDrop::After, true)] {
+fn drop_mark_lines_sit_on_the_edges_from_the_indent() {
+    let r = rect(10.0, 100.0, 300.0, ROW_H);
+    for (drop, y) in [
+        (TreeDrop::Before, r.y),
+        (TreeDrop::After, r.y + r.h - size::FOCUS_RING),
+    ] {
         let mut m = measure;
         let mut c = Canvas::new(1.0, VOID, &mut m);
-        let rects = tree_at(&mut c, "api", 2, drop);
+        drop_mark(&mut c, r, 42.0, drop);
         let line = c.frame.rects.iter().find(|p| p.color == CYAN).unwrap().rect;
-        assert_eq!(line.h, size::FOCUS_RING);
-        let top = if bottom {
-            rects.row.y + rects.row.h - size::FOCUS_RING
-        } else {
-            rects.row.y
-        };
-        assert_eq!(line.y, top);
-        let indent = rects.handle.x + rects.handle.w + 2.0 * size::TREE_INDENT;
-        assert_eq!(line.x, indent);
-        assert_eq!(line.x + line.w, rects.row.x + rects.row.w);
+        assert_eq!((line.x, line.y, line.h), (42.0, y, size::FOCUS_RING));
+        assert_eq!(line.x + line.w, r.x + r.w);
     }
-    let mut m = measure;
-    let mut c = Canvas::new(1.0, VOID, &mut m);
-    tree_at(&mut c, "api", 2, TreeDrop::None);
-    assert!(c.frame.rects.iter().all(|p| p.color != CYAN));
 }
 
 #[test]

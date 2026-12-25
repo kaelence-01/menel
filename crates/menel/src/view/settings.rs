@@ -1,4 +1,4 @@
-//! The Settings tab (ADR-0017) in the centre area: a tree of workspaces and a segmented control in
+//! The Settings tab (ADR-0017) in the centre area: a list of workspaces and a segmented control in
 //! the left column, then, for Workspaces, the form and the live TOML. It draws what
 //! `settings::Settings::view` describes and registers the hits.
 
@@ -12,11 +12,11 @@ use super::theme::{
     CYAN, DIM, DONE, NEBULA, SCRIM, SILVER, STAR, format_mem, project_color, radius, size, space,
     text,
 };
-use super::ui::{self, ButtonKind, TomlLine, TreeDrop, highlight_toml};
+use super::ui::{self, ButtonKind, TomlLine, highlight_toml};
 use super::vm::{
-    DeleteSwitch, DeleteView, Dot, EditorField, EditorHit, GeneralState, Hit, SessionItem,
-    SettingsHit, SettingsSection, SettingsView, TomlPanel, TreeDrag, TreeZone, UpdateState,
-    UpdatesFocus, UpdatesView, WorkspaceRow, WorkspacesView,
+    DeleteSwitch, DeleteView, Dot, EditorField, EditorHit, GeneralState, Hit, SettingsHit,
+    SettingsSection, SettingsView, TomlPanel, UpdateState, UpdatesFocus, UpdatesView, WorkspaceRow,
+    WorkspacesView,
 };
 
 const OPEN_IN_PANE: &str = "Open in pane ↗";
@@ -92,7 +92,9 @@ pub(super) fn draw(c: &mut Canvas<'_>, s: &SettingsView, area: Rect) {
             let mut open = None;
             if let Some(r) = form {
                 match &w.editor {
-                    Some(e) => open = editor::draw(c, e, r).map(|a| (e, a)),
+                    Some(e) => {
+                        open = editor::draw(c, e, r, w.scroll, s.drag).map(|a| (e, a));
+                    }
                     None => empty_form(c, w, r),
                 }
             }
@@ -126,33 +128,43 @@ pub(super) fn draw(c: &mut Canvas<'_>, s: &SettingsView, area: Rect) {
 /// Where the form and the TOML go: side by side when the window is wide enough. Otherwise the
 /// centre column shows one of them under a Form | TOML switch.
 fn centre(c: &mut Canvas<'_>, s: &SettingsView, cols: &Columns) -> (Option<Rect>, Option<Rect>) {
-    if cols.toml.is_some() {
-        return (Some(cols.form), cols.toml);
+    if cols.toml.is_none() {
+        let r = cols.form;
+        let cy = r.y + c.px(size::SEGMENT_H) / 2.0;
+        let rects = ui::segmented(
+            c,
+            r.x + r.w,
+            cy,
+            &["Form", "TOML"],
+            Some(usize::from(s.centre_toml)),
+        );
+        for (rc, toml) in rects.iter().zip([false, true]) {
+            c.hit(*rc, Hit::Settings(SettingsHit::ShowToml(toml)));
+        }
     }
-    let head = c.px(size::SEGMENT_H);
-    let r = cols.form;
-    let cy = r.y + head / 2.0;
-    let rects = ui::segmented(
-        c,
-        r.x + r.w,
-        cy,
-        &["Form", "TOML"],
-        Some(usize::from(s.centre_toml)),
-    );
-    for (rc, toml) in rects.iter().zip([false, true]) {
-        c.hit(*rc, Hit::Settings(SettingsHit::ShowToml(toml)));
+    (
+        form_area(cols, s.centre_toml, c.scale),
+        toml_area(cols, s.centre_toml, c.scale),
+    )
+}
+
+/// The centre column under the Form | TOML switch of a narrow window.
+fn under_switch(r: Rect, scale: f32) -> Rect {
+    let head = px(size::SEGMENT_H, scale) + px(space::M, scale);
+    rect(r.x, r.y + head, r.w, (r.h - head).max(0.0))
+}
+
+/// Where the form goes; `None` while the TOML takes its place.
+pub(crate) fn form_area(cols: &Columns, centre_toml: bool, scale: f32) -> Option<Rect> {
+    match cols.toml {
+        Some(_) => Some(cols.form),
+        None => (!centre_toml).then(|| under_switch(cols.form, scale)),
     }
-    let below = rect(
-        r.x,
-        r.y + head + c.px(space::M),
-        r.w,
-        (r.h - head - c.px(space::M)).max(0.0),
-    );
-    if s.centre_toml {
-        (None, Some(below))
-    } else {
-        (Some(below), None)
-    }
+}
+
+fn toml_area(cols: &Columns, centre_toml: bool, scale: f32) -> Option<Rect> {
+    cols.toml
+        .or_else(|| centre_toml.then(|| under_switch(cols.form, scale)))
 }
 
 /// The General form could not open: the message, and the way to fix the file.
@@ -199,13 +211,6 @@ fn empty_form(c: &mut Canvas<'_>, w: &WorkspacesView, r: Rect) {
 
 // ----- tree -----------------------------------------------------------------------------------
 
-/// One row of the tree, in reading order.
-enum Item<'a> {
-    Workspace(usize, &'a WorkspaceRow),
-    Session(usize, &'a SessionItem),
-    Add,
-}
-
 fn tree_column(c: &mut Canvas<'_>, s: &SettingsView, r: Rect) {
     ui::card(c, r);
     let pad = c.px(space::L);
@@ -232,7 +237,7 @@ fn tree_column(c: &mut Canvas<'_>, s: &SettingsView, r: Rect) {
     let y = r.y + pad + seg_h + c.px(space::L);
     let buttons_h = 2.0 * seg_h + c.px(space::S);
     let bottom = r.y + r.h - pad - buttons_h - c.px(space::M);
-    workspace_list(c, &s.workspaces, s.drag, x, y, w, bottom);
+    workspace_list(c, &s.workspaces, x, y, w, bottom);
 
     let mut by = r.y + r.h - pad - buttons_h;
     for (label, hit) in [
@@ -245,15 +250,7 @@ fn tree_column(c: &mut Canvas<'_>, s: &SettingsView, r: Rect) {
     }
 }
 
-fn workspace_list(
-    c: &mut Canvas<'_>,
-    w: &WorkspacesView,
-    drag: Option<TreeDrag>,
-    x: f32,
-    y: f32,
-    width: f32,
-    bottom: f32,
-) {
+fn workspace_list(c: &mut Canvas<'_>, w: &WorkspacesView, x: f32, y: f32, width: f32, bottom: f32) {
     let title = ui::group_title(c, x, y, width, "Workspaces");
     let top = title.y + title.h + c.px(space::S);
     if w.rows.is_empty() {
@@ -266,99 +263,30 @@ fn workspace_list(
         );
         return;
     }
-    let mut items: Vec<Item<'_>> = Vec::new();
-    let mut selected = 0;
-    for (i, row) in w.rows.iter().enumerate() {
-        if w.open == Some(i) && w.editor.as_ref().is_some_and(|e| e.header) {
-            selected = items.len();
-        }
-        items.push(Item::Workspace(i, row));
-        if w.open != Some(i) {
-            continue;
-        }
-        if let Some(e) = &w.editor {
-            for (n, sess) in e.sessions.iter().enumerate() {
-                if e.selected == Some(n) {
-                    selected = items.len();
-                }
-                items.push(Item::Session(n, sess));
-            }
-            items.push(Item::Add);
-        }
-    }
     let row_h = c.px(size::FIELD_H);
     let fit = (((bottom - top) / row_h).floor() as usize).max(1);
-    let first = (selected + 1).saturating_sub(fit);
+    let first = (w.open.unwrap_or(0) + 1).saturating_sub(fit);
     let tree_focus = w
         .editor
         .as_ref()
         .is_some_and(|e| e.focus == EditorField::SessionList);
-    for (slot, item) in items.iter().enumerate().skip(first).take(fit).enumerate() {
+    for (slot, (i, ws)) in w.rows.iter().enumerate().skip(first).take(fit).enumerate() {
         let row = rect(x, top + slot as f32 * row_h, width, row_h);
-        match item.1 {
-            Item::Workspace(i, ws) => {
-                let open = w.open == Some(*i);
-                let sel = open && w.editor.as_ref().is_some_and(|e| e.header);
-                workspace_row(c, row, ws, open, sel, sel && tree_focus);
-                if open {
-                    c.hit(row, Hit::Editor(EditorHit::Header));
-                } else {
-                    c.hit(row, Hit::Settings(SettingsHit::Workspace(*i)));
-                }
-            }
-            Item::Session(n, sess) => {
-                let sel = w.editor.as_ref().is_some_and(|e| e.selected == Some(*n));
-                let dot = if sess.running { Dot::Shell } else { Dot::Ended };
-                let drop = match drag.and_then(|d| d.target) {
-                    Some((to, TreeZone::Into)) if to == *n => TreeDrop::Into,
-                    Some((to, TreeZone::Before)) if to == *n => TreeDrop::Before,
-                    Some((to, TreeZone::After)) if to == *n => TreeDrop::After,
-                    _ => TreeDrop::None,
-                };
-                let parts = ui::tree_row(
-                    c,
-                    row,
-                    &sess.name,
-                    sess.depth,
-                    Some(dot),
-                    sel || drag.is_some_and(|d| d.session == *n),
-                    sel && tree_focus,
-                    drop,
-                );
-                c.hit(parts.row, Hit::Editor(EditorHit::Session(*n)));
-                c.hit(parts.handle, Hit::Settings(SettingsHit::TreeHandle(*n)));
-            }
-            Item::Add => {
-                let focused = w
-                    .editor
-                    .as_ref()
-                    .is_some_and(|e| e.focus == EditorField::AddSession);
-                let indent = c.px(size::TREE_HANDLE_W);
-                let b = ui::text_button(
-                    c,
-                    row.x + indent,
-                    row.y + row.h / 2.0,
-                    "+ Add session",
-                    true,
-                    focused,
-                );
-                c.hit(b, Hit::Editor(EditorHit::Field(EditorField::AddSession)));
-            }
+        let open = w.open == Some(i);
+        let header = w.editor.as_ref().is_some_and(|e| e.header);
+        workspace_row(c, row, ws, open, header && tree_focus);
+        if open {
+            c.hit(row, Hit::Editor(EditorHit::Header));
+        } else {
+            c.hit(row, Hit::Settings(SettingsHit::Workspace(i)));
         }
     }
 }
 
 /// A workspace: its colour, name and whether sessions of it run.
-fn workspace_row(
-    c: &mut Canvas<'_>,
-    r: Rect,
-    w: &WorkspaceRow,
-    open: bool,
-    selected: bool,
-    focused: bool,
-) {
-    ui::list_row(c, r, selected);
-    if selected && focused {
+fn workspace_row(c: &mut Canvas<'_>, r: Rect, w: &WorkspaceRow, open: bool, focused: bool) {
+    ui::list_row(c, r, open);
+    if open && focused {
         c.ring(r, CYAN, radius::CONTROL, size::BORDER);
     }
     let (pad, gap, side) = (c.px(space::L), c.px(space::S), c.px(size::BADGE));

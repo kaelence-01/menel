@@ -5,6 +5,7 @@
 
 mod canvas;
 mod editor;
+mod folder;
 mod general;
 mod geometry;
 mod palette;
@@ -29,6 +30,7 @@ use crate::layout::{DropZone, Node};
 use menel_render::{FontRole, FontWeight, Frame, Rect};
 
 use canvas::{Canvas, rect};
+pub(crate) use editor::FormLayout;
 use theme::{DIM, ELEVATED, VOID, WAITING, radius, size, space, text};
 use vm::{CaptionKind, Hit, HitRegion, UpdateView, ViewConfig, ViewModel};
 
@@ -102,6 +104,38 @@ pub fn settings_toml(
     let centre = geometry::regions(width, height, show_right_panel, cfg).centre;
     let column = settings::columns(centre, cfg.scale).toml?;
     Some(settings::toml_body(column, cfg.scale))
+}
+
+/// The form card of Settings › Workspaces, in physical pixels; `None` while the TOML takes its
+/// place on a narrow window.
+pub fn settings_form_area(
+    width: f32,
+    height: f32,
+    show_right_panel: bool,
+    centre_toml: bool,
+    cfg: &ViewConfig,
+) -> Option<Rect> {
+    let centre = geometry::regions(width, height, show_right_panel, cfg).centre;
+    let cols = settings::columns(centre, cfg.scale);
+    settings::form_area(&cols, centre_toml, cfg.scale)
+}
+
+/// How the body of the workspace form of `s` scrolls; `None` while no form shows.
+pub(crate) fn settings_form_layout(
+    s: &vm::SettingsView,
+    width: f32,
+    height: f32,
+    show_right_panel: bool,
+    cfg: &ViewConfig,
+    measure: &mut dyn FnMut(&str, f32, FontRole, FontWeight, f32) -> f32,
+) -> Option<FormLayout> {
+    if !s.focused || s.section != vm::SettingsSection::Workspaces {
+        return None;
+    }
+    let area = settings_form_area(width, height, show_right_panel, s.centre_toml, cfg)?;
+    let form = s.workspaces.editor.as_ref()?;
+    let mut c = Canvas::new(cfg.scale, VOID, measure);
+    editor::layout(&mut c, form, area, s.drag.is_some())
 }
 
 /// Side panel under the pointer, for wheel routing.

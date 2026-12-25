@@ -30,6 +30,7 @@ it. Accepted ADRs are not rewritten; a later ADR supersedes them.
 | [0022](0022-main-stack-follows-the-focused-tree.md) | Main + stack follows the focused session's tree (amends 0013) | Accepted | Session groups (follow-up) |
 | [0023](0023-agent-runs.md) | Agent runs: `run`, `wait`, `screen`, launch templates, run worktrees | Accepted | M5 |
 | [0024](0024-appearance-themes.md) | Appearance: themes as data, chosen from Settings (amends 0009, 0019) | Proposed | Visual roadmap |
+| [0025](0025-folder-picker.md) | Folder picker for Windows and WSL paths; sessions as cards in the workspace form (amends 0015, 0017) | Accepted | Projects from the UI |
 
 ## Template
 

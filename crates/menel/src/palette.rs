@@ -5,13 +5,15 @@
 use std::path::PathBuf;
 
 use crate::config::Profile;
+use crate::folder_picker::{FolderPicker, ListRequest, PickFor};
+use crate::folders::Place;
 use crate::input::{Key, Mods};
 use crate::keys::{self, Shortcut};
 use crate::settings::Section;
 use crate::shells::Distros;
 use crate::state::Here;
 use crate::switcher::{Branches, Seed, Switcher};
-use crate::view::vm::{PaletteItem, PaletteView};
+use crate::view::vm::{FolderHit, PaletteItem, PaletteView};
 use crate::workspace;
 use menel_ipc::msg::{GitError, SessionId};
 
@@ -57,7 +59,15 @@ pub enum Action {
     },
     OpenWorkspaceDir {
         dir: String,
+        /// The default shell of the workspace; `None` takes the focused tab's.
+        shell: Option<String>,
     },
+    /// The app builds the folder picker for `PickFor` and answers with [`Palette::open_folder`].
+    PickFolder(PickFor),
+    /// The app lists a folder on a worker thread; the answer goes to [`Palette::set_listing`].
+    ListFolder(ListRequest),
+    SetWorkspaceRoot(Place),
+    SetSessionFolder(Place),
     NewWorkspace {
         name: String,
     },
@@ -322,13 +332,6 @@ pub fn restart_lost_entry(lost: usize) -> Entry {
     )
 }
 
-/// What a folder prompt is for.
-#[derive(Debug, Clone)]
-enum FolderFor {
-    Session { shell: String },
-    Workspace,
-}
-
 /// What choosing a row of the list of workspaces does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pick {
@@ -340,7 +343,7 @@ enum Pick {
 #[derive(Debug, Clone)]
 enum Mode {
     Commands,
-    Folder(FolderFor),
+    Folder(Box<FolderPicker>),
     Workspaces(Option<Vec<KnownItem>>),
     Rename,
     WorkspaceName,
@@ -380,6 +383,57 @@ impl Palette {
             selected: 0,
             mode: Mode::ConfirmPaste { text, lines },
             pick: Pick::Edit,
+        }
+    }
+
+    /// The palette opened on the folder picker alone: `Esc` closes it.
+    pub fn folder(picker: FolderPicker) -> Self {
+        Self {
+            entries: Vec::new(),
+            query: String::new(),
+            selected: 0,
+            mode: Mode::Folder(Box::new(picker)),
+            pick: Pick::Edit,
+        }
+    }
+
+    /// Shows the folder picker in this palette. The command list stays behind it, so `Esc`
+    /// returns to it, or closes when there is none.
+    pub fn open_folder(&mut self, picker: FolderPicker) {
+        self.mode = Mode::Folder(Box::new(picker));
+        self.query.clear();
+        self.selected = 0;
+    }
+
+    /// The worker's listing for the open folder picker.
+    pub fn set_listing(
+        &mut self,
+        ticket: u64,
+        result: Result<crate::folder_io::Listing, String>,
+    ) -> Outcome {
+        match &mut self.mode {
+            Mode::Folder(fp) => fp.set_listing(ticket, result),
+            _ => Outcome::Stay,
+        }
+    }
+
+    pub fn set_folder_systems(&mut self, systems: Vec<crate::folders::System>) {
+        if let Mode::Folder(fp) = &mut self.mode {
+            fp.set_systems(systems);
+        }
+    }
+
+    pub fn add_folder_places(&mut self, places: Vec<Place>) {
+        if let Mode::Folder(fp) = &mut self.mode {
+            fp.add_places(places);
+        }
+    }
+
+    /// A click on a control of the folder picker.
+    pub fn folder_hit(&mut self, hit: &FolderHit) -> Outcome {
+        match &mut self.mode {
+            Mode::Folder(fp) => fp.hit(hit),
+            _ => Outcome::Stay,
         }
     }
 
@@ -517,13 +571,20 @@ impl Palette {
         if let Mode::Switcher(sw) = &mut self.mode {
             return sw.key(key, mods);
         }
+        if let Mode::Folder(fp) = &mut self.mode {
+            if !matches!(key, Key::Escape) {
+                return fp.key(key, mods);
+            }
+            if self.entries.is_empty() {
+                return Outcome::Close;
+            }
+            self.back_to_commands();
+            return Outcome::Stay;
+        }
         match key {
             Key::Escape => match self.mode {
-                Mode::Folder(_) => {
-                    self.back_to_commands();
-                    Outcome::Stay
-                }
-                Mode::Commands
+                Mode::Folder(_)
+                | Mode::Commands
                 | Mode::Rename
                 | Mode::ConfirmPaste { .. }
                 | Mode::Switcher(_)
@@ -567,23 +628,7 @@ impl Palette {
                 Mode::ConfirmPaste { .. } => self.choose_paste(self.selected),
                 Mode::Switcher(_) => Outcome::Stay,
                 Mode::Workspaces(_) => self.choose_workspace(self.selected),
-                Mode::Folder(purpose) => {
-                    let dir = self.query.trim();
-                    if dir.is_empty() {
-                        return Outcome::Stay;
-                    }
-                    Outcome::Run(match purpose {
-                        FolderFor::Session { shell } => Action::NewSession {
-                            shell: shell.clone(),
-                            cwd: Some(dir.to_owned()),
-                            name: None,
-                            group: None,
-                        },
-                        FolderFor::Workspace => Action::OpenWorkspaceDir {
-                            dir: dir.to_owned(),
-                        },
-                    })
-                }
+                Mode::Folder(_) => Outcome::Stay,
             },
             Key::Up => self.step(false),
             Key::Down => self.step(true),
@@ -606,15 +651,20 @@ impl Palette {
         }
     }
 
-    /// Appends committed text (IME, paste) to the query.
-    pub fn insert_text(&mut self, text: &str) {
+    /// Appends committed text (IME, paste) to the query. The folder picker may ask for a folder.
+    pub fn insert_text(&mut self, text: &str) -> Outcome {
         match &mut self.mode {
-            Mode::ConfirmPaste { .. } | Mode::Workspaces(_) => return,
-            Mode::Switcher(sw) => return sw.insert_text(text),
+            Mode::ConfirmPaste { .. } | Mode::Workspaces(_) => return Outcome::Stay,
+            Mode::Switcher(sw) => {
+                sw.insert_text(text);
+                return Outcome::Stay;
+            }
+            Mode::Folder(fp) => return fp.insert_text(text),
             _ => {}
         }
         self.query.extend(text.chars().filter(|c| !c.is_control()));
         self.selected = 0;
+        Outcome::Stay
     }
 
     /// A click on item `index` of the last [`Palette::view`].
@@ -624,9 +674,8 @@ impl Palette {
             Mode::ConfirmPaste { .. } => self.choose_paste(index),
             Mode::Switcher(sw) => sw.click(index),
             Mode::Workspaces(_) => self.choose_workspace(index),
-            Mode::Folder(_) | Mode::Rename | Mode::WorkspaceName | Mode::SaveAsName => {
-                Outcome::Stay
-            }
+            Mode::Folder(fp) => fp.click(index),
+            Mode::Rename | Mode::WorkspaceName | Mode::SaveAsName => Outcome::Stay,
         }
     }
 
@@ -639,6 +688,7 @@ impl Palette {
                 items: Vec::new(),
                 selected: None,
                 switcher: Some(sw.view()),
+                folder: None,
             },
             Mode::Commands => {
                 let items: Vec<PaletteItem> = self
@@ -657,6 +707,7 @@ impl Palette {
                     items,
                     selected,
                     switcher: None,
+                    folder: None,
                 }
             }
             Mode::Rename => PaletteView {
@@ -666,6 +717,7 @@ impl Palette {
                 items: Vec::new(),
                 selected: None,
                 switcher: None,
+                folder: None,
             },
             Mode::WorkspaceName => PaletteView {
                 prompt: "Name".to_owned(),
@@ -674,6 +726,7 @@ impl Palette {
                 items: Vec::new(),
                 selected: None,
                 switcher: None,
+                folder: None,
             },
             Mode::SaveAsName => PaletteView {
                 prompt: "Name".to_owned(),
@@ -682,6 +735,7 @@ impl Palette {
                 items: Vec::new(),
                 selected: None,
                 switcher: None,
+                folder: None,
             },
             Mode::ConfirmPaste { lines, .. } => PaletteView {
                 prompt: "Paste".to_owned(),
@@ -703,22 +757,16 @@ impl Palette {
                 ],
                 selected: Some(self.selected.min(1)),
                 switcher: None,
+                folder: None,
             },
-            Mode::Folder(purpose) => PaletteView {
+            Mode::Folder(fp) => PaletteView {
                 prompt: "Folder".to_owned(),
-                query: self.query.clone(),
-                placeholder: match purpose {
-                    FolderFor::Session { .. } => {
-                        "Type a folder (C:\\src or ~/src) · Enter opens a session there · Esc goes back"
-                    }
-                    FolderFor::Workspace => {
-                        "Type a folder (C:\\src or ~/src) · Enter opens its menel.toml or starts one · Esc goes back"
-                    }
-                }
-                .to_owned(),
+                query: String::new(),
+                placeholder: String::new(),
                 items: Vec::new(),
                 selected: None,
                 switcher: None,
+                folder: Some(fp.view()),
             },
             Mode::Workspaces(known) => {
                 let items: Vec<PaletteItem> = match known {
@@ -753,6 +801,7 @@ impl Palette {
                     items,
                     selected,
                     switcher: None,
+                    folder: None,
                 }
             }
         }
@@ -834,10 +883,7 @@ impl Palette {
         if self.pick != Pick::Edit {
             return Outcome::Stay;
         }
-        self.mode = Mode::Folder(FolderFor::Workspace);
-        self.query.clear();
-        self.selected = 0;
-        Outcome::Stay
+        Outcome::Request(Action::PickFolder(PickFor::Workspace))
     }
 
     /// Chooses the item at `position` of the current matches.
@@ -848,10 +894,7 @@ impl Palette {
         match self.entries[index].what.clone() {
             EntryKind::Run(action) => Outcome::Run(action),
             EntryKind::AskFolder { shell } => {
-                self.mode = Mode::Folder(FolderFor::Session { shell });
-                self.query.clear();
-                self.selected = 0;
-                Outcome::Stay
+                Outcome::Request(Action::PickFolder(PickFor::Session { shell }))
             }
             EntryKind::AskWorkspaceName => {
                 self.mode = Mode::WorkspaceName;
@@ -860,10 +903,7 @@ impl Palette {
                 Outcome::Stay
             }
             EntryKind::AskWorkspaceFolder => {
-                self.mode = Mode::Folder(FolderFor::Workspace);
-                self.query.clear();
-                self.selected = 0;
-                Outcome::Stay
+                Outcome::Request(Action::PickFolder(PickFor::Workspace))
             }
         }
     }
@@ -872,6 +912,7 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folders::System;
 
     const NONE: Mods = Mods {
         ctrl: false,
@@ -1195,31 +1236,136 @@ mod tests {
         assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
     }
 
+    fn seed_of(os: &str, system: System) -> crate::folder_picker::Seed {
+        crate::folder_picker::Seed {
+            purpose: PickFor::Workspace,
+            systems: Vec::new(),
+            system,
+            dir: None,
+            fixed: false,
+            native_shell: "bash".into(),
+            places: Vec::new(),
+            os: os.to_owned(),
+        }
+    }
+
+    fn picker(os: &str, system: System) -> FolderPicker {
+        FolderPicker::new(seed_of(os, system)).0
+    }
+
+    fn listed(dir: &str, names: &[&str]) -> crate::folder_io::Listing {
+        crate::folder_io::Listing {
+            place: Place {
+                system: System::Native,
+                dir: dir.to_owned(),
+            },
+            home: Some("/home/dev".to_owned()),
+            folders: names
+                .iter()
+                .map(|n| crate::folder_io::Folder {
+                    name: (*n).to_owned(),
+                    workspace: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// The palette with the command list, over a picker whose first listing is `/home/dev`.
+    fn folder_palette(with_commands: bool) -> Palette {
+        let mut p = if with_commands {
+            palette()
+        } else {
+            Palette::workspaces()
+        };
+        let (mut fp, req) = FolderPicker::new(seed_of("linux", System::Native));
+        let _ = fp.set_listing(req.ticket, Ok(listed("/home/dev", &["api", "web"])));
+        p.open_folder(fp);
+        p
+    }
+
     #[test]
     fn folder_flow() {
         let mut p = palette();
         type_text(&mut p, "in folder");
-        assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
-        let v = p.view();
-        assert_eq!(v.prompt, "Folder");
-        assert_eq!(v.query, "");
-        assert!(v.items.is_empty() && v.selected.is_none());
-        assert!(v.placeholder.contains("C:\\src"));
-        p.insert_text("  ~/src ");
-        assert_eq!(p.key(&Key::Down, NONE), Outcome::Stay);
         assert_eq!(
             p.key(&Key::Enter, NONE),
-            Outcome::Run(Action::NewSession {
-                shell: "wsl".into(),
-                cwd: Some("~/src".into()),
-                name: None,
-                group: None
-            })
+            Outcome::Request(Action::PickFolder(PickFor::Session {
+                shell: "wsl".into()
+            }))
         );
+        assert_eq!(p.view().prompt, "Commands", "the app opens the picker");
+        p.open_folder(picker("linux", System::Native));
+        let v = p.view();
+        assert_eq!(v.prompt, "Folder");
+        assert!(v.items.is_empty() && v.selected.is_none());
+        assert!(v.folder.is_some());
         assert_eq!(p.key(&Key::Escape, NONE), Outcome::Stay);
         let v = p.view();
         assert_eq!((v.prompt.as_str(), v.query.as_str()), ("Commands", ""));
+        assert!(v.folder.is_none());
         assert_eq!(p.key(&Key::Escape, NONE), Outcome::Close);
+    }
+
+    #[test]
+    fn a_picker_opened_alone_closes_with_escape() {
+        let mut p = Palette::folder(picker("linux", System::Native));
+        assert_eq!(p.view().prompt, "Folder");
+        assert_eq!(p.key(&Key::Escape, NONE), Outcome::Close);
+    }
+
+    #[test]
+    fn the_picker_gets_keys_text_clicks_and_listings() {
+        let mut p = folder_palette(true);
+        assert_eq!(p.insert_text("we"), Outcome::Stay);
+        let v = p.view().folder.unwrap();
+        assert_eq!(v.query, "we");
+        assert_eq!(v.rows.len(), 1);
+        p.key(&Key::Backspace, NONE);
+        p.key(&Key::Backspace, NONE);
+        assert_eq!(p.view().folder.unwrap().rows.len(), 3);
+        assert!(matches!(
+            p.click(2),
+            Outcome::Request(Action::ListFolder(r)) if r.dir.as_deref() == Some("/home/dev/web")
+        ));
+        assert!(matches!(
+            p.folder_hit(&FolderHit::Crumb(1)),
+            Outcome::Request(Action::ListFolder(_))
+        ));
+        assert_eq!(
+            p.set_listing(0, Ok(listed("/", &[]))),
+            Outcome::Stay,
+            "no such ticket"
+        );
+    }
+
+    #[test]
+    fn the_picker_chooses_with_ctrl_enter() {
+        let mut p = folder_palette(true);
+        let ctrl = Mods { ctrl: true, ..NONE };
+        assert_eq!(
+            p.key(&Key::Enter, ctrl),
+            Outcome::Run(Action::OpenWorkspaceDir {
+                dir: "/home/dev".into(),
+                shell: None
+            })
+        );
+        assert_eq!(
+            p.folder_hit(&FolderHit::Use),
+            Outcome::Run(Action::OpenWorkspaceDir {
+                dir: "/home/dev".into(),
+                shell: None
+            })
+        );
+    }
+
+    #[test]
+    fn the_other_modes_ignore_the_picker_calls() {
+        let mut p = palette();
+        assert_eq!(p.folder_hit(&FolderHit::Use), Outcome::Stay);
+        assert_eq!(p.set_listing(1, Ok(listed("/", &[]))), Outcome::Stay);
+        p.set_folder_systems(Vec::new());
+        p.add_folder_places(Vec::new());
+        assert!(p.view().folder.is_none());
     }
 
     #[test]
@@ -1278,16 +1424,6 @@ mod tests {
         assert_eq!(p.key(&Key::Down, NONE), Outcome::Stay);
         assert_eq!(p.click(0), Outcome::Stay);
         assert_eq!(p.view().query, "abc");
-    }
-
-    #[test]
-    fn blank_folder_stays() {
-        let mut p = palette();
-        type_text(&mut p, "in folder");
-        p.key(&Key::Enter, NONE);
-        p.insert_text("   ");
-        assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
-        assert_eq!(p.view().prompt, "Folder");
     }
 
     #[test]
@@ -1493,17 +1629,12 @@ mod tests {
     fn new_workspace_asks_for_a_folder_and_opens_it() {
         let mut p = palette();
         type_text(&mut p, "new workspace in");
-        assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
-        let v = p.view();
-        assert_eq!(v.prompt, "Folder");
-        assert!(v.placeholder.contains("menel.toml"));
-        p.insert_text(" ~/src/api ");
         assert_eq!(
             p.key(&Key::Enter, NONE),
-            Outcome::Run(Action::OpenWorkspaceDir {
-                dir: "~/src/api".into()
-            })
+            Outcome::Request(Action::PickFolder(PickFor::Workspace))
         );
+        p.open_folder(picker("linux", System::Native));
+        assert_eq!(p.view().prompt, "Folder");
         assert_eq!(p.key(&Key::Escape, NONE), Outcome::Stay);
         assert_eq!(p.view().prompt, "Commands");
     }
@@ -1650,14 +1781,22 @@ mod tests {
         p.set_workspaces(known());
         p.key(&Key::Up, NONE);
         assert_eq!(p.view().selected, Some(2));
-        assert_eq!(p.key(&Key::Enter, NONE), Outcome::Stay);
-        assert_eq!(p.view().prompt, "Folder");
-        p.insert_text("/w/new");
         assert_eq!(
             p.key(&Key::Enter, NONE),
-            Outcome::Run(Action::OpenWorkspaceDir {
-                dir: "/w/new".into()
-            })
+            Outcome::Request(Action::PickFolder(PickFor::Workspace))
+        );
+        let mut again = Palette::workspaces();
+        again.set_workspaces(known());
+        assert!(matches!(
+            again.click(2),
+            Outcome::Request(Action::PickFolder(PickFor::Workspace))
+        ));
+        p.open_folder(picker("linux", System::Native));
+        assert_eq!(p.view().prompt, "Folder");
+        assert_eq!(
+            p.key(&Key::Escape, NONE),
+            Outcome::Close,
+            "no command list behind it"
         );
     }
 

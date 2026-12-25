@@ -106,7 +106,7 @@ pub fn new_session_choices(
     (choices, at)
 }
 
-fn label(shell: &str) -> String {
+pub(crate) fn label(shell: &str) -> String {
     match shell {
         "wsl" => "WSL".into(),
         "powershell" => "PowerShell".into(),

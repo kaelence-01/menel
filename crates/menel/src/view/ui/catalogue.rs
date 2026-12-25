@@ -6,10 +6,10 @@ use menel_render::{Icon, Rect, Rgba};
 
 use super::{
     ButtonKind, ChipKind, Glyph, TreeDrop, badge, button, card, chip_button, direction_picker,
-    drop_preview, error_block, field_error, field_hint, field_label, git_chip, glyph_button,
-    highlight_toml, icon_button, kbd, key_value_row, list_row, lockup, meter, monogram, popover,
-    popover_bordered, section_heading, segmented, segmented_icons, select, sparkline, status_chip,
-    status_mark, swatches, switch, tab, text_field, toml_view, tree_row,
+    drop_mark, drop_preview, error_block, field_error, field_hint, field_label, git_chip,
+    glyph_button, grip, highlight_toml, icon_button, kbd, key_value_row, list_row, lockup, meter,
+    monogram, popover, popover_bordered, section_heading, segmented, segmented_icons, select,
+    sparkline, status_chip, status_mark, swatches, switch, tab, text_field, toml_view,
 };
 use crate::view::canvas::{Canvas, Style, rect};
 use crate::view::theme::{
@@ -104,7 +104,7 @@ pub(crate) fn catalogue(c: &mut Canvas<'_>, area: Rect) {
     ay = statuses(c, xs[0], ay, col_w) + gap;
     ay = meters(c, xs[0], ay, col_w) + gap;
     ay = docking(c, xs[0], ay, col_w) + gap;
-    tree(c, xs[0], ay, col_w);
+    drag(c, xs[0], ay, col_w);
 
     by = text_roles(c, xs[1], by, col_w) + gap;
     by = controls(c, xs[1], by, col_w) + gap;
@@ -232,12 +232,19 @@ fn controls(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
     let right = body.x + body.w;
     let top = row_cy(c, body, 0) - h / 2.0;
     let secondary = button(c, right, top, "Dismiss", ButtonKind::Secondary);
-    button(
+    let primary = button(
         c,
         secondary.x - c.px(space::M),
         top,
         "Open",
         ButtonKind::Primary,
+    );
+    button(
+        c,
+        primary.x - c.px(space::M),
+        top,
+        "Locked",
+        ButtonKind::Disabled,
     );
 
     let cy = row_cy(c, body, 1);
@@ -305,7 +312,8 @@ fn tabs(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
     );
     let cy = row_cy(c, body, 3);
     let left = segmented_icons(c, body.x + body.w, cy, &Glyph::PRESETS, Some(1))[0].x;
-    glyph_button(c, left - c.px(space::M), cy, Glyph::PanelRight, true);
+    let panel = glyph_button(c, left - c.px(space::M), cy, Glyph::PanelRight, true);
+    glyph_button(c, panel.x - c.px(space::M), cy, Glyph::Folder, false);
     r.y + r.h
 }
 
@@ -467,22 +475,22 @@ fn form(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
     r.y + r.h
 }
 
-/// A session tree: depth 0, 1 and 2, then each drop preview on a row.
-fn tree(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
-    let rows: [(&str, u8, Option<Dot>, bool, TreeDrop); 7] = [
-        ("echo", 0, Some(Dot::Shell), true, TreeDrop::None),
-        ("api", 1, Some(Dot::Working), false, TreeDrop::None),
-        ("tests", 2, Some(Dot::Waiting), false, TreeDrop::None),
-        ("docs", 0, None, false, TreeDrop::None),
-        ("drop into", 1, Some(Dot::Ended), false, TreeDrop::Into),
-        ("drop before", 1, Some(Dot::Idle), false, TreeDrop::Before),
-        ("drop after", 1, Some(Dot::Done), false, TreeDrop::After),
+/// Rows with their drag handle, and the preview of each place a dragged one can drop.
+fn drag(c: &mut Canvas<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let rows = [
+        ("selected", true, TreeDrop::None),
+        ("drop into", false, TreeDrop::Into),
+        ("drop before", false, TreeDrop::Before),
+        ("drop after", false, TreeDrop::After),
     ];
-    let (r, body) = framed(c, x, y, w, rows.len() as f32, "Session tree");
-    let h = c.px(ROW);
-    for (i, (label, depth, dot, selected, drop)) in rows.into_iter().enumerate() {
+    let (r, body) = framed(c, x, y, w, rows.len() as f32, "Drag and drop");
+    let (h, handle) = (c.px(ROW), c.px(size::TREE_HANDLE_W));
+    for (i, (label, selected, drop)) in rows.into_iter().enumerate() {
         let row = rect(body.x, body.y + h * i as f32, body.w, h);
-        tree_row(c, row, label, depth, dot, selected, i == 0, drop);
+        list_row(c, row, selected);
+        grip(c, rect(row.x, row.y, handle, h), DIM);
+        c.text(row.x + handle, row.y + h / 2.0, label, text::BODY, None);
+        drop_mark(c, row, row.x + handle, drop);
     }
     r.y + r.h
 }

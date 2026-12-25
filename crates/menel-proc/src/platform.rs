@@ -84,6 +84,31 @@ pub fn wsl_default_distro() -> Option<String> {
     }
 }
 
+/// `$HOME` of a WSL distro (the default one when `distro` is empty), read with one `wsl.exe` call.
+/// A stopped distro boots first, hence the long timeout. `None` when the call fails, times out or
+/// prints no absolute path, and on every platform but Windows.
+pub fn wsl_home(distro: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::time::Duration;
+        const TIMEOUT: Duration = Duration::from_secs(20);
+        const MAX_OUTPUT: usize = 4 * 1024;
+        let mut cmd = std::process::Command::new("wsl.exe");
+        cmd.args(crate::wsl_guest::home_args(distro));
+        let out = crate::exec::run_limited(&mut cmd, TIMEOUT, MAX_OUTPUT).ok()?;
+        if out.code != Some(0) || out.timed_out {
+            return None;
+        }
+        let home = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        home.starts_with('/').then_some(home)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = distro;
+        None
+    }
+}
+
 /// Whether a folder of `PATH` has the file `exe` (with its extension). Links are not followed: the
 /// Microsoft Store installs `pwsh.exe` as an app alias, which cannot be opened like a file.
 pub fn on_path(exe: &str) -> bool {
@@ -359,6 +384,7 @@ mod tests {
     fn wsl_distros_is_empty_off_windows() {
         assert!(super::wsl_distros().is_empty());
         assert_eq!(super::wsl_default_distro(), None);
+        assert_eq!(super::wsl_home("Debian"), None);
     }
 
     #[test]
