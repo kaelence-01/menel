@@ -61,6 +61,30 @@ from WORKING, so focus would read as a status.
    the file's wording in the footer. While the draft does not render, the TOML column says *last
    valid version* instead of *live*.
 
+### Amendment: neutral grey (2026-12-24)
+
+The surfaces above were still nearly black, with blue 3 to 11 points over red, and users read the
+window as dark blue. The owner chose a lighter palette of pure greys with muted colours. Token
+names, roles and rules 2 to 8 do not change; the values do:
+
+| Tokens | Values |
+| --- | --- |
+| VOID, OBSIDIAN, ELEVATED, NEBULA, NEBULA_2 | `#292929`, `#303030`, `#383838`, `#444444`, `#4E4E4E` |
+| STAR, SILVER, DIM | `#E3E3E3`, `#C0C0C0`, `#B2B2B2` |
+| CYAN | `#8FBBC0` |
+| WAITING, DONE, FAILED | `#CFAE74`, `#9DBD8E`, `#E8A59E` |
+| WORKING | `#5DB5A8`, as before |
+
+- Text, accent and status colours keep 4.5:1 on VOID, OBSIDIAN and ELEVATED.
+- The chip fills are the status colours at 15 % over OBSIDIAN; at 18 % the chip text fell under
+  4.5:1.
+- The new DONE is yellower, 23° from the project colour Lime. No hue between WAITING and DONE is
+  35° from both, so Lime moves to `#B4C266` and the rule of
+  [ADR-0012](0012-projects-and-tabs.md) §5 becomes 30°.
+- The other project colours get lighter with the same hue, and their tint goes from alpha 56 to
+  40, so the initials of a monogram stay at 4.5:1 on it.
+- The app icon keeps the brand's cyan.
+
 ## Consequences
 
 - The whole window changes through tokens and a handful of components; screens keep their

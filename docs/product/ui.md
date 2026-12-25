@@ -36,21 +36,21 @@ de diseño*.
 ## Tokens
 
 - **Colours:**
-  - VOID (window, `#101113`), OBSIDIAN (panes, cards, the active project block, `#17191C`),
-    ELEVATED (palette, switcher, popovers, dropdowns, sheets, `#1D2024`), NEBULA (hairlines,
-    selected rows, Secondary fills, `#22262B`) and NEBULA_2 (the selected segment, switch
-    tracks, `#2B3036`): neutral greys, no blue tint;
+  - VOID (window, `#292929`), OBSIDIAN (panes, cards, the active project block, `#303030`),
+    ELEVATED (palette, switcher, popovers, dropdowns, sheets, `#383838`), NEBULA (hairlines,
+    selected rows, Secondary fills, `#444444`) and NEBULA_2 (the selected segment, switch
+    tracks, `#4E4E4E`): pure greys, no tint;
   - STAR and SILVER for text;
   - DIM for inactive marks, still 4.5:1 on every surface (a test checks STAR, SILVER and DIM on
     VOID, OBSIDIAN and ELEVATED);
-  - CYAN as the accent, and FOCUS_SOFT (CYAN at about 60 %) for the focused pane's line;
+  - CYAN as the accent (`#8FBBC0`, a muted cyan), and FOCUS_SOFT (CYAN at about 60 %) for the focused pane's line;
   - WORKING, WAITING, DONE, FAILED and IDLE for status;
   - SCRIM behind dialogs;
   - the project palette (below).
 - **Project palette** ([ADR-0012](../adr/0012-projects-and-tabs.md)): `PROJECT_PERIWINKLE`,
   `PROJECT_LILAC`, `PROJECT_VIOLET`, `PROJECT_ORCHID` and `PROJECT_LIME` identify a project by its
   monogram, the left edge of its sidebar block and the top edge of its pane headers. Each is at
-  least 35° of hue away from CYAN and every status colour and has 4.5:1 contrast on OBSIDIAN (a
+  least 30° of hue away from CYAN and every status colour and has 4.5:1 contrast on OBSIDIAN (a
   test in `theme.rs` checks both). A project colour never replaces a status colour or shape, and
   focus stays CYAN. Fills and guide lines use it at low alpha (`project_tint`).
 - **Spacing** (`space`): 4, 6, 8, 10, 16, 24.
@@ -102,7 +102,8 @@ system's bar. See *The title bar* below ([ADR-0020](../adr/0020-integrated-title
   focus to the next tab of the same project in sidebar order, else the previous one; another
   project takes it only when the closed tab was the last of its own. After the session
   tabs, the **Settings tab** (`⚙ Settings`, when open) is a view tab with no session (see
-  [The Settings tab](#the-settings-tab)); a `+` after it opens a new tab in the project. On the
+  [The Settings tab](#the-settings-tab)); a `+` after it opens a new tab in the project, with the
+  default shell when one is set. On the
   right, the **preset switcher** (Focus, Main + stack,
   Columns, Grid) as one segmented control: an OBSIDIAN track with the current preset on
   NEBULA_2 in STAR; a layout the user shaped by hand shows
@@ -138,11 +139,12 @@ system's bar. See *The title bar* below ([ADR-0020](../adr/0020-integrated-title
     SCRIM and a pad of four arrows. The arrow keys or a click on an arrow open a new tab like
     **New tab here** on that side of the pane; `Esc` or a click elsewhere cancels, and no key
     reaches the terminal meanwhile.
-- The sidebar is headed **Projects** (with `+ New` for an ungrouped session) and holds one
+- The sidebar is headed **Projects** (with a `+` for an ungrouped session; on Windows it opens
+  a `dropdown` of the WSL distros and PowerShell, on the default shell) and holds one
   **block** per project, with no frame: the block that holds the focused tab is an OBSIDIAN
   surface, and a coloured project has a left edge in its colour. The block header has a chevron
   (`▾` open, `▸` collapsed), the monogram tile, the name with `N tabs` in META, and a `+` that
-  opens a new tab in that project. A project with declared sessions (from a `menel.toml`) also
+  opens a new tab in that project, like the one of the tab bar. A project with declared sessions (from a `menel.toml`) also
   has a `⋯` left of the `+` that opens its workspace in Settings › Workspaces. An open block shows
   a summary line (`2 working`, `1 waiting`, each with its status mark), led by the Git chip of the
   project's first top-level tab when it has one (`⎇ develop ●3 · 1 working`; the statuses that do

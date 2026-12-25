@@ -40,6 +40,10 @@ Today every colour is a `pub const Rgba` in `view/theme.rs`:
   (`state.rs`, `selftest.rs`).
 - `view/lint.rs` rejects raw colours outside `theme.rs`.
 
+> **Note (2026-12-24).** The default palette changed since this was written: see the amendment of
+> [ADR-0019](0019-quiet-surfaces.md). "Today's values", the `slate` base and the `cyan` accent now
+> mean that neutral grey, and `carbon` and `warm` are darker than it. Review them before phase C.
+
 ## Decision
 
 ### 1. Principles

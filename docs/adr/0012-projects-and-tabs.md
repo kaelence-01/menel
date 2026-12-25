@@ -90,6 +90,10 @@ project.
   | `Orchid` | `#E58AC8` | 319° | FAILED, 39° |
   | `Lime` | `#A9C46A` | 78° | WAITING, 38° |
 
+  Amended 2026-12-24 with the neutral grey palette of [ADR-0019](0019-quiet-surfaces.md): `Lime` is
+  `#B4C266` (69°, WAITING at 31° and DONE at 32°) and the least distance below is 30°. The others
+  keep their hue and get lighter: `#A2B0F3`, `#B7ABDD`, `#CDA2ED` and `#E899CF`.
+
 - Rule, checked by a test: each entry is at least 35° of hue away from CYAN (focus and actions)
   and from every status colour, and has a contrast of at least 4.5:1 on OBSIDIAN. A project
   colour never replaces a status colour or shape: status dots and chips keep theirs.

@@ -11,10 +11,10 @@ use crate::input::{Key, Mods};
 use crate::view::vm::SearchView;
 
 /// Background of every match except the current one.
-pub const MATCH_BG: Rgb = Rgb::hex(0x5A4A1E);
+pub const MATCH_BG: Rgb = Rgb::hex(0x5E5133);
 /// Background and foreground of the current match.
-pub const CURRENT_BG: Rgb = Rgb::hex(0xE3B55B);
-pub const CURRENT_FG: Rgb = Rgb::hex(0x11151C);
+pub const CURRENT_BG: Rgb = Rgb::hex(0xCFAE74);
+pub const CURRENT_FG: Rgb = Rgb::hex(0x292929);
 
 /// Result of a key press while the search bar is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

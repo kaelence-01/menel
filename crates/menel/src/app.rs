@@ -50,13 +50,14 @@ use crate::palette::{self, Action, KnownItem, Outcome, Palette};
 use crate::restart::Restarts;
 use crate::selection::{self, ClickTracker};
 use crate::settings::{self, Discard, Route, Section, Settings};
+use crate::shells::{self, Distros};
 use crate::state::{GitEvent, Here, State};
 use crate::switcher;
 use crate::update::{FirstStart, Updater, first_start};
 use crate::view;
 use crate::view::vm::{
     CaptionKind, EditorHit, Hit, HitRegion, SettingsHit, TitleBarView, UpdateState, UpdateView,
-    UpdatesFocus, UpdatesView, ViewConfig, WslPicker,
+    UpdatesFocus, UpdatesView, ViewConfig,
 };
 use crate::workspace;
 use crate::workspace::Seed;
@@ -93,9 +94,12 @@ enum UserEvent {
     },
     EditorDistros {
         ticket: u64,
-        distros: Vec<String>,
+        distros: Distros,
     },
-    Distros(Vec<String>),
+    Shells {
+        distros: Distros,
+        pwsh: bool,
+    },
     EditorSaved {
         ticket: u64,
         done: Box<SaveDone>,
@@ -272,14 +276,25 @@ impl OpenWhat {
     }
 }
 
-/// `wsl.exe` can take seconds, so the list is read off the UI thread.
-fn spawn_distro_list(proxy: EventLoopProxy<UserEvent>) {
+fn installed_distros() -> Distros {
+    Distros::new(menel_proc::wsl_distros(), menel_proc::wsl_default_distro())
+}
+
+/// `wsl.exe` can take seconds, so the shells are looked up off the UI thread.
+fn spawn_shell_list(proxy: EventLoopProxy<UserEvent>) {
     std::thread::spawn(move || {
-        let distros = palette::session_distros(menel_proc::wsl_distros());
-        if !distros.is_empty() {
-            let _ = proxy.send_event(UserEvent::Distros(distros));
-        }
+        let _ = proxy.send_event(UserEvent::Shells {
+            distros: installed_distros().for_sessions(),
+            pwsh: menel_proc::on_path("pwsh.exe"),
+        });
     });
+}
+
+/// The open list under the `+` of the sidebar.
+struct ShellMenu {
+    list: Dropdown,
+    /// The `shell` value of each option.
+    shells: Vec<String>,
 }
 
 /// Opens the editor's file, then lists the WSL distros, which can take seconds.
@@ -327,8 +342,8 @@ fn spawn_editor_open(ticket: u64, what: OpenWhat, proxy: EventLoopProxy<UserEven
         if proxy.send_event(event).is_err() || !opened {
             return;
         }
-        let distros = menel_proc::wsl_distros();
-        if !distros.is_empty() {
+        let distros = installed_distros();
+        if !distros.names.is_empty() {
             let _ = proxy.send_event(UserEvent::EditorDistros { ticket, distros });
         }
     });
@@ -433,8 +448,10 @@ struct App {
     held: Option<Held>,
     picker: Option<SessionId>,
     /// Last known distros; refreshed each time they are about to be offered.
-    distros: Vec<String>,
-    distro_menu: Option<Dropdown>,
+    distros: Distros,
+    /// PowerShell 7 is installed.
+    pwsh: bool,
+    shell_menu: Option<ShellMenu>,
     last_motion: Option<(SessionId, (u16, u16))>,
     hover_probe: Option<(SessionId, (u16, u16))>,
     pointer_cursor: bool,
@@ -518,8 +535,9 @@ impl App {
             window_title: String::new(),
             held: None,
             picker: None,
-            distros: Vec::new(),
-            distro_menu: None,
+            distros: Distros::default(),
+            pwsh: false,
+            shell_menu: None,
             last_motion: None,
             hover_probe: None,
             pointer_cursor: false,
@@ -1181,7 +1199,8 @@ impl App {
         }
     }
 
-    /// The `+` of a project block; an empty `group` is the ungrouped block.
+    /// The `+` of the tab bar and of a project block: the default shell when the user set one,
+    /// else the kind of shell of the project's tab. An empty `group` is the ungrouped block.
     fn spawn_tab_in(&mut self, group: &str) {
         if group.is_empty() {
             return self.spawn_session();
@@ -1193,13 +1212,17 @@ impl App {
             env_shell.as_deref(),
             std::env::consts::OS,
         );
+        let here = match &self.config.shell {
+            Some(shell) => here.with_shell(shell, &self.distros, std::env::consts::OS),
+            None => here,
+        };
         self.spawn_here(here);
     }
 
     // ----- command palette -------------------------------------------------------------------
 
     fn toggle_palette(&mut self) {
-        self.distro_menu = None;
+        self.shell_menu = None;
         if self.palette.take().is_none() {
             let env_shell = std::env::var("SHELL").ok();
             let here = self.state.here(
@@ -1214,8 +1237,8 @@ impl App {
                 here,
                 self.state.focused_has_git(),
             );
-            palette::add_distro_entries(&mut entries, &self.distros);
-            spawn_distro_list(self.proxy.clone());
+            palette::name_distros(&mut entries, &self.distros);
+            spawn_shell_list(self.proxy.clone());
             let lost = self.state.restart_lost().len();
             if lost > 0 {
                 entries.insert(0, palette::restart_lost_entry(lost));
@@ -1401,7 +1424,7 @@ impl App {
         }
         self.state.close_search();
         self.picker = None;
-        self.distro_menu = None;
+        self.shell_menu = None;
         self.palette = Some(Palette::workspaces_to_add());
         self.cancel_held();
         self.last_motion = None;
@@ -1436,7 +1459,7 @@ impl App {
     fn pick_workspace(&mut self, palette: Palette, want: Option<String>) {
         self.state.close_search();
         self.picker = None;
-        self.distro_menu = None;
+        self.shell_menu = None;
         self.palette = Some(palette);
         self.cancel_held();
         self.last_motion = None;
@@ -1502,7 +1525,7 @@ impl App {
         }
         self.state.close_search();
         self.picker = None;
-        self.distro_menu = None;
+        self.shell_menu = None;
         self.cancel_held();
         self.last_motion = None;
         self.clear_hover();
@@ -2778,6 +2801,7 @@ impl App {
                     self.after_change(Vec::new());
                 }
             }
+            Hit::NewSession if std::env::consts::OS == "windows" => self.open_shell_menu(),
             Hit::NewSession => {
                 self.leave_settings();
                 self.spawn_session();
@@ -2803,9 +2827,8 @@ impl App {
             }
             // Handled by `picker_click` while the picker is open, the only time it is drawn.
             Hit::SplitTo(_) => {}
-            Hit::NewSessionDistro => self.open_distro_menu(),
-            // Handled by `distro_menu_click`, as the split picker's.
-            Hit::Distro(_) => {}
+            // Handled by `shell_menu_click`, as the split picker's.
+            Hit::NewSessionShell(_) => {}
             Hit::CloseTab(id) => {
                 if self.state.focus(id) {
                     self.after_change(Vec::new());
@@ -3074,56 +3097,57 @@ impl App {
         }
     }
 
-    // ----- distro menu -----------------------------------------------------------------------
+    // ----- shell menu ------------------------------------------------------------------------
 
-    fn open_distro_menu(&mut self) {
-        let default = self.default_shell();
-        let current = default
-            .strip_prefix("wsl:")
-            .and_then(|d| self.distros.iter().position(|x| x == d))
-            .unwrap_or(0);
+    fn open_shell_menu(&mut self) {
+        let (choices, current) =
+            shells::new_session_choices(&self.distros, self.pwsh, &self.default_shell());
+        let (labels, shells) = choices.into_iter().map(|c| (c.label, c.shell)).unzip();
         self.state.close_search();
         self.cancel_held();
         self.last_motion = None;
         self.picker = None;
-        self.distro_menu = Some(Dropdown::new(self.distros.clone(), current));
+        self.shell_menu = Some(ShellMenu {
+            list: Dropdown::new(labels, current),
+            shells,
+        });
         self.update_hover();
-        spawn_distro_list(self.proxy.clone());
+        spawn_shell_list(self.proxy.clone());
         self.redraw();
     }
 
-    fn distro_menu_key(&mut self, key: &Key) {
-        let Some(menu) = self.distro_menu.as_mut() else {
+    fn shell_menu_key(&mut self, key: &Key) {
+        let Some(menu) = self.shell_menu.as_mut() else {
             return;
         };
-        match menu.key(key) {
+        match menu.list.key(key) {
             Step::Stay => self.redraw(),
-            Step::Pick(i) => self.choose_distro(i),
+            Step::Pick(i) => self.choose_shell(i),
             Step::Close => {
-                self.distro_menu = None;
+                self.shell_menu = None;
                 self.redraw();
             }
         }
     }
 
-    fn distro_menu_click(&mut self, button: MouseButton) {
+    fn shell_menu_click(&mut self, button: MouseButton) {
         let (x, y) = self.cursor;
         match self.hit_at(x, y) {
-            Some(Hit::Distro(i)) if button == MouseButton::Left => self.choose_distro(i),
+            Some(Hit::NewSessionShell(i)) if button == MouseButton::Left => self.choose_shell(i),
             _ => {
-                self.distro_menu = None;
+                self.shell_menu = None;
                 self.redraw();
             }
         }
     }
 
-    fn choose_distro(&mut self, index: usize) {
-        let Some(menu) = self.distro_menu.take() else {
+    fn choose_shell(&mut self, index: usize) {
+        let Some(menu) = self.shell_menu.take() else {
             return;
         };
-        if let Some(distro) = menu.options.get(index) {
+        if let Some(shell) = menu.shells.get(index) {
             self.leave_settings();
-            self.spawn(&format!("wsl:{distro}"), None, None, None);
+            self.spawn(shell, None, None, None);
         }
         self.redraw();
     }
@@ -3216,9 +3240,9 @@ impl App {
             }
             return;
         }
-        if self.distro_menu.is_some() {
+        if self.shell_menu.is_some() {
             if st == ElementState::Pressed {
-                self.distro_menu_click(button);
+                self.shell_menu_click(button);
             }
             return;
         }
@@ -3464,7 +3488,7 @@ impl App {
             Some(_) => None,
             None if self.palette.is_some()
                 || self.picker.is_some()
-                || self.distro_menu.is_some()
+                || self.shell_menu.is_some()
                 || self.updater.popover_open() =>
             {
                 None
@@ -3490,7 +3514,7 @@ impl App {
         let overlay = self.palette.is_some()
             || self.updater.popover_open()
             || self.picker.is_some()
-            || self.distro_menu.is_some();
+            || self.shell_menu.is_some();
         let (x, y) = self.cursor;
         let hover = match self.hit_at(x, y) {
             Some(Hit::Caption(kind)) if !overlay => Some(kind),
@@ -3657,7 +3681,7 @@ impl App {
             }
             return;
         }
-        if self.palette.is_some() || self.updater.popover_open() || self.distro_menu.is_some() {
+        if self.palette.is_some() || self.updater.popover_open() || self.shell_menu.is_some() {
             return;
         }
         if self.in_settings() && self.wheel_toml(delta) {
@@ -3773,10 +3797,7 @@ impl App {
             self.picker = None;
         }
         vm.picker = self.picker;
-        vm.wsl = WslPicker {
-            offered: self.distros.len() >= 2,
-            menu: self.distro_menu.as_ref().map(Dropdown::view),
-        };
+        vm.shell_menu = self.shell_menu.as_ref().map(|m| m.list.view());
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
@@ -3965,7 +3986,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.size = (size.width.max(1), size.height.max(1));
         self.window = Some(window);
         self.renderer = Some(renderer);
-        spawn_distro_list(self.proxy.clone());
+        spawn_shell_list(self.proxy.clone());
         if let Some(warning) = self.apply_font_family() {
             let text = match &self.state.banner {
                 Some((prev, _)) => format!("{prev}; {warning}"),
@@ -4024,10 +4045,13 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw();
                 }
             }
-            UserEvent::Distros(distros) => {
-                // An open list keeps its options, so a click cannot land on a moved row.
-                self.distros = distros;
-                self.redraw();
+            UserEvent::Shells { distros, pwsh } => {
+                // An open menu keeps its options, so a click cannot land on a moved row. An empty
+                // list may be a call that failed or timed out: the last known one is better.
+                if !distros.names.is_empty() {
+                    self.distros = distros;
+                }
+                self.pwsh = pwsh;
             }
             UserEvent::EditorSaved { ticket, done } => self.editor_saved(ticket, *done),
             UserEvent::EditorReloaded { ticket, done } => self.editor_reloaded(ticket, *done),
@@ -4122,8 +4146,8 @@ impl ApplicationHandler<UserEvent> for App {
                     self.update_key(&key);
                 } else if self.palette.is_some() {
                     self.palette_key(key);
-                } else if self.distro_menu.is_some() {
-                    self.distro_menu_key(&key);
+                } else if self.shell_menu.is_some() {
+                    self.shell_menu_key(&key);
                 } else if self.in_settings() {
                     self.settings_key(key);
                 } else if self.picker.is_some() {
@@ -4149,7 +4173,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Ime(Ime::Commit(_))
                 if self.updater.popover_open()
                     || self.picker.is_some()
-                    || self.distro_menu.is_some() => {}
+                    || self.shell_menu.is_some() => {}
             WindowEvent::Ime(Ime::Commit(s)) if self.palette.is_some() => {
                 if let Some(p) = self.palette.as_mut() {
                     p.insert_text(&s);
