@@ -5,7 +5,7 @@ type: feat
 author: Marcos Ramos Jacome
 agents: claude:orchestrator, claude:implementer (sonnet ×5)
 pr: pending
-version: unreleased
+version: v0.5.3
 ---
 
 # Folder picker and session cards
