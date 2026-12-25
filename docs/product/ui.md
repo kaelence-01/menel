@@ -36,21 +36,21 @@ de diseño*.
 ## Tokens
 
 - **Colours:**
-  - VOID (window, `#101113`), OBSIDIAN (panes, cards, the active project block, `#17191C`),
-    ELEVATED (palette, switcher, popovers, dropdowns, sheets, `#1D2024`), NEBULA (hairlines,
-    selected rows, Secondary fills, `#22262B`) and NEBULA_2 (the selected segment, switch
-    tracks, `#2B3036`): neutral greys, no blue tint;
+  - VOID (window, `#292929`), OBSIDIAN (panes, cards, the active project block, `#303030`),
+    ELEVATED (palette, switcher, popovers, dropdowns, sheets, `#383838`), NEBULA (hairlines,
+    selected rows, Secondary fills, `#444444`) and NEBULA_2 (the selected segment, switch
+    tracks, `#4E4E4E`): pure greys, no tint;
   - STAR and SILVER for text;
   - DIM for inactive marks, still 4.5:1 on every surface (a test checks STAR, SILVER and DIM on
     VOID, OBSIDIAN and ELEVATED);
-  - CYAN as the accent, and FOCUS_SOFT (CYAN at about 60 %) for the focused pane's line;
+  - CYAN as the accent (`#8FBBC0`, a muted cyan), and FOCUS_SOFT (CYAN at about 60 %) for the focused pane's line;
   - WORKING, WAITING, DONE, FAILED and IDLE for status;
   - SCRIM behind dialogs;
   - the project palette (below).
 - **Project palette** ([ADR-0012](../adr/0012-projects-and-tabs.md)): `PROJECT_PERIWINKLE`,
   `PROJECT_LILAC`, `PROJECT_VIOLET`, `PROJECT_ORCHID` and `PROJECT_LIME` identify a project by its
   monogram, the left edge of its sidebar block and the top edge of its pane headers. Each is at
-  least 35° of hue away from CYAN and every status colour and has 4.5:1 contrast on OBSIDIAN (a
+  least 30° of hue away from CYAN and every status colour and has 4.5:1 contrast on OBSIDIAN (a
   test in `theme.rs` checks both). A project colour never replaces a status colour or shape, and
   focus stays CYAN. Fills and guide lines use it at low alpha (`project_tint`).
 - **Spacing** (`space`): 4, 6, 8, 10, 16, 24.

@@ -163,27 +163,27 @@ impl Theme {
     /// Star foreground, Cyan cursor, and ANSI colours tuned to the agent-state colours.
     pub const fn menel() -> Self {
         Self {
-            foreground: Rgb::hex(0xE5E7EB),
-            background: Rgb::hex(0x17191C),
-            cursor: Rgb::hex(0x64C7D8),
-            selection: Rgb::hex(0x2F3A52),
+            foreground: Rgb::hex(0xE3E3E3),
+            background: Rgb::hex(0x303030),
+            cursor: Rgb::hex(0x8FBBC0),
+            selection: Rgb::hex(0x444444),
             ansi: [
-                Rgb::hex(0x22262B), // black (Nebula)
-                Rgb::hex(0xE0767A), // red (failed)
-                Rgb::hex(0x6CC28E), // green (done)
-                Rgb::hex(0xE3B55B), // yellow (waiting)
-                Rgb::hex(0x6E9BE0), // blue
-                Rgb::hex(0xB48EDC), // magenta
-                Rgb::hex(0x64C7D8), // cyan
-                Rgb::hex(0xC9D1DC), // white
-                Rgb::hex(0x80878F), // bright black (Dim)
-                Rgb::hex(0xF09A9D), // bright red
-                Rgb::hex(0x8FD9AA), // bright green
-                Rgb::hex(0xF0CB80), // bright yellow
-                Rgb::hex(0x93B7EE), // bright blue
-                Rgb::hex(0xCCAEEA), // bright magenta
-                Rgb::hex(0x8ADBE8), // bright cyan
-                Rgb::hex(0xE5E7EB), // bright white (Star)
+                Rgb::hex(0x383838), // black (Elevated)
+                Rgb::hex(0xE8A59E), // red (failed)
+                Rgb::hex(0x9DBD8E), // green (done)
+                Rgb::hex(0xCFAE74), // yellow (waiting)
+                Rgb::hex(0xA6B8D9), // blue
+                Rgb::hex(0xC0ADCD), // magenta
+                Rgb::hex(0x8FBBC0), // cyan
+                Rgb::hex(0xE3E3E3), // white (Star)
+                Rgb::hex(0xB2B2B2), // bright black (Dim)
+                Rgb::hex(0xF0B8B2), // bright red
+                Rgb::hex(0xB5D0A8), // bright green
+                Rgb::hex(0xDFC391), // bright yellow
+                Rgb::hex(0xBCCAE4), // bright blue
+                Rgb::hex(0xD2C2DC), // bright magenta
+                Rgb::hex(0xADD1D5), // bright cyan
+                Rgb::hex(0xF2F2F2), // bright white
             ],
         }
     }

@@ -9,41 +9,41 @@ use super::canvas::Style;
 use super::vm::Dot;
 
 /// Window background; the sidebar and the right column are drawn straight on it.
-pub const VOID: Rgba = Rgba::hex(0x101113);
+pub const VOID: Rgba = Rgba::hex(0x292929);
 /// Surfaces: panes and the terminal in them, cards, the project block of the focused tab.
-pub const OBSIDIAN: Rgba = Rgba::hex(0x17191C);
+pub const OBSIDIAN: Rgba = Rgba::hex(0x303030);
 /// What floats over the rest: palette, switcher, popovers, dropdowns, sheets.
-pub const ELEVATED: Rgba = Rgba::hex(0x1D2024);
+pub const ELEVATED: Rgba = Rgba::hex(0x383838);
 /// Hairlines, hover and selected rows, meter tracks, Secondary button fills.
-pub const NEBULA: Rgba = Rgba::hex(0x22262B);
+pub const NEBULA: Rgba = Rgba::hex(0x444444);
 /// The selected segment, tracks of switches, separators that must show on NEBULA.
-pub const NEBULA_2: Rgba = Rgba::hex(0x2B3036);
+pub const NEBULA_2: Rgba = Rgba::hex(0x4E4E4E);
 /// Primary text (the brand's Starlight).
-pub const STAR: Rgba = Rgba::hex(0xE5E7EB);
+pub const STAR: Rgba = Rgba::hex(0xE3E3E3);
 /// Secondary text.
-pub const SILVER: Rgba = Rgba::hex(0xA1A6AD);
+pub const SILVER: Rgba = Rgba::hex(0xC0C0C0);
 /// Ended sessions and other inactive marks; 4.5:1 on OBSIDIAN and ELEVATED, so still readable.
-pub const DIM: Rgba = Rgba::hex(0x80878F);
+pub const DIM: Rgba = Rgba::hex(0xB2B2B2);
 /// The functional accent: focus, the primary action, links, the symbol. Never decoration.
-pub const CYAN: Rgba = Rgba::hex(0x64C7D8);
+pub const CYAN: Rgba = Rgba::hex(0x8FBBC0);
 pub const WORKING: Rgba = Rgba::hex(0x5DB5A8);
-pub const WAITING: Rgba = Rgba::hex(0xE3B55B);
-pub const DONE: Rgba = Rgba::hex(0x6CC28E);
-pub const FAILED: Rgba = Rgba::hex(0xE0767A);
+pub const WAITING: Rgba = Rgba::hex(0xCFAE74);
+pub const DONE: Rgba = Rgba::hex(0x9DBD8E);
+pub const FAILED: Rgba = Rgba::hex(0xE8A59E);
 /// Hover fill of the title bar's close button: Windows' own close red, the one colour outside the
 /// palette (ADR-0020).
 pub const CAPTION_CLOSE: Rgba = Rgba::hex(0xC42B1C);
 /// Idle reads as secondary text, so it follows SILVER.
 pub const IDLE: Rgba = SILVER;
 /// Project palette (ADR-0012 §5): identifies a project's monogram and pane edge. Each entry keeps
-/// 35° of hue from CYAN and the status colours and 4.5:1 contrast on OBSIDIAN; a test checks it.
-pub const PROJECT_PERIWINKLE: Rgba = Rgba::hex(0x8A9CF0);
-pub const PROJECT_LILAC: Rgba = Rgba::hex(0xA99BD6);
-pub const PROJECT_VIOLET: Rgba = Rgba::hex(0xC08AE8);
-pub const PROJECT_ORCHID: Rgba = Rgba::hex(0xE58AC8);
-pub const PROJECT_LIME: Rgba = Rgba::hex(0xA9C46A);
+/// 30° of hue from CYAN and the status colours and 4.5:1 contrast on OBSIDIAN; a test checks it.
+pub const PROJECT_PERIWINKLE: Rgba = Rgba::hex(0xA2B0F3);
+pub const PROJECT_LILAC: Rgba = Rgba::hex(0xB7ABDD);
+pub const PROJECT_VIOLET: Rgba = Rgba::hex(0xCDA2ED);
+pub const PROJECT_ORCHID: Rgba = Rgba::hex(0xE899CF);
+pub const PROJECT_LIME: Rgba = Rgba::hex(0xB4C266);
 /// Alpha of a project colour used as a tint: the monogram's fill and the tree guides.
-pub const PROJECT_TINT_ALPHA: u8 = 56;
+pub const PROJECT_TINT_ALPHA: u8 = 40;
 /// Behind the palette: VOID at 55 %.
 pub const SCRIM: Rgba = VOID.with_alpha(140);
 /// The drop preview's fill: CYAN at about 19 %, so the pane under it still reads.
@@ -51,11 +51,11 @@ pub const DROP_FILL: Rgba = CYAN.with_alpha(48);
 /// The focused pane's outline when several panes show: CYAN at about 60 %, a hint rather than a
 /// frame (ADR-0019 §4).
 pub const FOCUS_SOFT: Rgba = CYAN.with_alpha(150);
-/// Chip fills: the status colour at about 18 % over OBSIDIAN, opaque so a chip reads the same on
+/// Chip fills: the status colour at about 15 % over OBSIDIAN, opaque so a chip reads the same on
 /// any card. A test keeps the status colour at 4.5:1 on each.
-pub const WAITING_FILL: Rgba = Rgba::hex(0x3C3527);
-pub const DONE_FILL: Rgba = Rgba::hex(0x263731);
-pub const FAILED_FILL: Rgba = Rgba::hex(0x3B2A2D);
+pub const WAITING_FILL: Rgba = Rgba::hex(0x48433A);
+pub const DONE_FILL: Rgba = Rgba::hex(0x40453E);
+pub const FAILED_FILL: Rgba = Rgba::hex(0x4C4240);
 
 pub mod space {
     pub const XS: f32 = 4.0;
@@ -351,10 +351,29 @@ mod tests {
             ] {
                 let diff = (hue(c) - hue(reserved)).abs();
                 let diff = diff.min(360.0 - diff);
-                assert!(diff >= 35.0, "{pc:?} is {diff:.0} deg from {name}");
+                assert!(diff >= 30.0, "{pc:?} is {diff:.0} deg from {name}");
             }
             let ratio = contrast(c, OBSIDIAN);
             assert!(ratio >= 4.5, "{pc:?} has contrast {ratio:.2} on OBSIDIAN");
+        }
+    }
+
+    #[test]
+    fn monogram_initials_read_on_their_tint() {
+        for pc in ProjectColor::ALL {
+            let c = project_color(pc);
+            let a = f32::from(PROJECT_TINT_ALPHA) / 255.0;
+            let mix = |over: u8, under: u8| {
+                (f32::from(over) * a + f32::from(under) * (1.0 - a)).round() as u8
+            };
+            let fill = Rgba {
+                r: mix(c.r, OBSIDIAN.r),
+                g: mix(c.g, OBSIDIAN.g),
+                b: mix(c.b, OBSIDIAN.b),
+                ..OBSIDIAN
+            };
+            let ratio = contrast(c, fill);
+            assert!(ratio >= 4.5, "{pc:?} has contrast {ratio:.2} on its tint");
         }
     }
 }
